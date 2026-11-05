@@ -1,0 +1,44 @@
+# ================================================================
+# Questionnaire worker: leases runs from PostgreSQL and executes the stages.
+#
+# The worker does not run Pylon. It is a plain Python process that imports the
+# plugin's framework-free `core` package, so the image is python:3.12-slim plus
+# the plugin's requirements (no elitea-sdk, no torch).
+#
+# Build (from this directory):
+#   docker build -f Dockerfile.worker -t questionnaire-worker:local .
+# Run:
+#   docker run --rm -e WORKER_MODE=1 -e QUESTIONNAIRE_DATABASE_URL=... \
+#       questionnaire-worker:local
+# ================================================================
+FROM python:3.12-slim-bookworm AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONUSERBASE=/opt/questionnaire
+ENV PATH="/opt/questionnaire/bin:${PATH}"
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --user --no-cache-dir -U --retries 3 --timeout 600 -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
+FROM python:3.12-slim-bookworm
+LABEL maintainer="EliteaAI" \
+      description="Questionnaire worker - run executor" \
+      base="python:3.12-slim-bookworm"
+RUN mkdir -p /opt/questionnaire /app/plugins \
+    && chown -R 33:33 /opt/questionnaire /app
+COPY --from=builder --chown=33:33 /opt/questionnaire /opt/questionnaire
+# The plugin is importable as `plugins.questionnaire_plugin`, the same name Pylon uses,
+# so `core` has one import path in the API container, the worker and the tests.
+COPY --chown=33:33 . /app/plugins/questionnaire_plugin
+RUN touch /app/plugins/__init__.py \
+    && echo "prebaked $(date -u +%Y-%m-%dT%H:%M:%SZ) python:3.12-slim-bookworm" \
+        > /opt/questionnaire/.prebaked
+ENV PYTHONUSERBASE=/opt/questionnaire
+ENV PATH="/opt/questionnaire/bin:${PATH}"
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
+ENV WORKER_MODE=1
+USER 33:33
+WORKDIR /app
+CMD ["python", "-m", "plugins.questionnaire_plugin.worker.main"]

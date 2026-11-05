@@ -1,0 +1,7 @@
+{
+  "name": "Questionnaire - referenced answers from project sources",
+  "version": "0.1.0",
+  "description": "Answers questionnaires from a project's knowledge sources with references; 'Not found' is a first-class result",
+  "depends_on": [],
+  "init_after": []
+}

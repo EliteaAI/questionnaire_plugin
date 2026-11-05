@@ -1,0 +1,22 @@
+/.venv/
+/.idea
+/envs/
+
+# OS files
+.DS_Store
+
+# IDE
+.vscode/
+
+# Python cache
+**/__pycache__/
+*.pyc
+*.pyo
+**/.pytest_cache/
+
+# Node modules and local UI build output (CI builds dist/ on main)
+static/ui/template/node_modules/
+static/ui/template/.vite/
+static/ui/dist/
+
+**.env
