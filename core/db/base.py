@@ -55,7 +55,7 @@ class Timestamped:
 
 def make_engine(database_url: str, **kwargs: Any) -> Engine:
     """Engine with sane pool defaults; SQLite gets foreign keys switched on."""
-    options: dict[str, Any] = {"pool_pre_ping": True, "future": True}
+    options: dict[str, Any] = {"pool_pre_ping": True}
     if database_url.startswith("sqlite"):
         options["connect_args"] = {"check_same_thread": False}
     else:
@@ -74,4 +74,4 @@ def make_engine(database_url: str, **kwargs: Any) -> Engine:
 
 
 def make_session_factory(engine: Engine) -> sessionmaker:
-    return sessionmaker(bind=engine, expire_on_commit=False, future=True)
+    return sessionmaker(bind=engine, expire_on_commit=False)

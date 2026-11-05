@@ -1,13 +1,20 @@
 import { Box, Chip } from '@mui/material'
 
 // Fixed status vocabulary: label, tone, optional spinner.
+// Keys are the backend lifecycle statuses (core/runs/lifecycle.py).
 const STATUSES = {
   created: { label: 'Created', tone: 'neutral' },
   queued: { label: 'Queued', tone: 'neutral' },
   syncing: { label: 'Syncing', tone: 'blue', spin: true },
-  review_questions: { label: 'Review questions', tone: 'orange' },
-  waiting_for_clarification: { label: 'Waiting for clarification', tone: 'orange' },
+  extracting: { label: 'Extracting questions', tone: 'blue', spin: true },
+  review_pending: { label: 'Review questions', tone: 'orange' },
+  checking_config: { label: 'Checking config', tone: 'blue', spin: true },
+  waiting_clarification: { label: 'Waiting for clarification', tone: 'orange' },
+  waiting_user: { label: 'Waiting for you', tone: 'orange' },
   answering: { label: 'Answering', tone: 'blue', spin: true },
+  checking: { label: 'Checking answers', tone: 'blue', spin: true },
+  translating: { label: 'Translating', tone: 'blue', spin: true },
+  exporting: { label: 'Exporting', tone: 'blue', spin: true },
   paused: { label: 'Paused', tone: 'orange' },
   finished: { label: 'Finished', tone: 'green' },
   failed: { label: 'Failed', tone: 'red' },

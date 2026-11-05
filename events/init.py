@@ -33,11 +33,24 @@ class Event:
         descriptor = self.provider_descriptor()
         log.info("Registering Questionnaire provider: %s", redact_descriptor(descriptor))
         headers = {"Authorization": f"Bearer {token}"} if token else None
-        try:
-            result = requests.post(url, headers=headers, json=descriptor, verify=verify, timeout=timeout)
-            result.raise_for_status()
-            log.info("Questionnaire provider registration successful: %s", result.status_code)
-        except requests.RequestException as exc:
-            # Never log the response body wholesale: it could echo the request.
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            log.error("Failed to register Questionnaire provider (status %s): %s", status, exc.__class__.__name__)
+        attempts = int(config.get("ai_run_platform_attempts", 6))
+        backoff = float(config.get("ai_run_platform_backoff", 10))
+        for attempt in range(1, attempts + 1):
+            try:
+                result = requests.post(url, headers=headers, json=descriptor, verify=verify, timeout=timeout,
+                                       allow_redirects=False)
+                if 300 <= result.status_code < 400:
+                    # The platform redirects an unauthenticated call to its login page.
+                    log.error("Questionnaire provider registration refused: token not accepted (redirect)")
+                    return
+                result.raise_for_status()
+                log.info("Questionnaire provider registration successful: %s", result.status_code)
+                return
+            except requests.RequestException as exc:
+                # Never log the response body wholesale: it could echo the request.
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                log.error("Failed to register Questionnaire provider (attempt %s/%s, status %s): %s",
+                          attempt, attempts, status, exc.__class__.__name__)
+                if status is not None and 400 <= status < 500:
+                    return   # a client error will not get better by retrying
+            time.sleep(backoff * attempt)

@@ -22,6 +22,18 @@ class SettingTooLarge(ValueError):
     pass
 
 
+class SettingTypeMismatch(ValueError):
+    pass
+
+
+def _same_kind(value: Any, default: Any) -> bool:
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, type(default))
+
+
 def effective_settings(session: Session, project_id: int) -> list[dict[str, Any]]:
     overrides = {row.key: row for row in scoped_query(session, Setting, project_id).all()}
     out = []
@@ -46,6 +58,8 @@ def set_setting(session: Session, project_id: int, key: str, value: Any, user_id
         raise UnknownSetting(key)
     if len(json.dumps(value)) > MAX_SETTING_BYTES:
         raise SettingTooLarge(key)
+    if not _same_kind(value, default_settings()[key]):
+        raise SettingTypeMismatch(key)
     now = utcnow()
     row = scoped_query(session, Setting, project_id, Setting.key == key).one_or_none()
     if row is None:

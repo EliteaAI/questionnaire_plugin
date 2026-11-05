@@ -29,8 +29,27 @@ def alembic_config(database_url: str) -> Config:
     return cfg
 
 
+MIGRATION_LOCK_KEY = 7351_0002
+
+
 def upgrade_head(database_url: str) -> None:
-    command.upgrade(alembic_config(database_url), "head")
+    """``alembic upgrade head``, serialised across API replicas: on PostgreSQL a
+    session-level advisory lock is held for the whole upgrade, so two containers
+    starting together never run the same migration at once."""
+    if not database_url.startswith("postgresql"):
+        command.upgrade(alembic_config(database_url), "head")
+        return
+    from sqlalchemy import text
+    engine = create_engine(database_url, poolclass=__import__("sqlalchemy.pool", fromlist=["NullPool"]).NullPool)
+    try:
+        with engine.connect() as lock_connection:
+            lock_connection.execute(text("SELECT pg_advisory_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
+            try:
+                command.upgrade(alembic_config(database_url), "head")
+            finally:
+                lock_connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": MIGRATION_LOCK_KEY})
+    finally:
+        engine.dispose()
 
 
 def downgrade_base(database_url: str) -> None:

@@ -19,7 +19,6 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
 
 from sqlalchemy.orm import sessionmaker
 
@@ -49,9 +48,11 @@ class Worker:
         self.stages = stage_set_by_name(settings.stage_set)
         self.runner = StageRunner(self.stages, session_factory)
         self.stop_event = threading.Event()
-        self._active: dict[int, tuple[LeaseHandle, Future]] = {}
+        # One daemon thread per leased run (bounded by worker_max_runs): after the
+        # shutdown grace the process exits even if a stage is still running; its lease
+        # then expires and another worker resumes the run.
+        self._active: dict[int, tuple[LeaseHandle, threading.Thread]] = {}
         self._lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(max_workers=settings.worker_max_runs, thread_name_prefix="run")
         self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, name="heartbeat", daemon=True)
         self.claimed_total = 0
 
@@ -80,15 +81,12 @@ class Worker:
         if active:
             log.info("worker %s: waiting up to %.0fs for %d active run(s)", self.worker_id,
                      self.shutdown_grace_seconds, len(active))
-        for run_id, (handle, future) in active:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                future.result(timeout=remaining)
-            except Exception:  # pylint: disable=W0703
+        for run_id, (handle, thread) in active:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
                 # Hand the run over: stop renewing, the lease expires, another worker resumes.
                 handle.stop.set()
                 log.warning("worker %s: run %s not finished within grace; lease will expire", self.worker_id, run_id)
-        self._pool.shutdown(wait=False, cancel_futures=True)
         log.info("worker %s: stopped", self.worker_id)
 
     # ------------------------------------------------------------------- claiming
@@ -113,9 +111,10 @@ class Worker:
         log.info("worker %s: claimed run %s (project %s, attempt %s)", self.worker_id, run_id, project_id, run.attempt)
         handle = LeaseHandle(worker_id=self.worker_id)
         ctx = RunContext(run_id=run_id, project_id=project_id, session_factory=self.session_factory, lease=handle)
-        future = self._pool.submit(self._execute, ctx)
+        thread = threading.Thread(target=self._execute, args=(ctx,), name=f"run-{run_id}", daemon=True)
         with self._lock:
-            self._active[run_id] = (handle, future)
+            self._active[run_id] = (handle, thread)
+        thread.start()
         return True
 
     def _execute(self, ctx: RunContext) -> str:

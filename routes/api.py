@@ -13,12 +13,13 @@ from sqlalchemy import func, select
 
 from pylon.core.tools import log, web
 
+from ..core.db.base import utcnow
 from ..core.db.models import Run, RunEvent
 from ..core.db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..core.runs import lifecycle
 from ..core.runs.serialize import ValidationFailure, clamp_page, run_to_dict, validate_new_run
 from ..core.runs.settings_store import (
-    SettingTooLarge, UnknownSetting, effective_settings, reset_setting, set_setting,
+    SettingTooLarge, SettingTypeMismatch, UnknownSetting, effective_settings, reset_setting, set_setting,
 )
 from ..web.auth import current_actor
 
@@ -112,7 +113,8 @@ class Route:
             run = scoped_get(session, Run, actor.project_id, run_id)
             if run is None:
                 return _error(404, "not found")
-            if run.lease_until is not None and run.status in lifecycle.CLAIMABLE:
+            if (run.lease_until is not None and run.lease_until > utcnow()
+                    and run.status in lifecycle.CLAIMABLE):
                 return _error(409, "run is in progress; cancel it first")
             session.delete(run)
             session.commit()
@@ -140,6 +142,8 @@ class Route:
                 return _error(404, "not found")
             except SettingTooLarge:
                 return _error(413, "value too large")
+            except SettingTypeMismatch:
+                return _error(400, "value has the wrong type for this setting")
             session.commit()
         return result
 

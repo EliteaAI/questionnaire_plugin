@@ -26,7 +26,7 @@ def decide(method: str, path: str, roles: RoleSet) -> Decision:
     method = method.upper()
     if not roles.is_member:
         return Decision(False, "not_member")
-    if path.startswith(ADMIN_PREFIXES):
+    if any(path == prefix or path.startswith(prefix + "/") for prefix in ADMIN_PREFIXES):
         return Decision(roles.is_admin, "admin_only")
     if method == "DELETE":
         return Decision(roles.is_admin, "admin_only")

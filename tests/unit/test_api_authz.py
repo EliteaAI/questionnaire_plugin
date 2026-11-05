@@ -102,6 +102,9 @@ def test_admin_settings_and_delete(app):
     assert c.put("/backend/settings/run.retries", json={"value": 5}, headers=hdr(ADMIN)).get_json()["version"] == 1
     assert c.put("/backend/settings/run.retries", json={"value": 6}, headers=hdr(ADMIN)).get_json()["version"] == 2
     assert c.put("/backend/settings/nope", json={"value": 6}, headers=hdr(ADMIN)).status_code == 404
+    assert c.put("/backend/settings/run.retries", json={"value": "three"}, headers=hdr(ADMIN)).status_code == 400
+    assert c.put("/backend/settings/run.show_suggestions", json={"value": 1}, headers=hdr(ADMIN)).status_code == 400
+    assert c.put("/backend/settings/search.cut_off", json={"value": 0.2}, headers=hdr(ADMIN)).status_code == 200
     assert c.put("/backend/settings/run.retries", json={"value": 6, "x": 1}, headers=hdr(ADMIN)).status_code == 400
     items = c.get("/backend/settings", headers=hdr(ADMIN)).get_json()["items"]
     assert next(i for i in items if i["key"] == "run.retries")["value"] == 6

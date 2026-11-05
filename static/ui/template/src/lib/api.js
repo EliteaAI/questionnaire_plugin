@@ -4,6 +4,7 @@
 const UI_PATH_RE = /^(.*\/ui_host\/questionnaire)\/ui\/([^/]+)/
 
 export const ACCESS_DENIED_MESSAGE = "You don't have access to this project's Questionnaire app."
+export const SESSION_EXPIRED_MESSAGE = 'Your session has ended. Sign in to ELITEA again and reload this page.'
 
 export class ApiError extends Error {
   constructor(status, message) {
@@ -54,7 +55,13 @@ async function request(path, options = {}) {
   if (!response.ok) {
     throw new ApiError(response.status, `Request failed (${response.status}).`)
   }
-  return response.status === 204 ? null : response.json()
+  if (response.status === 204) return null
+  // The platform answers an expired session with a redirect to its login page (HTML).
+  const contentType = response.headers.get('content-type') || ''
+  if (response.redirected || !contentType.includes('application/json')) {
+    throw new ApiError(401, SESSION_EXPIRED_MESSAGE)
+  }
+  return response.json()
 }
 
 export const apiGet = (path, options) => request(path, options)

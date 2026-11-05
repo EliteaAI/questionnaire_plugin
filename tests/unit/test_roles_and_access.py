@@ -52,3 +52,9 @@ def test_cache_ttl_and_failure_not_cached():
 ])
 def test_policy_matrix(method, path, roles, allowed):
     assert decide(method, path, RoleSet.of(roles)).allowed is allowed
+
+
+def test_admin_prefix_has_a_path_boundary():
+    assert decide("GET", "/backend/settings", RoleSet.of(["editor"])).allowed is False
+    assert decide("GET", "/backend/settings/run.retries", RoleSet.of(["editor"])).allowed is False
+    assert decide("GET", "/backend/settings_summary", RoleSet.of(["editor"])).allowed is True
