@@ -1,0 +1,62 @@
+# Questionnaire provider: API+UI container (Pylon) and the run worker.
+#
+# Both services join the platform's compose network so pylon_main can reach the
+# provider and the worker can reach PostgreSQL. Neither publishes a port on the
+# host: the UI and API are reached only through the platform's ui_host proxy,
+# which injects the identity headers and the shared secret (see README).
+# For local debugging add a docker-compose.override.yml with a `ports:` entry.
+services:
+  pylon_questionnaire:
+    image: ghcr.io/eliteaai/pylon:1.2.31
+    user: "33:33"
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    env_file:
+      - ./envs/default.env
+      - ./envs/override.env
+    environment:
+      - NAME=pylon-questionnaire
+      - PYLON_WEB_RUNTIME=gevent
+      - PYLON_CONFIG_SEED=file:/data/pylon.yml
+    volumes:
+      - ./pylon_questionnaire:/data
+    expose:
+      - "8080"
+    networks:
+      - platform
+
+  questionnaire_worker:
+    build:
+      context: ./pylon_questionnaire/plugins/questionnaire_plugin
+      dockerfile: Dockerfile.worker
+    image: questionnaire-worker:local
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    env_file:
+      - ./envs/default.env
+      - ./envs/override.env
+    environment:
+      - WORKER_MODE=1
+    command: ["python", "-m", "plugins.questionnaire_plugin.worker.main"]
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 2g
+        reservations:
+          memory: 1g
+    networks:
+      - platform
+
+networks:
+  platform:
+    external: true
+    name: ${PLATFORM_NETWORK:-centry_centry}

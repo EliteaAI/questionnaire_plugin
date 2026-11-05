@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "questionnaire.fullname" . }}-worker
+  labels:
+    {{- include "questionnaire.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ .Values.worker.replicaCount }}
+  {{- with .Values.worker.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "questionnaire.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "questionnaire.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: {{ include "questionnaire.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
+      containers:
+        - name: worker
+          image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
+          imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          securityContext:
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+          command: ["python", "-m", "plugins.questionnaire_plugin.worker.main"]
+          env:
+            - name: WORKER_MODE
+              value: "1"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: QUESTIONNAIRE_WORKER_MAX_RUNS
+              value: {{ .Values.worker.maxRunsPerWorker | quote }}
+            - name: QUESTIONNAIRE_INSTALLATION_MAX_RUNS
+              value: {{ .Values.worker.installationMaxRuns | quote }}
+            - name: QUESTIONNAIRE_LEASE_SECONDS
+              value: {{ .Values.worker.leaseSeconds | quote }}
+            - name: QUESTIONNAIRE_HEARTBEAT_SECONDS
+              value: {{ .Values.worker.heartbeatSeconds | quote }}
+            - name: QUESTIONNAIRE_POLL_SECONDS
+              value: {{ .Values.worker.pollSeconds | quote }}
+            {{- include "questionnaire.secretEnv" (dict "name" "QUESTIONNAIRE_DATABASE_URL" "key" "database-url" "ctx" .) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "QUESTIONNAIRE_CREDENTIAL_KEY" "key" "credential-key" "ctx" .) | nindent 12 }}
+            {{- range $key, $value := .Values.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

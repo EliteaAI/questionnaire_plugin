@@ -1,0 +1,26 @@
+Questionnaire provider installed: {{ include "questionnaire.fullname" . }}
+
+1. How pylon_main reaches this provider
+   Service location URL (registered with the platform):
+     {{ include "questionnaire.serviceLocationUrl" . }}
+   The Service is {{ .Values.service.type }} on port {{ .Values.service.port }} and is cluster-internal only.
+   There is no ingress and no published port: the UI and API are reached
+   through the platform's ui_host proxy, which injects the identity headers
+   and the shared secret (ui-host-shared-secret).
+
+2. Check the pods
+  kubectl --namespace {{ .Release.Namespace }} get pods -l "app.kubernetes.io/instance={{ .Release.Name }}"
+
+3. Logs
+  kubectl --namespace {{ .Release.Namespace }} logs -f deployment/{{ include "questionnaire.fullname" . }}
+  kubectl --namespace {{ .Release.Namespace }} logs -f deployment/{{ include "questionnaire.fullname" . }}-worker
+
+4. Local debugging only (temporary, cluster-internal otherwise)
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "questionnaire.fullname" . }} 8090:{{ .Values.service.port }}
+{{- if not .Values.secrets.existingSecret }}
+{{- if or (not .Values.secrets.databaseUrl) (not .Values.secrets.uiHostSharedSecret) (not .Values.secrets.credentialKey) }}
+
+WARNING: secrets.databaseUrl, secrets.uiHostSharedSecret and secrets.credentialKey
+are required for a working install and at least one is empty.
+{{- end }}
+{{- end }}

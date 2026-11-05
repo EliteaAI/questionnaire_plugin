@@ -1,0 +1,18 @@
+apiVersion: v2
+name: questionnaire-plugin
+description: ELITEA Questionnaire provider - API/UI pod (Pylon) and run worker
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+
+home: https://github.com/EliteaAI/questionnaire_plugin
+maintainers:
+  - name: EliteaAI
+
+keywords:
+  - questionnaire
+  - provider
+  - elitea
+
+# No dependencies. PostgreSQL and Redis are the platform's; all state lives
+# there and in the platform artifact store, so the chart has no PVC.

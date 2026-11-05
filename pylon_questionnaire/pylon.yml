@@ -1,0 +1,74 @@
+#
+# General server config
+#
+server:
+  name: pylon-questionnaire
+  path: /
+  proxy:
+    x_for: 1
+    x_proto: 1
+    x_host: 1
+  host: "0.0.0.0"
+  port: 8080
+  health:
+    healthz: true
+    livez: true
+    readyz: true
+
+#
+# Logging
+#
+log:
+  level: info
+
+#
+# Pylon DB (plugin registry only; application data lives in QUESTIONNAIRE_DATABASE_URL)
+#
+pylon_db:
+  engine_url: sqlite:////data/pylon.db
+
+#
+# RPC bus: project roles are read from pylon_main over the platform's Redis
+#
+rpc:
+  redis:
+    host: ${REDIS_HOST}
+    port: ${REDIS_PORT}
+    password: ${REDIS_PASSWORD}
+    use_ssl: ${REDIS_SSL}
+    queue: ${NAME_PREFIX}_rpc
+    hmac_key: ${RPC_HMAC_KEY}
+    hmac_digest: sha512
+    callback_workers: 4
+  id_prefix: ${NAME_PREFIX}_questionnaire_rpc_
+
+#
+# Local paths to modules and config
+#
+modules:
+  plugins:
+    provider:
+      type: folder
+      path: /data/plugins
+  #
+  requirements:
+    mode: relaxed
+    activation: bulk
+    cache: /data/cache/pip
+    provider:
+      type: folder
+      path: /data/requirements
+  #
+  config:
+    provider:
+      type: folder
+      path: /data/configs
+  #
+  preload:
+    bootstrap:
+      provider:
+        type: git
+        delete_git_dir: false
+        depth: null
+      source: https://github.com/EliteaAI/bootstrap.git
+      branch: ${ELITEA_RELEASE}

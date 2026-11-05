@@ -1,0 +1,11 @@
+# Deployment configuration for the Questionnaire plugin (values come from envs/*.env).
+# Defaults for everything not listed here live in plugins/questionnaire_plugin/config.yml.
+service_location_url: ${APP_URL}
+platform_api_url: ${PLATFORM_API_URL}
+
+ai_run_platform_url: ${AI_RUN_PLATFORM_URL}
+ai_run_platform_token: ${AI_RUN_PLATFORM_TOKEN}
+
+database_url: ${QUESTIONNAIRE_DATABASE_URL}
+ui_host_shared_secret: ${UI_HOST_SHARED_SECRET}
+credential_key: ${QUESTIONNAIRE_CREDENTIAL_KEY}
