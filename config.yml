@@ -1,0 +1,29 @@
+# Default plugin configuration. Deployment values override these in
+# configs/questionnaire_plugin.yml (see envs/default.env for the variables).
+
+service_location_url: http://127.0.0.1:8080
+platform_api_url: ""
+
+# Registration with the platform (empty = do not register)
+ai_run_platform_url: ""
+ai_run_platform_token: ""
+ai_run_platform_verify: false
+ai_run_platform_timeout: 120
+ai_run_platform_delay: 5
+
+# Application database (SQLAlchemy URL). Required; the plugin refuses to start without it.
+database_url: ""
+
+# Shared secret that ui_host injects into every proxied request as
+# X-Questionnaire-Proxy-Secret. Required; the plugin refuses to start without it.
+ui_host_shared_secret: ""
+
+# Fernet key for run credentials at rest. Required from M1 on; optional in M0.
+credential_key: ""
+
+# Project roles are cached per (user, project) for this many seconds
+roles_cache_seconds: 300
+
+# Ceilings (PLAN.md §4.1)
+installation_max_runs: 4
+lease_seconds: 60

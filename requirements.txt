@@ -1,0 +1,16 @@
+# Questionnaire plugin dependencies, pinned exactly (rules/security.md: supply chain).
+# Deliberately NO elitea-sdk (PLAN.md §2.3): the platform is reached over REST only.
+# Packages shipped by the Pylon base image (Flask, requests, PyYAML, gevent) are not
+# repeated here; pydantic and cryptography are pinned so the worker image gets the
+# same versions as the API container.
+SQLAlchemy==2.1.8
+alembic==1.20.1
+psycopg[binary]==3.3.8
+httpx==0.28.1
+pydantic==2.14.3
+cryptography==50.0.2
+openai==2.54.0
+anthropic==0.125.0
+openpyxl==3.1.5
+python-docx==1.2.0
+pypdf==6.21.4

@@ -1,0 +1,183 @@
+"""Stage runner (PLAN.md §5 skeleton). Each stage is a class with ``execute(ctx)``;
+the runner checkpoints the run's status before and after every stage with a fenced
+write, so a run always resumes at the stage it was in when the worker died."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Protocol, Sequence
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from ..db.base import utcnow
+from ..db.models import Run, RunEvent
+from ..runs import lifecycle
+from ..runs.leasing import LeaseLost, fenced_update, release
+
+log = logging.getLogger(__name__)
+
+ERROR_TEXT_LIMIT = 1000
+
+
+class RunCancelled(RuntimeError):
+    pass
+
+
+@dataclass
+class LeaseHandle:
+    """Shared between the heartbeat thread and the stage runner."""
+
+    worker_id: str
+    lost: threading.Event = field(default_factory=threading.Event)
+    stop: threading.Event = field(default_factory=threading.Event)
+
+    def check(self) -> None:
+        if self.lost.is_set():
+            raise LeaseLost("lease lost")
+
+
+@dataclass
+class RunContext:
+    run_id: int
+    project_id: int
+    session_factory: sessionmaker
+    lease: LeaseHandle
+    stage_name: str = ""
+
+    def check(self) -> None:
+        """Cooperative cancellation point: lease lost or cancel requested."""
+        self.lease.check()
+        with self.session_factory() as session:
+            cancel = session.get(Run, self.run_id)
+            if cancel is not None and cancel.cancel_requested:
+                raise RunCancelled("cancel requested")
+
+    def event(self, message: str, level: str = "info", **data) -> None:
+        with self.session_factory() as session:
+            session.add(RunEvent(project_id=self.project_id, run_id=self.run_id, ts=utcnow(), level=level,
+                                 stage=self.stage_name or None, message=message[:ERROR_TEXT_LIMIT], data=data))
+            session.commit()
+
+
+class Stage(Protocol):
+    name: str          # run.stage while executing
+    status: str        # run.status while executing (a lifecycle WORKER_STAGE)
+
+    def execute(self, ctx: RunContext) -> None: ...
+
+
+@dataclass(frozen=True)
+class NoopStage:
+    name: str
+    status: str
+
+    def execute(self, ctx: RunContext) -> None:
+        ctx.check()
+
+
+@dataclass(frozen=True)
+class BlockingStage:
+    """Test-only stage: holds the run until the lease is lost or the process dies.
+    Used by the integration test that kills a worker and expects a takeover."""
+
+    name: str
+    status: str
+    tick_seconds: float = 0.1
+
+    def execute(self, ctx: RunContext) -> None:
+        while True:
+            ctx.lease.check()
+            if ctx.lease.stop.is_set():
+                raise LeaseLost("worker stopping")
+            time.sleep(self.tick_seconds)
+
+
+def noop_stage_set() -> list[Stage]:
+    """M0 scaffold: every worker stage succeeds immediately, so a run moves
+    ``created -> ... -> finished`` and exercises leasing, checkpoints and events."""
+    return [NoopStage(name=status, status=status) for status in lifecycle.WORKER_STAGES]
+
+
+def blocking_stage_set() -> list[Stage]:
+    return [BlockingStage(name="syncing", status=lifecycle.SYNCING)]
+
+
+STAGE_SETS: dict[str, Callable[[], list[Stage]]] = {
+    "noop": noop_stage_set,
+    "block_forever": blocking_stage_set,
+}
+
+
+def stage_set_by_name(name: str) -> list[Stage]:
+    try:
+        return STAGE_SETS[name]()
+    except KeyError as exc:
+        raise ValueError(f"unknown stage set {name!r}; known: {sorted(STAGE_SETS)}") from exc
+
+
+class StageRunner:
+    def __init__(self, stages: Sequence[Stage], session_factory: sessionmaker) -> None:
+        if not stages:
+            raise ValueError("at least one stage is required")
+        self.stages = list(stages)
+        self.session_factory = session_factory
+
+    def _checkpoint(self, ctx: RunContext, **values) -> None:
+        with self.session_factory() as session:
+            fenced_update(session, ctx.run_id, ctx.lease.worker_id, **values)
+            session.commit()
+
+    def _resume_index(self, run: Run) -> int:
+        """Index of the stage to (re)start: the stage the run was in, else the first."""
+        for index, stage in enumerate(self.stages):
+            if run.status == stage.status or run.stage == stage.name:
+                return index
+        return 0
+
+    def run(self, ctx: RunContext) -> str:
+        """Drive the run to a terminal or user-driven state; returns the final status."""
+        with self.session_factory() as session:
+            run = session.get(Run, ctx.run_id)
+            if run is None:
+                raise LeaseLost(f"run {ctx.run_id} vanished")
+            start = self._resume_index(run)
+            started_at = run.started_at or utcnow()
+        self._checkpoint(ctx, started_at=started_at)
+        try:
+            for stage in self.stages[start:]:
+                ctx.stage_name = stage.name
+                ctx.check()
+                self._checkpoint(ctx, status=stage.status, stage=stage.name, error=None)
+                ctx.event(f"stage {stage.name} started")
+                began = time.monotonic()
+                stage.execute(ctx)
+                ctx.event(f"stage {stage.name} finished", duration_ms=int((time.monotonic() - began) * 1000))
+            self._checkpoint(ctx, status=lifecycle.FINISHED, stage=None, finished_at=utcnow(),
+                             worker_credential=None)
+            ctx.event("run finished")
+            final = lifecycle.FINISHED
+        except RunCancelled:
+            self._checkpoint(ctx, status=lifecycle.CANCELLED, finished_at=utcnow(), worker_credential=None)
+            ctx.event("run cancelled", level="warning")
+            final = lifecycle.CANCELLED
+        except LeaseLost:
+            # Another worker owns the run now (or we are shutting down). Say nothing to
+            # the run row: the new owner's writes must win.
+            log.warning("run %s: lease lost in stage %s", ctx.run_id, ctx.stage_name)
+            return "lease_lost"
+        except Exception as exc:  # pylint: disable=W0703
+            message = f"{exc.__class__.__name__}: {exc}"[:ERROR_TEXT_LIMIT]
+            log.exception("run %s failed in stage %s", ctx.run_id, ctx.stage_name)
+            try:
+                self._checkpoint(ctx, status=lifecycle.FAILED, error=message)
+                ctx.event("run failed", level="error", error=message)
+            except LeaseLost:
+                return "lease_lost"
+            final = lifecycle.FAILED
+        with self.session_factory() as session:
+            release(session, ctx.run_id, ctx.lease.worker_id)
+        return final

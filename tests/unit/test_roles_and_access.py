@@ -1,0 +1,60 @@
+import pytest
+
+from plugins.questionnaire_plugin.core.access import decide
+from plugins.questionnaire_plugin.core.platform.roles import (
+    CachingRoleResolver, RoleSet, RpcRoleResolver, StaticRoleResolver,
+)
+
+
+def test_roleset_rules():
+    assert RoleSet.of(["admin"]).is_admin and RoleSet.of(["Project Admin"]).is_admin
+    assert RoleSet.of(["viewer"]).is_viewer_only and not RoleSet.of(["viewer"]).can_edit
+    assert RoleSet.of(["editor"]).can_edit and not RoleSet.of(["editor"]).is_admin
+    assert not RoleSet.of([]).is_member
+
+
+def test_rpc_resolver_reads_role_names():
+    class Rpc:
+        def admin_get_user_roles(self, project_id, user_id):
+            assert (project_id, user_id) == (5, 7)
+            return [{"id": 1, "name": "editor"}, {"id": 2, "name": "viewer"}, "junk"]
+    assert RpcRoleResolver(Rpc()).resolve(5, 7).names == frozenset({"editor", "viewer"})
+
+
+def test_cache_ttl_and_failure_not_cached():
+    inner = StaticRoleResolver({(1, 1): ["editor"]})
+    now = [100.0]
+    cache = CachingRoleResolver(inner, ttl_seconds=300, clock=lambda: now[0])
+    assert cache.resolve(1, 1).can_edit and inner.calls == 1
+    cache.resolve(1, 1); assert inner.calls == 1
+    now[0] += 301
+    cache.resolve(1, 1); assert inner.calls == 2
+
+    class Failing:
+        def resolve(self, p, u):
+            raise RuntimeError("bus down")
+    failing = CachingRoleResolver(Failing(), ttl_seconds=300)
+    with pytest.raises(RuntimeError):
+        failing.resolve(1, 1)
+
+
+@pytest.mark.parametrize("method,path,roles,allowed", [
+    ("GET", "/backend/runs", ["viewer"], True),
+    ("POST", "/backend/runs", ["viewer"], False),
+    ("POST", "/backend/runs", ["editor"], True),
+    ("DELETE", "/backend/runs/1", ["editor"], False),
+    ("DELETE", "/backend/runs/1", ["admin"], True),
+    ("GET", "/backend/settings", ["editor"], False),
+    ("GET", "/backend/settings", ["admin"], True),
+    ("PUT", "/backend/settings/x", ["editor"], False),
+    ("GET", "/ui/", ["viewer"], True),
+    ("GET", "/backend/runs", [], False),
+])
+def test_policy_matrix(method, path, roles, allowed):
+    assert decide(method, path, RoleSet.of(roles)).allowed is allowed
+
+
+def test_admin_prefix_has_a_path_boundary():
+    assert decide("GET", "/backend/settings", RoleSet.of(["editor"])).allowed is False
+    assert decide("GET", "/backend/settings/run.retries", RoleSet.of(["editor"])).allowed is False
+    assert decide("GET", "/backend/settings_summary", RoleSet.of(["editor"])).allowed is True

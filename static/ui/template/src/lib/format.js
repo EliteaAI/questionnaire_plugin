@@ -1,0 +1,45 @@
+const EMPTY = '–'
+
+const dateFmt = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+})
+
+// "5 Nov 2026, 21:40"
+export function formatDate(iso) {
+  if (!iso) return EMPTY
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? EMPTY : dateFmt.format(date).replace(' at ', ', ')
+}
+
+// "2 h 10 min", "1 h 05 min", "12 min", "45 s"
+export function formatDuration(seconds) {
+  if (seconds == null || Number.isNaN(Number(seconds))) return EMPTY
+  const total = Math.round(Number(seconds))
+  if (total < 60) return `${total} s`
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  if (hours === 0) return `${minutes} min`
+  return `${hours} h ${String(minutes).padStart(2, '0')} min`
+}
+
+export function formatMoney(cost) {
+  if (!cost || cost.amount == null) return EMPTY
+  try {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: cost.currency || 'USD' }).format(cost.amount)
+  } catch {
+    return `${cost.amount} ${cost.currency || ''}`.trim()
+  }
+}
+
+// Accepts a language name or an ISO code ("hu" -> "Hungarian").
+export function formatLanguage(value) {
+  if (!value) return EMPTY
+  if (/^[a-z]{2,3}(-[A-Za-z]{2})?$/.test(value)) {
+    try {
+      return new Intl.DisplayNames(['en'], { type: 'language' }).of(value) || value
+    } catch {
+      return value
+    }
+  }
+  return value
+}
