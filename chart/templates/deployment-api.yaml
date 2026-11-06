@@ -1,0 +1,166 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "questionnaire.fullname" . }}
+  labels:
+    {{- include "questionnaire.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.api.replicaCount }}
+  {{- with .Values.api.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "questionnaire.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "questionnaire.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+    spec:
+      serviceAccountName: {{ include "questionnaire.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
+      containers:
+        - name: questionnaire
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: NAME
+              value: pylon-questionnaire
+            - name: PYLON_WEB_RUNTIME
+              value: {{ .Values.api.pylonRuntime }}
+            - name: PYLON_CONFIG_SEED
+              value: file:/data/pylon.yml
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: APP_URL
+              value: {{ include "questionnaire.serviceLocationUrl" . | quote }}
+            - name: PLATFORM_API_URL
+              value: {{ .Values.config.platformApiUrl | quote }}
+            - name: ELITEA_RELEASE
+              value: {{ .Values.config.eliteaRelease | quote }}
+            - name: LICENSE_USERNAME
+              value: {{ .Values.config.licenseUsername | quote }}
+            - name: AI_RUN_PLATFORM_URL
+              value: {{ .Values.config.aiRunPlatformUrl | quote }}
+            - name: REDIS_HOST
+              value: {{ .Values.redis.host | quote }}
+            - name: REDIS_PORT
+              value: {{ .Values.redis.port | quote }}
+            - name: REDIS_SSL
+              value: {{ .Values.redis.ssl | quote }}
+            - name: NAME_PREFIX
+              value: {{ .Values.redis.namePrefix | quote }}
+            - name: QUESTIONNAIRE_WORKER_MAX_RUNS
+              value: {{ .Values.worker.maxRunsPerWorker | quote }}
+            - name: QUESTIONNAIRE_INSTALLATION_MAX_RUNS
+              value: {{ .Values.worker.installationMaxRuns | quote }}
+            - name: QUESTIONNAIRE_LEASE_SECONDS
+              value: {{ .Values.worker.leaseSeconds | quote }}
+            - name: QUESTIONNAIRE_HEARTBEAT_SECONDS
+              value: {{ .Values.worker.heartbeatSeconds | quote }}
+            - name: QUESTIONNAIRE_POLL_SECONDS
+              value: {{ .Values.worker.pollSeconds | quote }}
+            {{- include "questionnaire.secretEnv" (dict "name" "QUESTIONNAIRE_DATABASE_URL" "key" "database-url" "ctx" .) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "UI_HOST_SHARED_SECRET" "key" "ui-host-shared-secret" "ctx" .) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "QUESTIONNAIRE_CREDENTIAL_KEY" "key" "credential-key" "ctx" .) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "AI_RUN_PLATFORM_TOKEN" "key" "ai-run-platform-token" "ctx" . "optional" true) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "REDIS_PASSWORD" "key" "redis-password" "ctx" . "optional" true) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "RPC_HMAC_KEY" "key" "rpc-hmac-key" "ctx" . "optional" true) | nindent 12 }}
+            {{- include "questionnaire.secretEnv" (dict "name" "LICENSE_PASSWORD" "key" "license-password" "ctx" . "optional" true) | nindent 12 }}
+            {{- range $key, $value := .Values.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.healthCheck.liveness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.healthCheck.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthCheck.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthCheck.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthCheck.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.healthCheck.readiness.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.healthCheck.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.healthCheck.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.healthCheck.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.healthCheck.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: pylon-config
+              mountPath: /data/pylon.yml
+              subPath: pylon.yml
+            - name: plugin-config
+              mountPath: /data/configs/questionnaire_plugin.yml
+              subPath: questionnaire_plugin.yml
+            - name: bootstrap-config
+              mountPath: /data/configs/bootstrap.yml
+              subPath: bootstrap.yml
+      volumes:
+        # No PVC: PostgreSQL and the platform artifact store hold all state.
+        - name: data
+          emptyDir: {}
+        - name: pylon-config
+          configMap:
+            name: {{ include "questionnaire.fullname" . }}-config
+            items:
+              - key: pylon.yml
+                path: pylon.yml
+        - name: plugin-config
+          configMap:
+            name: {{ include "questionnaire.fullname" . }}-config
+            items:
+              - key: questionnaire_plugin.yml
+                path: questionnaire_plugin.yml
+        - name: bootstrap-config
+          configMap:
+            name: {{ include "questionnaire.fullname" . }}-config
+            items:
+              - key: bootstrap.yml
+                path: bootstrap.yml
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,23 @@
+/.venv/
+/.idea
+/envs/override.env
+
+# OS files
+.DS_Store
+
+# IDE
+.vscode/
+
+# Python cache
+**/__pycache__/
+*.pyc
+*.pyo
+**/.pytest_cache/
+
+# runtime artefacts of the pylon container (regenerated on start)
+/pylon_questionnaire/cache/*
+/pylon_questionnaire/requirements/*
+/pylon_questionnaire/plugins/*
+/pylon_questionnaire/pylon.db
+
+**.env

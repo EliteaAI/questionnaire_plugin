@@ -1,0 +1,135 @@
+# Questionnaire Plugin Helm Chart Values
+# Two Deployments: api (Pylon, serves API/UI) and worker (run executor).
+# No PVC, no ingress, no K8s Jobs: state lives in PostgreSQL and the
+# platform artifact store. The Service is cluster-internal only.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# API pod image (Pylon host; the plugin is cloned by the bootstrap plugin)
+image:
+  repository: ghcr.io/eliteaai/pylon
+  tag: "1.2.31"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+api:
+  replicaCount: 1
+  strategy: {}
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+  # Pylon runtime (gevent for async I/O)
+  pylonRuntime: gevent
+  terminationGracePeriodSeconds: 120
+
+worker:
+  image:
+    repository: ghcr.io/eliteaai/questionnaire-worker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  strategy: {}
+  resources:
+    requests:
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+  # Runs in flight finish or hand over their lease on shutdown
+  terminationGracePeriodSeconds: 600
+  # Ceilings (PLAN section 4.1)
+  maxRunsPerWorker: 2
+  installationMaxRuns: 4
+  leaseSeconds: 60
+  heartbeatSeconds: 20
+  pollSeconds: 2
+
+service:
+  type: ClusterIP
+  port: 8080
+
+config:
+  # URL at which pylon_main reaches this provider.
+  # Leave empty to auto-generate from the release name:
+  #   http://<fullname>.<namespace>.svc.cluster.local:<port>
+  serviceLocationUrl: ""
+  # Platform API base URL, as reachable from inside the cluster
+  platformApiUrl: ""
+  # Descriptor registration endpoint, e.g.
+  #   http://<pylon-main>:8080/api/v2/elitea_core/register_descriptor/administration/1
+  aiRunPlatformUrl: ""
+  # Bootstrap plugin branch / plugin release
+  eliteaRelease: main
+  # Optional override of the plugin release only (bootstrap.yml); empty uses eliteaRelease
+  pluginBranch: main
+  # Pylon log level: debug, info, warning, error
+  pylonLogLevel: info
+  licenseUsername: ""
+
+# Platform Redis (Pylon RPC bus, used for project roles). Same values as the platform.
+redis:
+  host: redis
+  port: 6379
+  ssl: false
+  namePrefix: centry
+
+# Extra environment variables for both Deployments (plain values only)
+env: {}
+
+# Secrets. Either reference an existing Secret or let the chart create one.
+# Expected keys (same names in both cases):
+#   database-url, ui-host-shared-secret, credential-key, ai-run-platform-token,
+#   redis-password, rpc-hmac-key, license-password
+# Keys for ai-run-platform-token, redis-password, rpc-hmac-key and license-password
+# are optional in the pod spec; the first three are required for a working install.
+secrets:
+  existingSecret: ""
+  # Inline values (used only when existingSecret is empty). Prefer existingSecret.
+  databaseUrl: ""
+  uiHostSharedSecret: ""
+  credentialKey: ""
+  aiRunPlatformToken: ""
+  redisPassword: ""
+  rpcHmacKey: ""
+  licensePassword: ""
+
+securityContext:
+  runAsUser: 33
+  runAsGroup: 33
+
+podSecurityContext:
+  runAsNonRoot: true
+  fsGroup: 33  # www-data group
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Applies to the API Deployment only
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+healthCheck:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 60
+    periodSeconds: 30
+    timeoutSeconds: 10
+    failureThreshold: 5
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
