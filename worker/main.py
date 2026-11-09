@@ -25,6 +25,8 @@ from sqlalchemy.orm import sessionmaker
 from ..core.db.base import make_engine, make_session_factory
 from ..core.db.migrate import wait_for_head
 from ..core.db.models import Run
+from ..core.crypto import CredentialBox, CredentialError
+from ..core.pipeline.runtime import RunServices
 from ..core.pipeline.stages import LeaseHandle, RunContext, StageRunner, stage_set_by_name
 from ..core.runs.leasing import claim_run, heartbeat
 from ..core.settings import Settings, SettingsError
@@ -40,8 +42,9 @@ def make_worker_id() -> str:
 
 class Worker:
     def __init__(self, settings: Settings, session_factory: sessionmaker, *, worker_id: str | None = None,
-                 shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS) -> None:
+                 shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS, services=None) -> None:
         self.settings = settings
+        self.services = services
         self.session_factory = session_factory
         self.worker_id = worker_id or make_worker_id()
         self.shutdown_grace_seconds = shutdown_grace_seconds
@@ -110,7 +113,8 @@ class Worker:
         self.claimed_total += 1
         log.info("worker %s: claimed run %s (project %s, attempt %s)", self.worker_id, run_id, project_id, run.attempt)
         handle = LeaseHandle(worker_id=self.worker_id)
-        ctx = RunContext(run_id=run_id, project_id=project_id, session_factory=self.session_factory, lease=handle)
+        ctx = RunContext(run_id=run_id, project_id=project_id, session_factory=self.session_factory, lease=handle,
+                         services=self.services)
         thread = threading.Thread(target=self._execute, args=(ctx,), name=f"run-{run_id}", daemon=True)
         with self._lock:
             self._active[run_id] = (handle, thread)
@@ -162,13 +166,30 @@ def configure_logging() -> None:
     )
 
 
-def main() -> int:
+def production_services(settings: Settings):
+    """Platform and model clients for the real stage sets; ``None`` for the scaffold sets."""
+    if settings.stage_set in ("noop", "block_forever"):
+        return None
+    if not settings.platform_api_url:
+        raise SettingsError(f"PLATFORM_API_URL is required for stage set {settings.stage_set}")
+    try:
+        return RunServices(settings.platform_api_url, CredentialBox(settings.credential_key),
+                           verify_tls=settings.platform_tls_verify)
+    except CredentialError as exc:
+        raise SettingsError(str(exc)) from exc
+
+
+def main(services_factory=None) -> int:
+    """Worker entrypoint. ``services_factory(settings)`` builds the services; the production
+    entrypoint always uses ``production_services`` (tests pass their own factory in code,
+    never through the environment)."""
     configure_logging()
     if os.environ.get("WORKER_MODE", "") != "1":
         log.error("refusing to start: WORKER_MODE is not 1")
         return 2
     try:
         settings = Settings.from_env()
+        services = (services_factory or production_services)(settings)
     except SettingsError as exc:
         log.error("invalid settings: %s", exc)
         return 2
@@ -177,6 +198,7 @@ def main() -> int:
     worker = Worker(
         settings, make_session_factory(engine),
         shutdown_grace_seconds=float(os.environ.get("QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS", DEFAULT_SHUTDOWN_GRACE_SECONDS)),
+        services=services,
     )
     signal.signal(signal.SIGTERM, worker.request_stop)
     signal.signal(signal.SIGINT, worker.request_stop)

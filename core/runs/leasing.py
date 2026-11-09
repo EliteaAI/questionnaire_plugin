@@ -50,6 +50,7 @@ def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installat
     the installation ceiling is reached. The caller must not hold an open transaction."""
     now = clock()
     _advisory_lock(session)
+    finalise_orphaned_cancels(session, now)
     if count_leased(session, now) >= installation_max_runs:
         session.commit()   # end the (read-only) transaction without expiring loaded rows
         return None
@@ -75,6 +76,21 @@ def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installat
         run.status = lifecycle.QUEUED
     session.commit()
     return run
+
+
+def finalise_orphaned_cancels(session: Session, now: dt.datetime) -> int:
+    """A cancel requested while a worker held the run is honoured by that worker at its next
+    checkpoint. If the worker died first, nobody owns the run any more and the claim query
+    skips it, so it would stay in its stage forever: finish it here as cancelled (finished
+    answers are kept, the stored credential is dropped). Does not commit."""
+    result = session.execute(
+        update(Run)
+        .where(Run.cancel_requested.is_(True), Run.status.in_(lifecycle.CLAIMABLE),
+               (Run.lease_until.is_(None)) | (Run.lease_until < now))
+        .values(status=lifecycle.CANCELLED, finished_at=now, lease_owner=None, lease_until=None,
+                worker_credential=None, updated_at=now)
+    )
+    return int(result.rowcount or 0)
 
 
 def heartbeat(session: Session, worker_id: str, run_ids: list[int], *, lease_seconds: int,

@@ -12,7 +12,7 @@ from functools import lru_cache
 from importlib import resources
 from typing import Any
 
-PROMPT_STAGES = ("extraction", "answering")
+PROMPT_STAGES = ("extraction", "understanding", "answering", "judge")
 
 
 @lru_cache(maxsize=1)

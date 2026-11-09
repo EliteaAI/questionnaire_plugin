@@ -84,13 +84,22 @@ def session_factory(sqlite_url):
     engine.dispose()
 
 
-def make_plugin_app(session_factory, settings, role_resolver):
-    """Flask app with the plugin's real routes and guard, bound to a fake Module."""
+def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm=None):
+    """Flask app with the plugin's real routes and guard, bound to a fake Module.
+
+    ``platform`` is the FakePlatformClient the routes get from ``module.platform_client()``.
+    """
     import flask
+    import importlib
+    import inspect
     from pylon.core.tools import web as web_stub
-    from plugins.questionnaire_plugin.routes import api, health, ui, descriptor as descriptor_route  # noqa: F401
+    from plugins.questionnaire_plugin.core.crypto import CredentialBox
+    from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
     from plugins.questionnaire_plugin.methods.descriptor import Method as DescriptorMethod
     from plugins.questionnaire_plugin.web.auth import install_guard
+
+    route_modules = [importlib.import_module(f"plugins.questionnaire_plugin.routes.{name}")
+                     for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation")]
 
     class FakeModule(DescriptorMethod):
         pass
@@ -100,9 +109,16 @@ def make_plugin_app(session_factory, settings, role_resolver):
     module.session_factory = session_factory
     module.engine = session_factory.kw["bind"]
     module.start_time = 0
-    for name in ("api_me", "api_runs_list", "api_runs_create", "api_run_get", "api_run_delete",
-                 "api_settings_list", "api_settings_put", "api_settings_reset"):
-        setattr(module, name, functools.partial(getattr(api.Route, name), module))
+    module.platform = platform if platform is not None else FakePlatformClient()
+    module.platform_client = lambda: module.platform
+    module.llm = llm
+    module.llm_client = (lambda project_id: module.llm) if llm is not None else None
+    if llm is None:
+        del module.llm_client
+    module.credential_box = lambda: CredentialBox(settings.credential_key) if settings.credential_key else None
+    for mod in route_modules:
+        for name, fn in inspect.getmembers(mod.Route, inspect.isfunction):
+            setattr(module, name, functools.partial(fn, module))
     app = flask.Flask("questionnaire-test")
     app.config["TESTING"] = True
     for rule, endpoint, obj, options in web_stub.routes_registry.get("plugins.questionnaire_plugin", []):

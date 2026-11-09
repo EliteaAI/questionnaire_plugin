@@ -1,0 +1,144 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  Alert, Box, Button, CircularProgress, Link, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography,
+} from '@mui/material'
+import AddIcon from '@mui/icons-material/Add'
+import AddSourceCard from '../components/AddSourceCard.jsx'
+import PageHeader from '../components/PageHeader.jsx'
+import SourceDetail from '../components/SourceDetail.jsx'
+import StatusChip from '../components/StatusChip.jsx'
+import { ACCESS_DENIED_MESSAGE, apiGet, apiPost } from '../lib/api.js'
+import { formatDate, formatLabel } from '../lib/format.js'
+
+const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
+const POLL_MS = 5000
+const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }
+const TYPES = { uploaded_files: 'Uploaded files' }
+
+// A running sync wins over the stored status; a failed sync reads "Sync failed", not "Error".
+const chipStatus = source => (source.sync_state === 'indexing' ? 'indexing' : source.status === 'error' ? 'sync_failed' : source.status)
+
+export default function SourcesPage({ me }) {
+  const [state, setState] = useState({ status: 'loading', items: [], error: null })
+  const [selectedId, setSelectedId] = useState(null)
+  const [adding, setAdding] = useState(false)
+  const [actionError, setActionError] = useState(null)
+
+  const load = useCallback(signal => apiGet('/sources', { signal })
+    .then(data => setState({ status: 'ready', items: data.items || [], error: null }))
+    .catch(error => {
+      if (error.name === 'AbortError') return
+      // A failed poll keeps the table on screen.
+      setState(prev => (prev.status === 'ready' ? prev : {
+        status: 'error', items: [],
+        error: error.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load sources. Try again in a moment.',
+      }))
+    }), [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [load])
+
+  const indexing = state.items.some(source => source.sync_state === 'indexing')
+  useEffect(() => {
+    if (!indexing) return undefined
+    const controller = new AbortController()
+    const timer = setInterval(() => load(controller.signal), POLL_MS)
+    return () => { clearInterval(timer); controller.abort() }
+  }, [indexing, load])
+
+  async function sync(id) {
+    setActionError(null)
+    try {
+      await apiPost(`/sources/${id}/sync`, {})
+    } catch (error) {
+      setActionError(error.message)
+    }
+    load()
+  }
+
+  function created(source) {
+    setAdding(false)
+    setSelectedId(source.id)
+    load()
+  }
+
+  const selected = state.items.find(source => source.id === selectedId)
+
+  return (
+    <Box component="section" aria-labelledby="sources-h">
+      <PageHeader
+        id="sources-h" title="Sources" description={DESCRIPTION}
+        action={me.can_edit && !adding ? <Button variant="contained" startIcon={<AddIcon />} onClick={() => setAdding(true)}>Add source</Button> : null}
+      />
+      {adding && <AddSourceCard onCreated={created} onCancel={() => setAdding(false)} />}
+      {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)} sx={{ mb: 2 }}>{actionError}</Alert>}
+      {state.status === 'loading' && (
+        <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary' }}>
+          <CircularProgress size={16} aria-hidden /> Loading sources
+        </Box>
+      )}
+      {state.status === 'error' && <Alert severity="error" variant="outlined">{state.error}</Alert>}
+      {state.status === 'ready' && state.items.length === 0 && (
+        <Paper variant="outlined" sx={{ px: 4, py: 6 }}>
+          <Typography component="h2" variant="h2">No sources yet</Typography>
+          <Typography color="text.secondary" sx={{ mt: 1 }}>
+            {me.can_edit ? 'Add a source and upload the documents that answers should come from.' : 'An editor needs to add a source first.'}
+          </Typography>
+        </Paper>
+      )}
+      {state.status === 'ready' && state.items.length > 0 && (
+        <Paper variant="outlined">
+          <TableContainer>
+            <Table>
+              <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Sources</caption>
+              <TableHead>
+                <TableRow>
+                  {['Name', 'Type', 'Role', 'Last sync', 'Items', 'Status'].map(h => <TableCell key={h} component="th" scope="col">{h}</TableCell>)}
+                  {me.can_edit && <TableCell component="th" scope="col" align="right"><Box component="span" sx={SR_ONLY}>Actions</Box></TableCell>}
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {state.items.map(source => {
+                  const open = source.id === selectedId
+                  return (
+                    <TableRow key={source.id} hover selected={open} onClick={() => setSelectedId(open ? null : source.id)} sx={{ cursor: 'pointer' }}>
+                      <TableCell sx={{ fontWeight: 600 }}>
+                        <Link component="button" type="button" underline="hover" aria-expanded={open} sx={{ font: 'inherit', fontWeight: 600, textAlign: 'left' }}>
+                          {source.name}
+                        </Link>
+                      </TableCell>
+                      <TableCell>{TYPES[source.type] || formatLabel(source.type)}</TableCell>
+                      <TableCell>{formatLabel(source.role)}</TableCell>
+                      <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(source.last_sync_at)}</TableCell>
+                      <TableCell>{source.item_count ?? 0}</TableCell>
+                      <TableCell><StatusChip status={chipStatus(source)} /></TableCell>
+                      {me.can_edit && (
+                        <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
+                          <Button size="small" variant="text" onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
+                            Upload files
+                          </Button>
+                          <Button size="small" variant="text" disabled={source.sync_state === 'indexing'} onClick={event => { event.stopPropagation(); sync(source.id) }}>
+                            Sync now
+                          </Button>
+                        </TableCell>
+                      )}
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </Paper>
+      )}
+      {selected && (
+        <SourceDetail
+          key={selected.id} source={selected} canEdit={me.can_edit}
+          onSync={sync} onChanged={load} onClose={() => setSelectedId(null)}
+        />
+      )}
+    </Box>
+  )
+}

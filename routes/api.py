@@ -14,8 +14,10 @@ from sqlalchemy import func, select
 from pylon.core.tools import log, web
 
 from ..core.db.base import utcnow
-from ..core.db.models import Run, RunEvent
+from ..core.db.models import Run, RunEvent, RunExport, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
+from ..core.pipeline.runtime import runs_bucket
+from ..core.platform.errors import PlatformError
 from ..core.runs import lifecycle
 from ..core.runs.serialize import ValidationFailure, clamp_page, run_to_dict, validate_new_run
 from ..core.runs.settings_store import (
@@ -77,12 +79,24 @@ class Route:
         except ValidationFailure as exc:
             return _error(400, str(exc))
         with self.session_factory() as session:
+            if data["source_ids"]:
+                found = {s.id for s in session.execute(scoped_select(
+                    Source, actor.project_id, Source.id.in_(data["source_ids"]), Source.is_deleted.is_(False))).scalars()}
+                missing = [i for i in data["source_ids"] if i not in found]
+                if missing:
+                    return _error(400, f"unknown sources: {missing}")
             run = new_scoped(Run, actor.project_id, name=data["name"], extra_context=data["extra_context"],
-                             status=lifecycle.CREATED, started_by=actor.user_id)
+                             source_ids=data["source_ids"], status=lifecycle.DRAFT, started_by=actor.user_id)
             session.add(run)
             session.flush()
             session.add(new_scoped(RunEvent, actor.project_id, run_id=run.id, ts=run.created_at,
                                    message="run created", data={"user_id": actor.user_id}))
+            try:
+                self.platform_client().ensure_bucket(actor.project_id, runs_bucket(actor.project_id))
+            except PlatformError as exc:
+                session.rollback()
+                log.warning("run bucket could not be created: %s", exc.kind)
+                return _error(502, f"platform error: {exc.kind}")
             session.commit()
             body = run_to_dict(run)
         log.info("project %s: run %s created by user %s", actor.project_id, body["id"], actor.user_id)
@@ -99,7 +113,10 @@ class Route:
                 scoped_select(RunEvent, actor.project_id, RunEvent.run_id == run.id)
                 .order_by(RunEvent.id.desc()).limit(50)
             ).scalars().all()
-            body = run_to_dict(run)
+            exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
+                                      .order_by(RunExport.id.desc())).scalars().all()
+            from ..core.export.service import export_to_dict
+            body = run_to_dict(run, exports=[export_to_dict(e) for e in exports])
             body["events"] = [
                 {"ts": e.ts.isoformat(), "level": e.level, "stage": e.stage, "message": e.message, "data": e.data}
                 for e in reversed(events)

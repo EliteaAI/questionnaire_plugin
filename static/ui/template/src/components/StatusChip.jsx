@@ -1,8 +1,10 @@
 import { Box, Chip } from '@mui/material'
+import CheckIcon from '@mui/icons-material/Check'
 
 // Fixed status vocabulary: label, tone, optional spinner.
 // Keys are the backend lifecycle statuses (core/runs/lifecycle.py).
 const STATUSES = {
+  draft: { label: 'Draft', tone: 'neutral' },
   created: { label: 'Created', tone: 'neutral' },
   queued: { label: 'Queued', tone: 'neutral' },
   syncing: { label: 'Syncing', tone: 'blue', spin: true },
@@ -19,6 +21,20 @@ const STATUSES = {
   finished: { label: 'Finished', tone: 'green' },
   failed: { label: 'Failed', tone: 'red' },
   cancelled: { label: 'Cancelled', tone: 'neutral' },
+  // Source sync states.
+  new: { label: 'New', tone: 'neutral' },
+  files_pending_sync: { label: 'Files not indexed', tone: 'orange' },
+  indexing: { label: 'Indexing', tone: 'blue', spin: true },
+  ok: { label: 'Synced', tone: 'green' },
+  partial: { label: 'Partly indexed', tone: 'orange' },
+  sync_failed: { label: 'Sync failed', tone: 'red' },
+  // Answer states.
+  answered: { label: 'Answered', tone: 'green' },
+  suggested: { label: 'Suggested', tone: 'orange' },
+  not_found: { label: 'Not found', tone: 'neutral' },
+  error: { label: 'Error', tone: 'red' },
+  excluded: { label: 'Excluded', tone: 'neutral' },
+  pending: { label: 'Pending', tone: 'neutral' },
 }
 
 const TONES = {
@@ -31,7 +47,8 @@ const TONES = {
 
 const normalize = status => String(status || '').toLowerCase().trim().replace(/[\s-]+/g, '_')
 
-function Marker({ spin }) {
+function Marker({ spin, done }) {
+  if (done) return <CheckIcon sx={{ fontSize: 14 }} />
   if (!spin) return <Box component="span" sx={{ width: 6, height: 6, borderRadius: '50%', bgcolor: 'currentColor', flex: 'none' }} />
   return (
     <Box
@@ -46,13 +63,11 @@ function Marker({ spin }) {
   )
 }
 
-export default function StatusChip({ status, detail }) {
-  const known = STATUSES[normalize(status)]
-  const { label, tone, spin } = known || { label: String(status || 'Unknown'), tone: 'neutral' }
+export function ToneChip({ label, tone, spin, done }) {
   return (
     <Chip
-      icon={<Marker spin={spin} />}
-      label={detail ? `${label} ${detail}` : label}
+      icon={<Marker spin={spin} done={done} />}
+      label={label}
       sx={theme => {
         const [bg, ink] = TONES[tone](theme)
         return {
@@ -63,4 +78,10 @@ export default function StatusChip({ status, detail }) {
       }}
     />
   )
+}
+
+export default function StatusChip({ status, detail }) {
+  const known = STATUSES[normalize(status)]
+  const { label, tone, spin } = known || { label: String(status || 'Unknown'), tone: 'neutral' }
+  return <ToneChip label={detail ? `${label} ${detail}` : label} tone={tone} spin={spin} />
 }

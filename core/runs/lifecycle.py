@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
+DRAFT: Final = "draft"
 CREATED: Final = "created"
 QUEUED: Final = "queued"
 SYNCING: Final = "syncing"
@@ -22,7 +23,7 @@ FAILED: Final = "failed"
 CANCELLED: Final = "cancelled"
 
 ALL_STATUSES: Final = frozenset({
-    CREATED, QUEUED, SYNCING, EXTRACTING, REVIEW_PENDING, CHECKING_CONFIG, WAITING_CLARIFICATION,
+    DRAFT, CREATED, QUEUED, SYNCING, EXTRACTING, REVIEW_PENDING, CHECKING_CONFIG, WAITING_CLARIFICATION,
     WAITING_USER, ANSWERING, CHECKING, TRANSLATING, EXPORTING, FINISHED, PAUSED, FAILED, CANCELLED,
 })
 
@@ -34,13 +35,14 @@ WORKER_STAGES: Final = (SYNCING, EXTRACTING, CHECKING_CONFIG, ANSWERING, CHECKIN
 CLAIMABLE: Final = frozenset({CREATED, QUEUED, *WORKER_STAGES})
 
 # Stable, user-driven states: no worker touches the run until the user acts.
-USER_DRIVEN: Final = frozenset({REVIEW_PENDING, WAITING_CLARIFICATION, WAITING_USER, PAUSED, FAILED})
+USER_DRIVEN: Final = frozenset({DRAFT, REVIEW_PENDING, WAITING_CLARIFICATION, WAITING_USER, PAUSED, FAILED})
 
 TERMINAL: Final = frozenset({FINISHED, CANCELLED})
 
 PAUSE_REASONS: Final = frozenset({"cost_limit", "credential_expired", "user"})
 
 _TRANSITIONS: Final[dict[str, frozenset[str]]] = {
+    DRAFT: frozenset({QUEUED, CANCELLED}),
     CREATED: frozenset({QUEUED, SYNCING, CANCELLED}),
     QUEUED: frozenset({SYNCING, CANCELLED}),
     SYNCING: frozenset({EXTRACTING, WAITING_USER, PAUSED, FAILED, CANCELLED}),

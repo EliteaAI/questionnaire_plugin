@@ -23,14 +23,21 @@ NAMING_CONVENTION = {
     "pk": "pk_%(table_name)s",
 }
 
-# JSON on SQLite (local dev, unit tests), JSONB on PostgreSQL.
+# JSONB on PostgreSQL (production, integration tests); the JSON variant exists only for the SQLite unit-test fixtures.
 JSONType = JSON().with_variant(JSONB(), "postgresql")
-# BigInteger primary keys on PostgreSQL; SQLite autoincrement needs plain Integer.
+# BigInteger primary keys on PostgreSQL; the Integer variant exists only for the SQLite unit-test fixtures.
 PkType = BigInteger().with_variant(Integer(), "sqlite")
 
 
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
+
+
+def as_utc(value: dt.datetime | None) -> dt.datetime | None:
+    """SQLite (unit-test fixtures only) hands back naive datetimes; treat them as UTC. A no-op on PostgreSQL."""
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=dt.timezone.utc)
 
 
 class Base(DeclarativeBase):
@@ -54,7 +61,8 @@ class Timestamped:
 
 
 def make_engine(database_url: str, **kwargs: Any) -> Engine:
-    """Engine with sane pool defaults; SQLite gets foreign keys switched on."""
+    """Engine with sane pool defaults. Production and integration tests use PostgreSQL; the SQLite
+    branch serves the unit-test fixtures only (``tests/conftest.py``) and switches foreign keys on."""
     options: dict[str, Any] = {"pool_pre_ping": True}
     if database_url.startswith("sqlite"):
         options["connect_args"] = {"check_same_thread": False}

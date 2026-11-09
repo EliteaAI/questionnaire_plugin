@@ -5,17 +5,37 @@
   "run.max_references": 3,
   "run.show_suggestions": true,
   "search.results_per_query": 3,
-  "search.cut_off": 0.10,
+  "search.cut_off": 0.2,
   "search.steps": [
-    {"key": "primary_focused", "label": "Primary, focused", "enabled": true},
-    {"key": "related_items", "label": "Related items", "enabled": true},
-    {"key": "primary_all", "label": "Primary, all", "enabled": true},
-    {"key": "additional_sources", "label": "Additional sources", "enabled": true}
+    {
+      "key": "primary_focused",
+      "label": "Primary, focused",
+      "enabled": true
+    },
+    {
+      "key": "related_items",
+      "label": "Related items",
+      "enabled": true
+    },
+    {
+      "key": "primary_all",
+      "label": "Primary, all",
+      "enabled": true
+    },
+    {
+      "key": "additional_sources",
+      "label": "Additional sources",
+      "enabled": true
+    }
   ],
   "model.extraction": "",
   "model.answering": "",
   "model.translation": "",
   "model.vision": "",
+  "model.judge": "",
+  "extraction.window_rows": 60,
+  "extraction.overlap_rows": 10,
+  "search.rephrase_retries": 2,
   "upload.max_file_mb": 50,
   "upload.max_files_per_run": 10
 }

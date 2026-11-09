@@ -70,6 +70,8 @@ class SourceSync(ProjectScoped, Base):
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
     report: Mapped[dict[str, Any] | None] = _json()
+    # Set when a process claims the finished index for finalisation (status running -> finalising).
+    claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class CatalogItem(ProjectScoped, Base):
@@ -263,6 +265,8 @@ class Run(ProjectScoped, Timestamped, Base):
     language: Mapped[str | None] = mapped_column(String(16))
     extra_context: Mapped[str | None] = mapped_column(Text)
     files: Mapped[list[Any]] = _json(nullable=False, default=list)
+    # Sources chosen for this run (M1: no config yet). Ordered list of source ids.
+    source_ids: Mapped[list[Any]] = _json(nullable=False, default=list)
     sources_snapshot: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
     settings_snapshot: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
     stale_sources: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

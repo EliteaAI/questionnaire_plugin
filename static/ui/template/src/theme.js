@@ -89,6 +89,7 @@ export function createAppTheme(mode) {
               cursor: 'not-allowed',
             },
           },
+          sizeSmall: { height: 28, padding: '0 10px', fontSize: 13 },
           outlined: { borderColor: palettes[mode].divider, color: palettes[mode].text.primary },
         },
       },

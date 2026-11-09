@@ -271,6 +271,25 @@ def wait_for_terminal(
         sleep(min(poll_seconds, remaining))
 
 
+_RATE_LIMIT_TEXT = re.compile(r"error code:\s*429|rate.?limit|too many requests|no deployments available|try again in",
+                              re.I)
+_UNAVAILABLE_TEXT = re.compile(r"error code:\s*5\d\d|timed? ?out|temporarily unavailable|connection (reset|refused|error)",
+                               re.I)
+
+
+def classify_tool_error(text: str) -> PlatformError:
+    """A failed tool reports its error as text inside a successful HTTP response. Rate limits
+    and upstream outages are transient: they must be retried, never turned into a final
+    answer (PLAN.md §12, "rate limits arriving as text inside HTTP 200 bodies")."""
+    from .errors import RateLimited
+    detail = str(text)
+    if _RATE_LIMIT_TEXT.search(detail):
+        return RateLimited(detail, status=None)
+    if _UNAVAILABLE_TEXT.search(detail):
+        return PlatformUnavailable(detail)
+    return PlatformError(detail, kind="tool_failed")
+
+
 _STEPBACK_PREFIX = re.compile(r"^Found \d+ documents matching the query\n")
 
 
@@ -467,12 +486,61 @@ class PlatformClient:
             "POST", self._url("elitea_core", "tools", "prompt_lib", project_id), project_id=project_id, json_body=body
         ).json_dict()
 
-    def get_toolkit(self, project_id: int, toolkit_id: int) -> dict:
-        """GET elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>."""
+    def get_toolkit(self, project_id: int, toolkit_id: int, *, expand: bool = False) -> dict:
+        """GET elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>[?expand=true].
+
+        ``expand`` resolves credential references (e.g. the pgvector connection string)
+        and needs edit rights on the platform; ``index_data`` requires the expanded form.
+        """
         _int_id(toolkit_id, "toolkit_id")
-        return self._exchange(
-            "GET", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id), project_id=project_id
+        params = {"expand": "true"} if expand else None
+        try:
+            return self._exchange(
+                "GET", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id),
+                project_id=project_id, params=params,
+            ).json_dict()
+        except PlatformError as exc:
+            # The platform answers a missing toolkit with 400 "No such tool with id".
+            if exc.status == 400 and "no such tool" in exc.detail.lower():
+                raise NotFound(exc.detail, status=400) from exc
+            raise
+
+    def delete_toolkit(self, project_id: int, toolkit_id: int) -> None:
+        """DELETE elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>."""
+        _int_id(toolkit_id, "toolkit_id")
+        self._exchange(
+            "DELETE", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id), project_id=project_id
+        )
+
+    def list_configurations(self, project_id: int, *, type: str | None = None, include_shared: bool = True) -> list[dict]:
+        """GET configurations/configurations/<project_id>?type=...&include_shared=... (``items``)."""
+        params: dict[str, Any] = {"include_shared": _flag(include_shared), "limit": 100}
+        if type:
+            params["type"] = type
+        data = self._exchange(
+            "GET", self._url("configurations", "configurations", project_id), project_id=project_id, params=params
         ).json_dict()
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise PlatformError("configuration list has no items", kind="bad_payload", retryable=True)
+        return [i for i in items if isinstance(i, dict)]
+
+    def default_embedding_model(self, project_id: int) -> str | None:
+        """Name of the project's default embedding model (``configurations/models?section=embedding``)."""
+        data = self._exchange(
+            "GET", self._url("configurations", "models", project_id), project_id=project_id,
+            params={"include_shared": "true", "section": "embedding"},
+        ).json_dict()
+        name = data.get("default_model_name")
+        if isinstance(name, str) and name:
+            return name
+        items = data.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and item.get("default") and isinstance(item.get("name"), str):
+                    return item["name"]
+        # No default chosen by the project: never pick one silently (it decides cost and the index).
+        return None
 
     def test_toolkit_tool(
         self,
@@ -591,7 +659,7 @@ class PlatformClient:
         if inv.requires_authorization:
             raise PlatformError(inv.error or "toolkit needs authorization", kind="requires_authorization")
         if inv.success is False:
-            raise PlatformError(inv.error or "search failed", kind="tool_failed")
+            raise classify_tool_error(inv.error or "search failed")
         return parse_search_result(inv.result)
 
     # ---- artifacts
@@ -730,6 +798,22 @@ class PlatformClient:
             spent=_opt_float(raw.get("spend")) or 0.0,
             raw=raw,
         )
+
+    def default_llm_model(self, project_id: int) -> str | None:
+        """Name of the project's default chat model (``configurations/models?section=llm``)."""
+        data = self._exchange(
+            "GET", self._url("configurations", "models", project_id), project_id=project_id,
+            params={"include_shared": "true", "section": "llm"},
+        ).json_dict()
+        name = data.get("default_model_name")
+        if isinstance(name, str) and name:
+            return name
+        items = data.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and item.get("default") and isinstance(item.get("name"), str):
+                    return item["name"]
+        return None
 
     def list_models(self, project_id: int, *, include_shared: bool = True, section: str = "llm") -> list[dict]:
         """GET configurations/models/<project_id>?include_shared=...&section=... (``items``)."""
