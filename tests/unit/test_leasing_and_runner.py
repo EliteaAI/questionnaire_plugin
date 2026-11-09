@@ -56,6 +56,22 @@ def test_cancel_requested_runs_are_not_claimed(session_factory):
         assert claim_run(s, "w1", lease_seconds=60, installation_max_runs=4) is None
 
 
+def test_cancel_of_a_run_whose_worker_died_is_finalised(session_factory):
+    """Cancel requested while a worker held the run, then the worker died: the next claim
+    pass finishes the run as cancelled instead of leaving it in its stage forever."""
+    t0 = utcnow()
+    run_id = _add_run(session_factory, status=lifecycle.ANSWERING, stage="answering", lease_owner="dead",
+                      lease_until=t0 + dt.timedelta(seconds=30), cancel_requested=True, worker_credential=b"x")
+    with session_factory() as s:
+        assert claim_run(s, "w1", lease_seconds=60, installation_max_runs=4, clock=lambda: t0) is None
+        assert s.get(Run, run_id).status == lifecycle.ANSWERING          # lease still live: its owner decides
+    later = t0 + dt.timedelta(seconds=31)
+    with session_factory() as s:
+        assert claim_run(s, "w1", lease_seconds=60, installation_max_runs=4, clock=lambda: later) is None
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.CANCELLED and run.lease_owner is None and run.worker_credential is None
+
+
 def test_runner_drives_run_to_finished_with_events(session_factory):
     run_id = _add_run(session_factory)
     with session_factory() as s:

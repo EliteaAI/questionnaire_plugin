@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from ..db.models import Run, RunQuestion
 from ..db.scoped import new_scoped, scoped_query
 from ..extraction.questions import (
-    ExtractionStats, assign_numbers, detect_language, extract_sheet, mark_exact_duplicates,
+    ExtractionStats, assign_numbers, detect_language, extract_sheet, harmonise_number_column, mark_exact_duplicates,
 )
 from ..extraction.xlsx import load_sheet_blocks
 from ..runs import lifecycle
@@ -57,23 +57,27 @@ class ExtractStage:
                 data = clients.platform.download_artifact(ctx.project_id, bucket, file.get("key") or f"runs/{ctx.run_id}/input/{name}")
                 stats = ExtractionStats()
                 questions = []
+                harmonised = 0
                 for sheet in load_sheet_blocks(data):
                     if not sheet.blocks:
                         continue
-                    questions.extend(extract_sheet(
+                    sheet_questions = extract_sheet(
                         clients.llm, prompt, name, sheet, model=model,
                         window_rows=int(settings.get("extraction.window_rows", 60)),
                         overlap_rows=int(settings.get("extraction.overlap_rows", 10)),
                         stats=stats, check=ctx.check,
                         parallel=max(1, min(int(settings.get("run.parallel_calls", 4)), 16)),
-                    ))
+                    )
+                    harmonised += harmonise_number_column(sheet_questions, sheet)
+                    questions.extend(sheet_questions)
                     ctx.event(f"{name} · sheet {sheet.sheet}: {len(questions)} questions so far",
                               rows=len(sheet.blocks), windows=stats.windows)
                 assign_numbers(questions)
                 duplicates = mark_exact_duplicates(questions)
                 self._persist(ctx, name, questions, stats, duplicates, state, done)
                 ctx.event(f"{name}: {len(questions)} questions extracted ({stats.rows_skipped} header rows skipped, "
-                          f"{duplicates} exact duplicates)", model_calls=stats.model_calls,
+                          f"{duplicates} exact duplicates, {harmonised} numbers taken from the sheet's id column)",
+                          model_calls=stats.model_calls,
                           tokens_in=stats.tokens_in, tokens_out=stats.tokens_out)
             self._finish(ctx, clients, model, state)
         finally:

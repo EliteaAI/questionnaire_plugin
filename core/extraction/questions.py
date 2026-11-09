@@ -183,6 +183,43 @@ def _count(stats: ExtractionStats, result: LlmResult) -> None:
         stats.tokens_out += result.tokens_out
 
 
+NUMBER_COLUMN_MAJORITY = 0.8
+
+
+def harmonise_number_column(questions: list[ExtractedQuestion], sheet: SheetBlocks) -> int:
+    """Make the questionnaire number come from one column per sheet.
+
+    Questionnaires often carry several id-like columns (a section number and a requirement
+    id); the model picks one per row and is not always consistent. When at least 80% of
+    the extracted numbers equal the text of one column, every row that has a value in that
+    column takes it. Returns the number of rows changed.
+    """
+    blocks = {b.row: b for b in sheet.blocks}
+    votes: dict[str, int] = {}
+    numbered = 0
+    for q in questions:
+        block = blocks.get(q.location.get("row"))
+        if not q.client_number or block is None:
+            continue
+        numbered += 1
+        for column, text in block.cells.items():
+            if text.strip() == q.client_number:
+                votes[column] = votes.get(column, 0) + 1
+    if not votes or numbered == 0:
+        return 0
+    column, count = max(votes.items(), key=lambda kv: kv[1])
+    if count / numbered < NUMBER_COLUMN_MAJORITY:
+        return 0
+    changed = 0
+    for q in questions:
+        block = blocks.get(q.location.get("row"))
+        value = (block.cells.get(column) or "").strip()[:64] if block is not None else ""
+        if value and value != q.client_number:
+            q.client_number = value
+            changed += 1
+    return changed
+
+
 def assign_numbers(questions: list[ExtractedQuestion]) -> None:
     """Generate ``gen-N`` numbers where the file has none and flag them (PLAN.md §5.2)."""
     counter = 0

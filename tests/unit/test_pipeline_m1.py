@@ -145,3 +145,16 @@ def test_missing_credential_pauses_before_any_platform_call(session_factory):
     assert _drive(session_factory, run_id, real) == lifecycle.PAUSED
     with session_factory() as s:
         assert s.get(Run, run_id).pause_reason == "credential_expired"
+
+
+def test_number_column_is_harmonised_per_sheet():
+    from plugins.questionnaire_plugin.core.extraction.questions import ExtractedQuestion, harmonise_number_column
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    blocks = [RowBlock("S", r, {"C": f"1.{r}.", "D": f"K{r:03d}", "E": f"q{r}"}) for r in range(2, 12)]
+    sheet = SheetBlocks("S", blocks)
+    qs = [ExtractedQuestion(f"K{r:03d}", False, f"q{r}", "S", None, {"sheet": "S", "row": r}, 1.0) for r in range(2, 12)]
+    qs[3].client_number = "1.5."          # the model took the section column for one row
+    assert harmonise_number_column(qs, sheet) == 1 and qs[3].client_number == "K005"
+    mixed = [ExtractedQuestion("1.%d." % r if r % 2 else f"K{r:03d}", False, "q", "S", None, {"sheet": "S", "row": r}, 1.0)
+             for r in range(2, 12)]
+    assert harmonise_number_column(mixed, sheet) == 0      # no clear majority: leave as extracted
