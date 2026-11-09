@@ -78,12 +78,18 @@ def _number(question: Any) -> Any:
     return question.client_number or question.ordinal
 
 
+def section_label(ref: dict[str, Any]) -> str:
+    """``"4.2 Access review"``, ``"4.2"`` or ``"Access review"``; empty when the reference has no section."""
+    return " ".join(str(part).strip() for part in (ref.get("section_number"), ref.get("section_title"))
+                    if part not in (None, "") and str(part).strip())
+
+
 def _reference_line(ref: dict[str, Any]) -> str:
     line = str(ref.get("name") or "")
     if ref.get("page_number") not in (None, ""):
         line += f" · p. {ref['page_number']}"
-    if ref.get("section_title"):
-        line += f" · {ref['section_title']}"
+    if section := section_label(ref):
+        line += f" · {section}"
     return line
 
 
@@ -120,7 +126,7 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
     issues_ws = _sheet(wb, "Issues", ["No.", "Group", "Question", "Status", "Flags", "Reason", "Search step"],
                        [10, 18, 60, 14, 20, 50, 16])
     summary_ws = _sheet(wb, "Summary", ["Item", "Value"], [28, 80])
-    links_ws = _sheet(wb, "Links", ["No.", "Reference", "Page", "Link"], [10, 45, 10, 60])
+    links_ws = _sheet(wb, "Links", ["No.", "Reference", "Page", "Section", "Link"], [10, 45, 10, 40, 60])
 
     counts = {"answered": 0, "suggested": 0, "not_found": 0, "error": 0, "pending": 0, "excluded": 0}
     refs_total = 0
@@ -161,7 +167,8 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
                 link.hyperlink = url
                 link.font = _LINK
             links_ws.append([_cell(links_ws, number), _cell(links_ws, r.get("name"), wrap=True),
-                             _cell(links_ws, r.get("page_number")), link])
+                             _cell(links_ws, r.get("page_number")), _cell(links_ws, section_label(r) or None, wrap=True),
+                             link])
 
     answers_ws.auto_filter.ref = f"A1:L{answer_rows + 1}"
     issues_ws.auto_filter.ref = f"A1:G{issue_rows + 1}"

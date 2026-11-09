@@ -23,8 +23,9 @@ def _build(session_factory, partial=True):
               for i in range(1, 5)]
         s.add_all(qs)
         s.flush()
-        refs = [{"name": "Doc A", "page_number": 3, "section_title": "Intro", "url": "https://x.test/a"},
-                {"name": "Doc B", "page_number": 7}]
+        refs = [{"name": "Doc A", "page_number": 3, "section_number": "4.2", "section_title": "Access review",
+                 "url": "https://x.test/a"},
+                {"name": "Doc B", "page_number": 7, "section_number": "3.1"}]
         mk = lambda q, **kw: RunAnswer(project_id=1, run_id=run.id, run_question_id=q.id, created_at=NOW, **kw)
         answers = {
             qs[0].id: mk(qs[0], status="answered", answer_en="Yes", answer_local="Igen", references=refs),
@@ -49,7 +50,7 @@ def test_workbook_layout(session_factory):
     assert rows[0] == ["No.", "Group", "Question", "Context from file", "Answer (English)", "Answer (Hungarian)",
                        "References", "Status", "Flags", "Search step", "Location", "Note"]
     assert [r[7] for r in rows[1:]] == ["answered", "not_found", "error", "pending"]
-    assert rows[1][6] == "Doc A · p. 3 · Intro\nDoc B · p. 7"
+    assert rows[1][6] == "Doc A · p. 3 · 4.2 Access review\nDoc B · p. 7 · 3.1"
     assert rows[1][5] == "Igen"
     assert rows[2][11] == "No evidence" and rows[3][11] == "boom" and rows[3][8] == "long_answer"
     assert rows[1][10] == "a.xlsx / 1"
@@ -70,9 +71,10 @@ def test_issues_summary_links(session_factory):
     assert summary["Model"] == "gpt-x" and summary["Search cut-off"] == 0.4 and summary["Tokens in"] == 10
     assert summary["Source: Documents"] == "12 items, synced 2026-11-01, accepted"
     links = wb["Links"]
-    assert len(_rows(links)) == 3
-    assert links["D2"].hyperlink.target == "https://x.test/a"
-    assert links["D3"].hyperlink is None and links["D3"].value is None
+    assert _rows(links)[0] == ["No.", "Reference", "Page", "Section", "Link"]
+    assert [r[1:4] for r in _rows(links)[1:]] == [["Doc A", 3, "4.2 Access review"], ["Doc B", 7, "3.1"]]
+    assert links["E2"].hyperlink.target == "https://x.test/a"
+    assert links["E3"].hyperlink is None and links["E3"].value is None
     assert wb["Answers"]["G2"].hyperlink is None
 
 
@@ -116,3 +118,10 @@ def test_only_http_links_become_hyperlinks():
     assert safe_link("https://example.sharepoint.com/sites/docs/a.pdf") and safe_link("http://host/x")
     for bad in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "/relative/path", "https://", "", None, 3):
         assert not safe_link(bad)
+
+
+def test_reference_without_section_has_an_empty_section_cell(session_factory):
+    from plugins.questionnaire_plugin.core.export.xlsx import section_label
+    assert section_label({"section_number": "4.2", "section_title": "Access review"}) == "4.2 Access review"
+    assert section_label({"section_title": "Overview"}) == "Overview"
+    assert section_label({"section_number": None, "section_title": " "}) == ""

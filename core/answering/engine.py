@@ -28,6 +28,8 @@ from ..platform.llm import LlmJsonError, LlmResult
 
 STATUS_ANSWERED, STATUS_SUGGESTED, STATUS_NOT_FOUND, STATUS_ERROR = "answered", "suggested", "not_found", "error"
 MAX_QUOTE_CHARS = 300
+MAX_SECTION_NUMBER_CHARS = 64     # fits the section_number column
+MAX_SECTION_TITLE_CHARS = 200
 MAX_EVIDENCE_CHARS = 2500        # per chunk sent to the model
 MAX_QUERIES_PER_QUESTION = 3
 MAX_ANSWER_OUTPUT_TOKENS = 3000
@@ -58,11 +60,14 @@ class Evidence:
     score: float
     source_name: str | None = None
     title: str | None = None          # document title from the PDF metadata, when the loader stored one
+    section_number: str | None = None  # "4.2", from the loader's chunk metadata (EL-7355), absent when unknown
+    section_title: str | None = None   # "Access review"
 
     def reference(self) -> dict[str, Any]:
         return {
             "item_key": self.name, "name": self.name, "title": self.title, "url": None, "page_number": self.page_number,
-            "section_number": None, "section_title": None, "quote": self.text[:MAX_QUOTE_CHARS],
+            "section_number": self.section_number, "section_title": self.section_title,
+            "quote": self.text[:MAX_QUOTE_CHARS],
             "chunk_id": self.chunk_id, "score": round(self.score, 4), "source": self.source_name,
         }
 
@@ -127,7 +132,8 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
 
     The artifact loader stores the file under ``name`` (also ``source``/``file_name`` in other
     loaders); the PDF loader stores a 0-based ``page`` (langchain convention) or a 1-based
-    ``page_number``; ``chunk_id`` identifies the chunk.
+    ``page_number``; PDF and Word loaders store ``section_number`` / ``section_title`` when they know
+    the section; ``chunk_id`` identifies the chunk.
     """
     meta = hit.metadata or {}
     name = str(meta.get("name") or meta.get("file_name") or meta.get("source") or meta.get("title") or "unknown")
@@ -142,7 +148,18 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
     title = meta.get("title")
     return Evidence(index=index, text=hit.page_content or "", name=name, page_number=page,
                     chunk_id=str(chunk_id) if chunk_id is not None else None, score=float(hit.score or 0.0),
-                    source_name=source_name, title=str(title).strip() if isinstance(title, str) and title.strip() else None)
+                    source_name=source_name, title=str(title).strip() if isinstance(title, str) and title.strip() else None,
+                    section_number=_text(meta.get("section_number"), MAX_SECTION_NUMBER_CHARS),
+                    section_title=_text(meta.get("section_title"), MAX_SECTION_TITLE_CHARS))
+
+
+def _text(value: Any, limit: int) -> str | None:
+    """A non-empty single-line string from chunk metadata, cut to ``limit``; anything else is unknown."""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    text = " ".join(str(value).split())[:limit]
+    return text or None
+
 
 
 def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None]]) -> list[Evidence]:
