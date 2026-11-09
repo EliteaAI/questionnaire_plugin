@@ -193,3 +193,20 @@ def test_resume_retries_error_answers_as_a_new_attempt(session_factory):
             (1, "error", False), (2, "answered", True), (1, "error", False), (2, "answered", True)]
         progress = s.get(Run, run_id).progress
         assert progress["done"] == 2 and progress["errors"] == 0 and progress["answered"] == 2
+
+
+def test_export_stage_writes_nothing_after_the_lease_is_lost(session_factory):
+    from plugins.questionnaire_plugin.core.pipeline.export import ExportStage
+    from plugins.questionnaire_plugin.core.runs.leasing import LeaseLost
+    xlsx = brind_like_workbook(rows_per_sheet=1, sheets=("EPAM",))
+    srv = services(xlsx=xlsx)
+    run_id, _ = _run(session_factory, srv, xlsx)
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+        s.get(Run, run_id).lease_owner = "someone-else"; s.commit()        # taken over
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
+    with pytest.raises(LeaseLost):
+        ExportStage().execute(ctx)
+    with session_factory() as s:
+        assert s.query(RunExport).count() == 0
+    assert not any(k.startswith("runs/") and "/export/" in k for k in srv.platform.buckets[P].get("questionnaire-1-runs", {}))

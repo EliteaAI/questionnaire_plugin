@@ -155,3 +155,17 @@ def test_answers_paging_filters_and_exports(env):
     assert download.status_code == 200 and download.data[:2] == b"PK" and "attachment" in download.headers["Content-Disposition"]
     assert c.get(f"/backend/runs/{rid}/exports/{eid}/download", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["exports"][0]["id"] == eid
+
+
+def test_resume_honours_a_pending_cancel(env):
+    c, fake, sf = env
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    with sf() as s:
+        run = s.get(Run, rid); run.status = lifecycle.PAUSED; run.stage = "answering"; run.cancel_requested = True
+        s.commit()
+    with_session(c)
+    refused = c.post(f"/backend/runs/{rid}/resume", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and "cancel" in refused.get_json()["error"]
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.status == lifecycle.CANCELLED and run.cancel_requested is True and run.worker_credential is None

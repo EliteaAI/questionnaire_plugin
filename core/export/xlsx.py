@@ -34,6 +34,16 @@ def export_filename(run: Any, exported_at: dt.datetime, partial: bool) -> str:
     return "-".join(p for p in parts if p) + ("-partial" if partial else "") + ".xlsx"
 
 
+def safe_link(url: Any) -> bool:
+    """Only absolute http(s) URLs become clickable; anything else (javascript:, file:, data:,
+    relative paths) stays plain text."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    from urllib.parse import urlsplit
+    parts = urlsplit(url.strip())
+    return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
+
+
 _FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -147,7 +157,7 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
         for r in refs:
             url = r.get("url")
             link = _cell(links_ws, url or None)
-            if url:
+            if safe_link(url):
                 link.hyperlink = url
                 link.font = _LINK
             links_ws.append([_cell(links_ws, number), _cell(links_ws, r.get("name"), wrap=True),

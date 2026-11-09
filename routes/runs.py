@@ -145,12 +145,19 @@ class Route:
                 return _error(409, f"run is {run.status}, only paused or failed runs resume")
             if run.lease_until is not None and as_utc(run.lease_until) > utcnow():
                 return _error(409, "the run is still held by a worker; try again in a minute")
+            if run.cancel_requested:
+                # A cancel requested earlier wins over Resume: finish the run as cancelled (answers kept).
+                run.status = lifecycle.CANCELLED
+                run.finished_at = utcnow()
+                run.worker_credential = None
+                _event(session, actor, run, "resume refused: a cancel was requested; run cancelled")
+                session.commit()
+                return _error(409, "a cancel was requested for this run; it is now cancelled")
             _capture_credential(self, actor, run)
             target = run.stage if run.stage in lifecycle.WORKER_STAGES else lifecycle.QUEUED
             run.status = target
             run.pause_reason = None
             run.error = None
-            run.cancel_requested = False
             _event(session, actor, run, f"run resumed at {run.stage or 'start'}")
             session.commit()
             body = _body(session, actor, run)

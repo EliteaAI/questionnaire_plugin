@@ -109,3 +109,10 @@ def test_untrusted_text_never_becomes_a_formula(session_factory):
     assert all(c.data_type != "f" for c in row)
     texts = [c.value for c in row if isinstance(c.value, str)]
     assert "'=WEBSERVICE(\"http://x\")" in texts and "'=1+1" in texts and "'+cmd|' /C calc'!A0" in texts
+
+
+def test_only_http_links_become_hyperlinks():
+    from plugins.questionnaire_plugin.core.export.xlsx import safe_link
+    assert safe_link("https://epam.sharepoint.com/sites/policy/a.pdf") and safe_link("http://host/x")
+    for bad in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "/relative/path", "https://", "", None, 3):
+        assert not safe_link(bad)

@@ -539,9 +539,7 @@ class PlatformClient:
             for item in items:
                 if isinstance(item, dict) and item.get("default") and isinstance(item.get("name"), str):
                     return item["name"]
-            for item in items:
-                if isinstance(item, dict) and isinstance(item.get("name"), str):
-                    return item["name"]
+        # No default chosen by the project: never pick one silently (it decides cost and the index).
         return None
 
     def test_toolkit_tool(

@@ -576,3 +576,12 @@ def test_bucket_segment_is_encoded():
     client, rec = make(ok({"rows": []}))
     client.list_artifacts(7, "a/b?x=1")
     assert rec.requests[0].url.raw_path.decode() == "/api/v2/artifacts/artifacts/default/7/a%2Fb%3Fx%3D1"
+
+
+def test_default_embedding_model_never_picks_an_arbitrary_model():
+    client, _ = make(ok({"items": [{"name": "text-embedding-ada-002"}, {"name": "text-embedding-3-small"}]}))
+    assert client.default_embedding_model(1) is None
+    client, _ = make(ok({"items": [{"name": "a"}, {"name": "b", "default": True}]}))
+    assert client.default_embedding_model(1) == "b"
+    client, _ = make(ok({"items": [], "default_model_name": "c"}))
+    assert client.default_embedding_model(1) == "c"

@@ -233,6 +233,9 @@ class AnsweringStage:
             per_question = max(1, len(batch))
             counts = {"answered": 0, "suggested": 0, "not_found": 0, "errors": 0}
             superseded = 0
+            # Tokens are counted per model call (one call answers the whole batch); each answer gets an even
+            # share rounded down, so per-answer figures understate by < 1 token per answer. The run totals
+            # in run.cost are exact.
             for result in outcome.results:
                 last = session.execute(
                     select(RunAnswer.attempt).where(RunAnswer.run_question_id == result.question_id)
