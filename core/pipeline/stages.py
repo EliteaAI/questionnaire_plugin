@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..db.base import utcnow
 from ..db.models import Run, RunEvent
 from ..runs import lifecycle
+from ..platform.errors import BudgetExceeded, CredentialExpired
 from ..runs.leasing import LeaseLost, fenced_update, release
 
 log = logging.getLogger(__name__)
@@ -185,7 +186,14 @@ class StageRunner:
                 self._checkpoint(ctx, status=stage.status, stage=stage.name, error=None, pause_reason=None)
                 ctx.event(f"stage {stage.name} started")
                 began = time.monotonic()
-                stage.execute(ctx)
+                try:
+                    stage.execute(ctx)
+                except BudgetExceeded as exc:
+                    # A used-up budget or an expired session never fails a run, in any stage: the run
+                    # pauses, keeps its stage and finished work, and Resume continues from there.
+                    raise RunPaused("cost_limit", str(exc)) from exc
+                except CredentialExpired as exc:
+                    raise RunPaused("credential_expired", str(exc)) from exc
                 ctx.event(f"stage {stage.name} finished", duration_ms=int((time.monotonic() - began) * 1000))
             self._checkpoint(ctx, status=lifecycle.FINISHED, stage=None, finished_at=utcnow(),
                              worker_credential=None)

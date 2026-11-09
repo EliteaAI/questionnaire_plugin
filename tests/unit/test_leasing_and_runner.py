@@ -161,3 +161,46 @@ def test_worker_loop_claims_up_to_its_ceiling_and_finishes(session_factory, sqli
         assert s.query(Run).filter(Run.status == lifecycle.FINISHED).count() == 3
         assert s.query(Run).filter(Run.lease_owner.is_not(None)).count() == 0
     assert worker.claimed_total == 3
+
+
+class _RefusingStage(NoopStage):
+    """Raises a platform refusal once, then works (the budget was raised, or the user signed in again)."""
+
+    def __init__(self, name, status, error):
+        super().__init__(name, status)
+        self.error = error
+
+    def execute(self, ctx):
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise error
+
+
+@pytest.mark.parametrize("error_name,reason", [("BudgetExceeded", "cost_limit"),
+                                               ("CredentialExpired", "credential_expired")])
+def test_platform_refusal_in_any_stage_pauses_and_resumes(session_factory, error_name, reason):
+    """A used-up budget or an expired session never fails a run: it pauses in its stage and Resume continues."""
+    from plugins.questionnaire_plugin.core.platform import errors
+    run_id = _add_run(session_factory)
+    stages = [NoopStage("syncing", lifecycle.SYNCING),
+              _RefusingStage("extracting", lifecycle.EXTRACTING, getattr(errors, error_name)("refused")),
+              NoopStage("answering", lifecycle.ANSWERING)]
+    runner = StageRunner(stages, session_factory)
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=1, session_factory=session_factory, lease=LeaseHandle("w1"))
+    assert runner.run(ctx) == lifecycle.PAUSED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert (run.status, run.pause_reason, run.stage) == (lifecycle.PAUSED, reason, "extracting")
+        assert run.error.endswith("refused") and run.lease_owner is None
+        run.status, run.pause_reason = lifecycle.QUEUED, None          # what Resume does
+        s.commit()
+    with session_factory() as s:
+        claim_run(s, "w2", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=1, session_factory=session_factory, lease=LeaseHandle("w2"))
+    assert runner.run(ctx) == lifecycle.FINISHED
+    with session_factory() as s:
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
+    assert messages.count("stage syncing started") == 1                   # finished work is not redone
+    assert messages.count("stage extracting started") == 2 and messages[-1] == "run finished"
