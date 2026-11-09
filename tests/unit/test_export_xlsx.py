@@ -1,0 +1,88 @@
+import datetime as dt
+import io
+
+import openpyxl
+
+from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuestion
+from plugins.questionnaire_plugin.core.export.xlsx import build_export, export_filename
+
+NOW = dt.datetime(2026, 11, 9, 14, 5, tzinfo=dt.timezone.utc)
+SOURCES = {"1": {"name": "Policies", "index_name": "pol", "item_count": 12, "decision": "accepted",
+                 "synced_at": "2026-11-01", "role": "primary"}}
+
+
+def _build(session_factory, partial=True):
+    with session_factory() as s:
+        run = Run(project_id=1, name="Acme RFP: Q4!", status="completed", language="hu",
+                  settings_snapshot={"model": {"answering": "gpt-x"}, "search": {"cut_off": 0.4}},
+                  cost={"amount": 1.5, "currency": "USD", "tokens_in": 10, "tokens_out": 5})
+        s.add(run)
+        s.flush()
+        qs = [RunQuestion(project_id=1, run_id=run.id, ordinal=i, text_original=f"Question {i}", group="G",
+                          location={"file": "a.xlsx", "row": i}, number_generated=(i == 4))
+              for i in range(1, 5)]
+        s.add_all(qs)
+        s.flush()
+        refs = [{"name": "Doc A", "page_number": 3, "section_title": "Intro", "url": "https://x.test/a"},
+                {"name": "Doc B", "page_number": 7}]
+        mk = lambda q, **kw: RunAnswer(project_id=1, run_id=run.id, run_question_id=q.id, created_at=NOW, **kw)
+        answers = {
+            qs[0].id: mk(qs[0], status="answered", answer_en="Yes", answer_local="Igen", references=refs),
+            qs[1].id: mk(qs[1], status="not_found", not_found_reason="No evidence"),
+            qs[2].id: mk(qs[2], status="error", error="boom", flags=["long_answer"]),
+        }
+        data = build_export(run, qs, answers, sources=SOURCES, exported_at=NOW, partial=partial)
+        s.expunge_all()
+        return run, data
+
+
+def _rows(ws):
+    return [[c.value for c in row] for row in ws.iter_rows()]
+
+
+def test_workbook_layout(session_factory):
+    run, data = _build(session_factory)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    assert wb.sheetnames == ["Answers", "Issues", "Summary", "Links"]
+    answers = wb["Answers"]
+    rows = _rows(answers)
+    assert rows[0] == ["No.", "Group", "Question", "Context from file", "Answer (English)", "Answer (Hungarian)",
+                       "References", "Status", "Flags", "Search step", "Location", "Note"]
+    assert [r[7] for r in rows[1:]] == ["answered", "not_found", "error", "pending"]
+    assert rows[1][6] == "Doc A · p. 3 · Intro\nDoc B · p. 7"
+    assert rows[1][5] == "Igen"
+    assert rows[2][11] == "No evidence" and rows[3][11] == "boom" and rows[3][8] == "long_answer"
+    assert rows[1][10] == "a.xlsx / 1"
+    assert answers.freeze_panes == "A2" and answers.auto_filter.ref == "A1:L5"
+    assert wb["Issues"].auto_filter.ref == "A1:G3"
+
+
+def test_issues_summary_links(session_factory):
+    run, data = _build(session_factory)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    issues = _rows(wb["Issues"])
+    assert issues[0] == ["No.", "Group", "Question", "Status", "Flags", "Reason", "Search step"]
+    assert [(r[0], r[3]) for r in issues[1:]] == [(2, "not_found"), (3, "error")]
+    summary = dict(_rows(wb["Summary"])[1:])
+    assert summary["Answered"] == 1 and summary["Not found"] == 1 and summary["Errors"] == 1
+    assert summary["Pending"] == 1 and summary["Questions total"] == 4 and summary["Partial"] == "yes"
+    assert summary["References total"] == 2 and summary["Generated numbers"] == 1
+    assert summary["Model"] == "gpt-x" and summary["Search cut-off"] == 0.4 and summary["Tokens in"] == 10
+    assert summary["Source: Policies"] == "12 items, synced 2026-11-01, accepted"
+    links = wb["Links"]
+    assert len(_rows(links)) == 3
+    assert links["D2"].hyperlink.target == "https://x.test/a"
+    assert links["D3"].hyperlink is None and links["D3"].value is None
+    assert wb["Answers"]["G2"].hyperlink is None
+
+
+def test_no_fills_and_filename(session_factory):
+    run, data = _build(session_factory)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    for ws in wb:
+        assert ws.freeze_panes == "A2"
+        for coord in ("A1", "B2", "C2"):
+            assert ws[coord].fill.fill_type is None
+    assert wb["Answers"]["A1"].font.bold
+    assert export_filename(run, NOW, True) == f"acme-rfp-q4-{run.id}-20261109-1405-partial.xlsx"
+    assert export_filename(run, NOW, False).endswith("-20261109-1405.xlsx")

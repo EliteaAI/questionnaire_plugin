@@ -53,7 +53,9 @@ async function request(path, options = {}) {
     throw new ApiError(response.status, ACCESS_DENIED_MESSAGE)
   }
   if (!response.ok) {
-    throw new ApiError(response.status, `Request failed (${response.status}).`)
+    // The backend answers errors as {"ok": false, "error": "<message>"}.
+    const body = await response.json().catch(() => null)
+    throw new ApiError(response.status, body?.error || `Request failed (${response.status}).`)
   }
   if (response.status === 204) return null
   // The platform answers an expired session with a redirect to its login page (HTML).
@@ -75,3 +77,17 @@ export const apiPost = (path, body, options) =>
   })
 
 export const apiDelete = (path, options) => request(path, { ...options, method: 'DELETE' })
+
+// Uploads one file straight to the platform artifacts API. That API lives on the page origin,
+// outside the provider API base, and takes one file per POST. `name` overrides the stored file name.
+export async function uploadToPlatform(path, file, name = file.name) {
+  const body = new FormData()
+  body.append('file', file, name)
+  const response = await fetch(`${path}?overwrite=true`, { method: 'POST', credentials: 'same-origin', body })
+  if (!response.ok) {
+    const error = await response.json().then(data => data?.error, () => null)
+    throw new ApiError(response.status, error || `Upload of ${file.name} failed (${response.status}).`)
+  }
+}
+
+export const apiDownloadUrl = path => new URL(`${getApiBase()}${path}`, window.location.href).href

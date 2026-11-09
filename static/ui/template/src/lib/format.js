@@ -43,3 +43,19 @@ export function formatLanguage(value) {
   }
   return value
 }
+
+// "1.2 MB", "480 KB", "312 B"
+export function formatSize(bytes) {
+  if (bytes == null || Number.isNaN(Number(bytes))) return EMPTY
+  const size = Number(bytes)
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${Math.round(size / 1024)} KB`
+  return `${(size / 1024 / 1024).toFixed(1)} MB`
+}
+
+// "files_pending_sync" -> "Files pending sync"
+export function formatLabel(value) {
+  if (!value) return EMPTY
+  const text = String(value).replace(/_/g, ' ')
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}

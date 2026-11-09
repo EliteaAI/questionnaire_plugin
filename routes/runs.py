@@ -1,0 +1,303 @@
+#!/usr/bin/python3
+# coding=utf-8
+
+"""Run lifecycle routes (M1): files, start, resume, pause, cancel, answers, exports.
+
+``start`` and ``resume`` capture the caller's platform session and store it encrypted on
+the run (PLAN.md §9.6); the worker uses it for every platform call of that run and the
+runner deletes it on a terminal state.
+"""
+
+import flask
+from sqlalchemy import func, select
+
+from pylon.core.tools import log, web
+
+from ..core.crypto import CredentialError
+from ..core.db.base import utcnow
+from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
+from ..core.db.scoped import new_scoped, scoped_get, scoped_select
+from ..core.export.service import create_export, export_to_dict
+from ..core.pipeline.runtime import runs_bucket
+from ..core.platform.errors import NotFound, PlatformError
+from ..core.runs import lifecycle
+from ..core.runs.serialize import clamp_page, run_to_dict
+from ..web.auth import current_actor
+from ..web.platform import NoSession, current_session_material
+from .api import _error, _json_body
+from .sources import _platform, _platform_error
+
+MAX_RUN_FILE_BYTES = 50 * 1024 * 1024
+MAX_RUN_FILES = 10
+RUN_FILE_EXTENSIONS = (".xlsx",)
+ANSWER_STATUSES = frozenset({"answered", "suggested", "not_found", "error"})
+MAX_SEARCH_CHARS = 200
+
+
+def _run_or_404(session, actor, run_id):
+    run = scoped_get(session, Run, actor.project_id, run_id)
+    if run is None:
+        flask.abort(_error(404, "not found"))
+    return run
+
+
+def _event(session, actor, run, message, **data):
+    session.add(new_scoped(RunEvent, actor.project_id, run_id=run.id, ts=utcnow(), message=message,
+                           data={"user_id": actor.user_id, **data}))
+
+
+def _capture_credential(module, actor, run):
+    """Store the caller's session for the worker; 401 when the request carries none."""
+    box = module.credential_box()
+    if box is None:
+        flask.abort(_error(503, "run credentials are not configured on this installation"))
+    try:
+        run.worker_credential = box.seal(current_session_material())
+    except NoSession:
+        flask.abort(_error(401, "no platform session; sign in to ELITEA again"))
+    except CredentialError as exc:
+        flask.abort(_error(400, str(exc)))
+
+
+def _body(session, actor, run):
+    exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
+                              .order_by(RunExport.id.desc())).scalars().all()
+    return run_to_dict(run, exports=[export_to_dict(e) for e in exports])
+
+
+class Route:
+    @web.route("/backend/runs/<int:run_id>/files", methods=["POST"])
+    def api_run_files(self, run_id):
+        """Register questionnaire files the browser uploaded to the run bucket (see routes/sources.py
+        for why uploads do not pass through this API): ``{"files": [{"name", "size"}]}``."""
+        actor = current_actor()
+        payload = _json_body()
+        if (not isinstance(payload, dict) or set(payload) != {"files"} or not isinstance(payload["files"], list)
+                or not payload["files"]):
+            return _error(400, 'body must be {"files": [{"name": ...}]}')
+        names = []
+        for item in payload["files"]:
+            name = item.get("name") if isinstance(item, dict) else None
+            if (not isinstance(name, str) or not name.strip() or not name.lower().endswith(RUN_FILE_EXTENSIONS)
+                    or "/" in name or "\\" in name or ".." in name or len(name) > 255):
+                return _error(400, f"{name!r}: only plain .xlsx file names are accepted in this milestone")
+            names.append(name.strip())
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status != lifecycle.DRAFT:
+                return _error(409, "files can only be added to a draft run")
+            existing = [f for f in (run.files or []) if f.get("name") not in names]
+            if len(existing) + len(names) > MAX_RUN_FILES:
+                return _error(400, f"at most {MAX_RUN_FILES} files per run")
+            bucket = runs_bucket(actor.project_id)
+            try:
+                present = {f.get("name"): f for f in _platform(self).list_artifacts(actor.project_id, bucket)}
+            except NotFound:
+                present = {}
+            except PlatformError as exc:
+                return _platform_error(exc)
+            for name in names:
+                key = f"runs/{run.id}/input/{name}"
+                if key not in present:
+                    return _error(400, f"{name} was not uploaded to the run bucket")
+                size = present[key].get("size")
+                if isinstance(size, (int, float)) and size > MAX_RUN_FILE_BYTES:
+                    return _error(413, f"{name} is larger than {MAX_RUN_FILE_BYTES // (1024 * 1024)} MB")
+                existing.append({"name": name, "size": size, "key": key, "bucket": bucket})
+                _event(session, actor, run, f"file added: {name}", size=size)
+            run.files = existing
+            session.commit()
+            body = _body(session, actor, run)
+        return body, 201
+
+    @web.route("/backend/runs/<int:run_id>/start", methods=["POST"])
+    def api_run_start(self, run_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status != lifecycle.DRAFT:
+                return _error(409, f"run is {run.status}")
+            if not run.files:
+                return _error(400, "add at least one file first")
+            if not run.source_ids:
+                return _error(400, "pick at least one source")
+            sources = session.execute(scoped_select(Source, actor.project_id, Source.id.in_(run.source_ids),
+                                                    Source.is_deleted.is_(False))).scalars().all()
+            if len(sources) != len(run.source_ids):
+                return _error(400, "one of the sources no longer exists")
+            _capture_credential(self, actor, run)
+            run.status = lifecycle.QUEUED
+            run.started_by = actor.user_id
+            run.pause_reason = None
+            run.error = None
+            _event(session, actor, run, "run started")
+            session.commit()
+            body = _body(session, actor, run)
+        log.info("project %s: run %s started by user %s", actor.project_id, run_id, actor.user_id)
+        return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/resume", methods=["POST"])
+    def api_run_resume(self, run_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status not in (lifecycle.PAUSED, lifecycle.FAILED):
+                return _error(409, f"run is {run.status}, only paused or failed runs resume")
+            if run.lease_until is not None and run.lease_until > utcnow():
+                return _error(409, "the run is still held by a worker; try again in a minute")
+            _capture_credential(self, actor, run)
+            target = run.stage if run.stage in lifecycle.WORKER_STAGES else lifecycle.QUEUED
+            run.status = target
+            run.pause_reason = None
+            run.error = None
+            run.cancel_requested = False
+            _event(session, actor, run, f"run resumed at {run.stage or 'start'}")
+            session.commit()
+            body = _body(session, actor, run)
+        return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/pause", methods=["POST"])
+    def api_run_pause(self, run_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status not in lifecycle.WORKER_STAGES and run.status != lifecycle.QUEUED:
+                return _error(409, f"run is {run.status}")
+            if run.status == lifecycle.QUEUED:
+                run.status = lifecycle.PAUSED
+            run.pause_reason = "user"       # the answering stage checks this flag between batches
+            _event(session, actor, run, "pause requested")
+            session.commit()
+            body = _body(session, actor, run)
+        return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/cancel", methods=["POST"])
+    def api_run_cancel(self, run_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if lifecycle.is_terminal(run.status):
+                return _error(409, f"run is {run.status}")
+            if run.status in lifecycle.USER_DRIVEN:
+                run.status = lifecycle.CANCELLED
+                run.finished_at = utcnow()
+                run.worker_credential = None
+            else:
+                run.cancel_requested = True      # the worker cancels at the next checkpoint
+            _event(session, actor, run, "cancel requested")
+            session.commit()
+            body = _body(session, actor, run)
+        return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/answers", methods=["GET"])
+    def api_run_answers(self, run_id):
+        actor = current_actor()
+        args = flask.request.args
+        limit, offset = clamp_page(args.get("limit"), args.get("offset"))
+        status = args.get("status")
+        if status and status not in ANSWER_STATUSES | {"pending"}:
+            return _error(400, "unknown status")
+        group = args.get("group") or None
+        query = (args.get("q") or "").strip()[:MAX_SEARCH_CHARS] or None
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            latest = (select(RunAnswer).where(RunAnswer.run_id == run.id, RunAnswer.is_final.is_(True))
+                      .order_by(RunAnswer.run_question_id, RunAnswer.attempt.desc())).subquery()
+            base = (scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id)
+                    .outerjoin(RunAnswer, (RunAnswer.run_question_id == RunQuestion.id) & RunAnswer.is_final.is_(True)))
+            criteria = []
+            if group:
+                criteria.append(RunQuestion.group == group)
+            if query:
+                like = f"%{query}%"
+                criteria.append(RunQuestion.text_original.ilike(like) | RunAnswer.answer_en.ilike(like)
+                                | RunQuestion.client_number.ilike(like))
+            if status == "pending":
+                criteria.append(RunAnswer.id.is_(None))
+            elif status:
+                criteria.append(RunAnswer.status == status)
+            stmt = base.where(*criteria) if criteria else base
+            total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+            rows = session.execute(stmt.order_by(RunQuestion.ordinal).limit(limit).offset(offset)).scalars().all()
+            answers = {a.run_question_id: a for a in session.execute(
+                select(RunAnswer).where(RunAnswer.run_question_id.in_([r.id for r in rows]), RunAnswer.is_final.is_(True))
+            ).scalars()} if rows else {}
+            counts = {k: 0 for k in ("answered", "suggested", "not_found", "error", "pending")}
+            for st, n in session.execute(
+                select(RunAnswer.status, func.count()).where(RunAnswer.run_id == run.id, RunAnswer.is_final.is_(True))
+                .group_by(RunAnswer.status)):
+                counts[st] = int(n)
+            total_questions = session.execute(select(func.count()).select_from(
+                scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id).subquery())).scalar_one()
+            counts["pending"] = max(0, int(total_questions) - sum(v for k, v in counts.items() if k != "pending"))
+            groups = [g for (g,) in session.execute(
+                select(RunQuestion.group).where(RunQuestion.run_id == run.id, RunQuestion.project_id == actor.project_id)
+                .distinct().order_by(RunQuestion.group)) if g]
+            items = [{"question": _question_dict(r), "answer": _answer_dict(answers.get(r.id))} for r in rows]
+        _ = latest
+        return {"items": items, "total": int(total), "limit": limit, "offset": offset, "counts": counts, "groups": groups}
+
+    @web.route("/backend/runs/<int:run_id>/exports", methods=["GET"])
+    def api_run_exports(self, run_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            rows = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
+                                   .order_by(RunExport.id.desc())).scalars().all()
+            return {"items": [export_to_dict(e) for e in rows]}
+
+    @web.route("/backend/runs/<int:run_id>/exports", methods=["POST"])
+    def api_run_export_create(self, run_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status == lifecycle.DRAFT:
+                return _error(409, "the run has not started")
+            try:
+                export = create_export(session, _platform(self), actor.project_id, run)
+                _event(session, actor, run, "export created", export_id=export.id)
+                session.commit()
+            except PlatformError as exc:
+                session.rollback()
+                return _platform_error(exc)
+            body = export_to_dict(export)
+        return body, 201
+
+    @web.route("/backend/runs/<int:run_id>/exports/<int:export_id>/download", methods=["GET"])
+    def api_run_export_download(self, run_id, export_id):
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            export = scoped_get(session, RunExport, actor.project_id, export_id)
+            if export is None or export.run_id != run.id:
+                return _error(404, "not found")
+            key = export.artifact_key
+        try:
+            data = _platform(self).download_artifact(actor.project_id, runs_bucket(actor.project_id), key)
+        except NotFound:
+            return _error(404, "export file is gone")
+        except PlatformError as exc:
+            return _platform_error(exc)
+        filename = key.rsplit("/", 1)[-1]
+        response = flask.make_response(data, 200)
+        response.headers["Content-Type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+def _question_dict(q: RunQuestion) -> dict:
+    return {"id": q.id, "ordinal": q.ordinal, "client_number": q.client_number, "number_generated": q.number_generated,
+            "text_original": q.text_original, "text_english": q.text_english, "group": q.group,
+            "file_context": q.file_context, "location": q.location, "excluded_by_user": q.excluded_by_user,
+            "duplicate_of_id": q.duplicate_of_id}
+
+
+def _answer_dict(a: RunAnswer | None) -> dict | None:
+    if a is None:
+        return None
+    return {"id": a.id, "attempt": a.attempt, "status": a.status, "answer_en": a.answer_en, "answer_local": a.answer_local,
+            "not_found_reason": a.not_found_reason, "references": a.references, "flags": a.flags,
+            "search_step": a.search_step, "queries": a.queries, "model": a.model, "error": a.error,
+            "duration_ms": a.duration_ms, "created_at": a.created_at.isoformat() if a.created_at else None}

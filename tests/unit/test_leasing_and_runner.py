@@ -131,7 +131,7 @@ def test_worker_loop_claims_up_to_its_ceiling_and_finishes(session_factory, sqli
     for _ in range(3):
         _add_run(session_factory)
     settings = Settings(database_url=sqlite_url, worker_max_runs=2, lease_seconds=5, heartbeat_seconds=1,
-                        poll_seconds=0.05)
+                        poll_seconds=0.05, stage_set="noop")
     worker = Worker(settings, session_factory, worker_id="wA", shutdown_grace_seconds=5)
     thread = threading.Thread(target=worker.serve_forever); thread.start()
     deadline = time.time() + 10

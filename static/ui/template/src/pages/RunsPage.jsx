@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   Alert, Box, Button, LinearProgress, MenuItem, Paper, Select, Table, TableBody, TableCell, TableContainer,
-  TableHead, TableRow, TextField, Tooltip, Typography, CircularProgress, InputAdornment,
+  TableHead, TableRow, TextField, Typography, CircularProgress, InputAdornment,
 } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
 import SearchIcon from '@mui/icons-material/Search'
@@ -20,16 +20,9 @@ const DASH = '–'
 
 function NewRunButton() {
   return (
-    <Tooltip title="Available in the next milestone">
-      <Button
-        variant="contained"
-        startIcon={<AddIcon />}
-        aria-disabled="true"
-        onClick={event => event.preventDefault()}
-      >
-        New run
-      </Button>
-    </Tooltip>
+    <Button variant="contained" startIcon={<AddIcon />} component="a" href="#runs/new">
+      New run
+    </Button>
   )
 }
 
@@ -113,8 +106,12 @@ function RunsTable({ runs, total }) {
             </TableHead>
             <TableBody>
               {runs.map(run => (
-                <TableRow key={run.id} hover>
-                  <TableCell sx={{ minWidth: 230, fontWeight: 600 }}>{run.name}</TableCell>
+                <TableRow key={run.id} hover onClick={() => { window.location.hash = `runs/${run.id}` }} sx={{ cursor: 'pointer' }}>
+                  <TableCell sx={{ minWidth: 230, fontWeight: 600 }}>
+                    <Box component="a" href={`#runs/${run.id}`} sx={{ color: 'inherit', textDecoration: 'none', '&:hover': { textDecoration: 'underline' } }}>
+                      {run.name}
+                    </Box>
+                  </TableCell>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>
                     {run.config_name ? `${run.config_name}${run.config_version ? ` · v${run.config_version}` : ''}` : DASH}
                   </TableCell>

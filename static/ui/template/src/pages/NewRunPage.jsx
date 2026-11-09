@@ -1,0 +1,173 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  Alert, Box, Button, Checkbox, Chip, CircularProgress, FormControlLabel, IconButton, Link, Paper, TextField, Typography,
+} from '@mui/material'
+import CloseIcon from '@mui/icons-material/Close'
+import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined'
+import DropZone from '../components/DropZone.jsx'
+import Field from '../components/Field.jsx'
+import PageHeader from '../components/PageHeader.jsx'
+import Stepper from '../components/Stepper.jsx'
+import { ACCESS_DENIED_MESSAGE, apiGet, apiPost, uploadToPlatform } from '../lib/api.js'
+import { formatDate, formatSize } from '../lib/format.js'
+
+const syncable = source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
+
+export default function NewRunPage({ me }) {
+  const [sources, setSources] = useState({ status: 'loading', items: [], error: null })
+  const [name, setName] = useState('')
+  const [sourceIds, setSourceIds] = useState([])
+  const [extra, setExtra] = useState('')
+  const [files, setFiles] = useState([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const [progress, setProgress] = useState(null)
+  // Once the draft run exists the form is locked, so a retry continues the same run.
+  const [draft, setDraft] = useState(null)
+  const uploaded = useRef(new Set())
+  const registered = useRef(false)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    apiGet('/sources', { signal: controller.signal })
+      .then(data => setSources({ status: 'ready', items: data.items || [], error: null }))
+      .catch(err => {
+        if (err.name === 'AbortError') return
+        setSources({ status: 'error', items: [], error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load sources. Try again in a moment.' })
+      })
+    return () => controller.abort()
+  }, [])
+
+  const locked = busy || draft != null
+  const ready = name.trim() && sourceIds.length > 0 && files.length > 0
+
+  const toggleSource = id => setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
+
+  function addFiles(accepted, rejected) {
+    setError(rejected.length ? `Only .xlsx files are supported for now: ${rejected.map(f => f.name).join(', ')}.` : null)
+    setFiles(prev => [...prev, ...accepted.filter(file => !prev.some(f => f.name === file.name))])
+  }
+
+  async function start() {
+    setBusy(true)
+    setError(null)
+    try {
+      let current = draft
+      if (current == null) {
+        const run = await apiPost('/runs', { name: name.trim(), source_ids: sourceIds, extra_context: extra.trim() || undefined })
+        current = { id: run.id, upload: run.upload }
+        setDraft(current)
+      }
+      const { id, upload } = current
+      // The platform takes one file per request; the run learns the plain names in one call afterwards.
+      for (const [index, file] of files.entries()) {
+        if (uploaded.current.has(file)) continue
+        setProgress(`Uploading ${index + 1} of ${files.length}: ${file.name}`)
+        await uploadToPlatform(upload.path, file, upload.prefix + file.name)
+        uploaded.current.add(file)
+      }
+      setProgress(null)
+      if (!registered.current) {
+        await apiPost(`/runs/${id}/files`, { files: files.map(file => ({ name: file.name, size: file.size })) })
+        registered.current = true
+      }
+      await apiPost(`/runs/${id}/start`)
+      window.location.hash = `runs/${id}`
+    } catch (err) {
+      setError(err.message)
+      setProgress(null)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Box component="section" aria-labelledby="new-run-h">
+      <PageHeader id="new-run-h" title="New run" description="Upload the questionnaire. The app reads the questions from it." />
+      <Stepper active={2} />
+      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 3 }}>
+        Configs arrive in a later milestone; pick sources directly.
+      </Typography>
+      {!me.can_edit ? (
+        <Alert severity="info" variant="outlined">You have view access only. Ask an editor to start a run.</Alert>
+      ) : (
+        <Box sx={{ maxWidth: 880, display: 'flex', flexDirection: 'column', gap: 2.5 }}>
+          <Field id="run-name" label="Run name">
+            <TextField id="run-name" size="small" fullWidth disabled={locked} value={name} onChange={event => setName(event.target.value)} />
+          </Field>
+
+          <Box component="fieldset" disabled={locked} sx={{ border: 0, m: 0, p: 0, minWidth: 0 }}>
+            <Typography component="legend" variant="caption" color="text.secondary" sx={{ fontWeight: 600, mb: 0.75, p: 0 }}>Sources</Typography>
+            <Paper variant="outlined" sx={{ px: 2, py: 1 }}>
+              {sources.status === 'loading' && (
+                <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary', py: 1 }}>
+                  <CircularProgress size={16} aria-hidden /> Loading sources
+                </Box>
+              )}
+              {sources.status === 'error' && <Alert severity="error" variant="outlined" sx={{ my: 1 }}>{sources.error}</Alert>}
+              {sources.status === 'ready' && sources.items.length === 0 && (
+                <Typography color="text.secondary" sx={{ py: 1 }}>No sources yet. <Link href="#sources">Add a source</Link> first.</Typography>
+              )}
+              {sources.items.map(source => (
+                <Box key={source.id} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                  <FormControlLabel
+                    sx={{ flex: 1 }}
+                    control={<Checkbox checked={sourceIds.includes(source.id)} disabled={!syncable(source)} onChange={() => toggleSource(source.id)} />}
+                    label={source.name}
+                  />
+                  <Typography variant="caption" color="text.secondary">
+                    {syncable(source) ? `${source.item_count ?? 0} items · synced ${formatDate(source.last_sync_at)}` : 'Sync first'}
+                  </Typography>
+                </Box>
+              ))}
+            </Paper>
+          </Box>
+
+          <Field id="run-extra" label="Extra context for this run only">
+            <TextField
+              id="run-extra" multiline minRows={3} fullWidth disabled={locked} value={extra} onChange={event => setExtra(event.target.value)}
+              placeholder="Anything specific to this questionnaire, for example the client is a bank."
+              sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
+            />
+          </Field>
+
+          <Box>
+            <DropZone large title="Drop the questionnaire here or click to browse" accept=".xlsx" disabled={locked} onFiles={addFiles} />
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mt: 1.5 }} aria-label="Accepted file types">
+              <Chip label=".xlsx" size="small" variant="outlined" />
+              <Typography variant="caption" color="text.secondary">Word, PDF and screenshots arrive in a later milestone.</Typography>
+            </Box>
+            {files.length > 0 && (
+              <Box component="ul" sx={{ listStyle: 'none', m: 0, mt: 2, p: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+                {files.map(file => (
+                  <Paper component="li" key={file.name} variant="outlined" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, px: 2, py: 1 }}>
+                    <InsertDriveFileOutlined color="success" sx={{ fontSize: 18 }} aria-hidden />
+                    <Typography sx={{ fontWeight: 600, flex: 1 }}>{file.name}</Typography>
+                    <Typography variant="caption" color="text.secondary">{formatSize(file.size)}</Typography>
+                    <IconButton size="small" aria-label={`Remove ${file.name}`} disabled={locked} onClick={() => setFiles(prev => prev.filter(f => f !== file))}>
+                      <CloseIcon sx={{ fontSize: 16 }} />
+                    </IconButton>
+                  </Paper>
+                ))}
+              </Box>
+            )}
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1.5 }}>
+              Files are stored with the run so you can download them later.
+            </Typography>
+          </Box>
+
+          {error && <Alert severity="error" variant="outlined">{error}</Alert>}
+          <Typography aria-live="polite" color="text.secondary">{progress}</Typography>
+          <Box sx={{ display: 'flex', gap: 1.5 }}>
+            <Button variant="outlined" component="a" href="#runs">Cancel</Button>
+            <Button
+              variant="contained" disabled={!ready || busy} onClick={start}
+              startIcon={busy ? <CircularProgress size={14} color="inherit" aria-hidden /> : null}
+            >
+              Start sync and extraction
+            </Button>
+          </Box>
+        </Box>
+      )}
+    </Box>
+  )
+}

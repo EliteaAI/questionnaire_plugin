@@ -1,0 +1,222 @@
+"""Window extraction with the model, merge and dedupe (PLAN.md §5.2).
+
+The model reads a rendered window of row blocks and returns strict JSON: one record per
+row it considers a question. Locations are rebuilt in code from the echoed row number
+(the model never invents a location), windows are merged by location (first window
+wins), missing numbers are generated and flagged, and the language is a model vote over
+a sample. Everything here is pure over an ``LlmClient``-like object.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ..platform.llm import LlmJsonError, LlmResult
+from .xlsx import RowBlock, SheetBlocks, render_window, windows
+
+DEFAULT_WINDOW_ROWS = 60
+DEFAULT_OVERLAP_ROWS = 10
+LANGUAGE_SAMPLE = 30
+MAX_QUESTION_CHARS = 4000
+MAX_EXTRACTION_OUTPUT_TOKENS = 12000
+_SCHEMA_RETRIES = 1
+
+
+class ExtractedRecord(BaseModel):
+    """One record of the model's answer (strict: unknown keys are refused)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    row: int = Field(ge=1)
+    client_number: str | None = None
+    text: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    group: str | None = None
+    file_context: str | None = None
+    is_question: bool = True
+    confidence: float = Field(ge=0.0, le=1.0, default=1.0)
+
+
+class ExtractionAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    questions: list[ExtractedRecord]
+
+
+@dataclass
+class ExtractedQuestion:
+    client_number: str | None
+    number_generated: bool
+    text: str
+    group: str | None
+    file_context: str | None
+    location: dict[str, Any]
+    confidence: float
+    duplicate_of_location: dict[str, Any] | None = None
+
+
+@dataclass
+class ExtractionStats:
+    windows: int = 0
+    model_calls: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    rows_seen: int = 0
+    rows_skipped: int = 0
+    non_questions: int = 0
+    schema_failures: int = 0
+    language: str | None = None
+    language_votes: dict[str, int] = field(default_factory=dict)
+
+
+def location_key(location: dict[str, Any]) -> str:
+    return f"{location.get('file')}|{location.get('sheet')}|{location.get('row')}"
+
+
+def _normalise(text: str) -> str:
+    return re.sub(r"\W+", " ", text.lower()).strip()
+
+
+def parse_extraction(payload: Any, blocks_by_row: dict[int, RowBlock]) -> list[ExtractedRecord]:
+    """Validate the model payload; rows outside the window are dropped (never invented)."""
+    if isinstance(payload, list):
+        payload = {"questions": payload}
+    answer = ExtractionAnswer.model_validate(payload)
+    return [r for r in answer.questions if r.row in blocks_by_row]
+
+
+def extraction_messages(prompt: str, rendered: str, file_name: str, sheet: str) -> list[dict[str, str]]:
+    system = (
+        prompt.strip() + "\n\n"
+        "Input format: each line is one spreadsheet row as `[Sheet!row] col=value | col=value`, preceded by the "
+        "heading in force for that row. Output format: a JSON object {\"questions\": [...]} where every item has "
+        "exactly these keys: row (the integer row number from the line), client_number (the questionnaire's own "
+        "identifier for the question if one is present in the row, else null), text (the question or requirement "
+        "text, verbatim), group (the sheet name), file_context (the heading or requirement paragraph that frames "
+        "the question, shortened to at most 300 characters, or null), is_question (false for headers, "
+        "instructions or empty filler rows), confidence (0 to 1). Return rows that are not questions only if you "
+        "are unsure; leave out obvious headers."
+    )
+    user = f"File: {file_name}\nSheet: {sheet}\n\n{rendered}"
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def extract_sheet(
+    llm, prompt: str, file_name: str, sheet: SheetBlocks, *, model: str | None = None,
+    window_rows: int = DEFAULT_WINDOW_ROWS, overlap_rows: int = DEFAULT_OVERLAP_ROWS,
+    stats: ExtractionStats | None = None, check: Callable[[], None] | None = None,
+) -> list[ExtractedQuestion]:
+    """Run the window prompt over one sheet and merge the windows by location."""
+    stats = stats if stats is not None else ExtractionStats()
+    merged: dict[int, ExtractedRecord] = {}
+    stats.rows_seen += len(sheet.blocks)
+    stats.rows_skipped += sheet.skipped_rows
+    for window in windows(sheet.blocks, window_rows, overlap_rows):
+        if check:
+            check()
+        stats.windows += 1
+        by_row = {b.row: b for b in window}
+        records = _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats)
+        for record in records:
+            if record.row in merged:
+                continue          # first window wins (dedupe by location)
+            merged[record.row] = record
+    out: list[ExtractedQuestion] = []
+    for row in sorted(merged):
+        record = merged[row]
+        if not record.is_question or not record.text.strip():
+            stats.non_questions += 1
+            continue
+        block = sheet.blocks and next((b for b in sheet.blocks if b.row == row), None)
+        out.append(ExtractedQuestion(
+            client_number=(record.client_number or "").strip() or None,
+            number_generated=False,
+            text=record.text.strip(),
+            group=(record.group or sheet.sheet).strip() or sheet.sheet,
+            file_context=(record.file_context or (block.heading if block else "") or "").strip()[:1000] or None,
+            location={"file": file_name, "sheet": sheet.sheet, "row": row},
+            confidence=float(record.confidence),
+        ))
+    return out
+
+
+def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats) -> list[ExtractedRecord]:
+    messages = extraction_messages(prompt, render_window(window, sheet.header), file_name, sheet.sheet)
+    attempt = 0
+    while True:
+        payload, result = llm.complete_json(messages, model=model, max_tokens=MAX_EXTRACTION_OUTPUT_TOKENS)
+        _count(stats, result)
+        try:
+            return parse_extraction(payload, by_row)
+        except ValidationError as exc:
+            stats.schema_failures += 1
+            if attempt >= _SCHEMA_RETRIES:
+                raise LlmJsonError(f"extraction answer failed validation: {str(exc)[:300]}") from exc
+            attempt += 1
+            messages = [*messages, {"role": "assistant", "content": result.text},
+                        {"role": "user", "content": "The JSON did not match the schema: " + str(exc)[:500]
+                         + "\nReturn the corrected JSON object only."}]
+
+
+def _count(stats: ExtractionStats, result: LlmResult) -> None:
+    stats.model_calls += 1
+    stats.tokens_in += result.tokens_in
+    stats.tokens_out += result.tokens_out
+
+
+def assign_numbers(questions: list[ExtractedQuestion]) -> None:
+    """Generate ``gen-N`` numbers where the file has none and flag them (PLAN.md §5.2)."""
+    counter = 0
+    for question in questions:
+        if not question.client_number:
+            counter += 1
+            question.client_number = f"gen-{counter}"
+            question.number_generated = True
+
+
+def mark_exact_duplicates(questions: list[ExtractedQuestion]) -> int:
+    """Exact duplicates by normalised text (the embedding pass is M3). Returns the count."""
+    seen: dict[str, ExtractedQuestion] = {}
+    count = 0
+    for question in questions:
+        key = hashlib.sha256(_normalise(question.text).encode("utf-8")).hexdigest()
+        first = seen.get(key)
+        if first is None:
+            seen[key] = question
+        else:
+            question.duplicate_of_location = first.location
+            count += 1
+    return count
+
+
+_LANG_RE = re.compile(r"^[a-z]{2,3}$")
+
+
+def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
+                    sample: int = LANGUAGE_SAMPLE, stats: ExtractionStats | None = None) -> str | None:
+    """One model call over a sample of question texts; returns an ISO 639-1 code or None."""
+    texts = [t for t in texts][:sample]
+    if not texts:
+        return None
+    messages = [
+        {"role": "system", "content": "You identify the language of questionnaire text. Answer with a JSON object "
+                                      "{\"language\": \"<ISO 639-1 code>\", \"votes\": {\"<code>\": <count>}} where votes counts "
+                                      "the sampled items per language."},
+        {"role": "user", "content": "\n".join(f"- {t[:200]}" for t in texts)},
+    ]
+    payload, result = llm.complete_json(messages, model=model, max_tokens=200)
+    if stats is not None:
+        _count(stats, result)
+    code = str((payload or {}).get("language", "")).lower().strip() if isinstance(payload, dict) else ""
+    votes = (payload or {}).get("votes") if isinstance(payload, dict) else None
+    if stats is not None and isinstance(votes, dict):
+        stats.language_votes = {str(k): int(v) for k, v in votes.items() if isinstance(v, (int, float))}
+    if not _LANG_RE.match(code):
+        return None
+    if stats is not None:
+        stats.language = code
+    return code

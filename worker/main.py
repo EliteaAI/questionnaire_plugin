@@ -25,6 +25,8 @@ from sqlalchemy.orm import sessionmaker
 from ..core.db.base import make_engine, make_session_factory
 from ..core.db.migrate import wait_for_head
 from ..core.db.models import Run
+from ..core.crypto import CredentialBox, CredentialError
+from ..core.pipeline.runtime import RunServices
 from ..core.pipeline.stages import LeaseHandle, RunContext, StageRunner, stage_set_by_name
 from ..core.runs.leasing import claim_run, heartbeat
 from ..core.settings import Settings, SettingsError
@@ -40,8 +42,9 @@ def make_worker_id() -> str:
 
 class Worker:
     def __init__(self, settings: Settings, session_factory: sessionmaker, *, worker_id: str | None = None,
-                 shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS) -> None:
+                 shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS, services=None) -> None:
         self.settings = settings
+        self.services = services
         self.session_factory = session_factory
         self.worker_id = worker_id or make_worker_id()
         self.shutdown_grace_seconds = shutdown_grace_seconds
@@ -110,7 +113,8 @@ class Worker:
         self.claimed_total += 1
         log.info("worker %s: claimed run %s (project %s, attempt %s)", self.worker_id, run_id, project_id, run.attempt)
         handle = LeaseHandle(worker_id=self.worker_id)
-        ctx = RunContext(run_id=run_id, project_id=project_id, session_factory=self.session_factory, lease=handle)
+        ctx = RunContext(run_id=run_id, project_id=project_id, session_factory=self.session_factory, lease=handle,
+                         services=self.services)
         thread = threading.Thread(target=self._execute, args=(ctx,), name=f"run-{run_id}", daemon=True)
         with self._lock:
             self._active[run_id] = (handle, thread)
@@ -174,9 +178,27 @@ def main() -> int:
         return 2
     engine = make_engine(settings.database_url)
     wait_for_head(engine, timeout_seconds=float(os.environ.get("QUESTIONNAIRE_SCHEMA_WAIT_SECONDS", "300")))
+    services = None
+    factory_path = os.environ.get("QUESTIONNAIRE_SERVICES_FACTORY", "")
+    if factory_path:
+        # Test hook: "<module>:<callable>" returning the services (fake platform and model).
+        module_name, _, attr = factory_path.partition(":")
+        import importlib
+        services = getattr(importlib.import_module(module_name), attr)()
+        log.warning("worker %s: using services from %s (test mode)", "boot", factory_path)
+    elif settings.stage_set not in ("noop", "block_forever"):
+        if not settings.platform_api_url:
+            log.error("invalid settings: PLATFORM_API_URL is required for stage set %s", settings.stage_set)
+            return 2
+        try:
+            services = RunServices(settings.platform_api_url, CredentialBox(settings.credential_key))
+        except CredentialError as exc:
+            log.error("invalid settings: %s", exc)
+            return 2
     worker = Worker(
         settings, make_session_factory(engine),
         shutdown_grace_seconds=float(os.environ.get("QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS", DEFAULT_SHUTDOWN_GRACE_SECONDS)),
+        services=services,
     )
     signal.signal(signal.SIGTERM, worker.request_stop)
     signal.signal(signal.SIGINT, worker.request_stop)

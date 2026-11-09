@@ -45,7 +45,7 @@ class Settings:
     heartbeat_seconds: int = DEFAULT_HEARTBEAT_SECONDS
     poll_seconds: float = DEFAULT_POLL_SECONDS
     roles_cache_seconds: int = DEFAULT_ROLES_CACHE_SECONDS
-    stage_set: str = "noop"
+    stage_set: str = "m1"
 
     def __post_init__(self) -> None:
         if not self.database_url:
@@ -90,7 +90,7 @@ class Settings:
             heartbeat_seconds=_int(config.get("heartbeat_seconds"), DEFAULT_HEARTBEAT_SECONDS),
             poll_seconds=_float(config.get("poll_seconds"), DEFAULT_POLL_SECONDS),
             roles_cache_seconds=_int(config.get("roles_cache_seconds"), DEFAULT_ROLES_CACHE_SECONDS),
-            stage_set=_text(config.get("stage_set")) or "noop",
+            stage_set=_text(config.get("stage_set")) or "m1",
         )
 
     @classmethod
@@ -110,7 +110,7 @@ class Settings:
             heartbeat_seconds=_int(env.get("QUESTIONNAIRE_HEARTBEAT_SECONDS"), DEFAULT_HEARTBEAT_SECONDS),
             poll_seconds=_float(env.get("QUESTIONNAIRE_POLL_SECONDS"), DEFAULT_POLL_SECONDS),
             roles_cache_seconds=_int(env.get("QUESTIONNAIRE_ROLES_CACHE_SECONDS"), DEFAULT_ROLES_CACHE_SECONDS),
-            stage_set=_text(env.get("QUESTIONNAIRE_STAGE_SET")) or "noop",
+            stage_set=_text(env.get("QUESTIONNAIRE_STAGE_SET")) or "m1",
         )
 
     def redacted(self) -> dict[str, Any]:

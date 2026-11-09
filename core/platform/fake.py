@@ -41,6 +41,7 @@ class FakePlatformClient:
         models: list[dict] | None = None,
         configurations: list[dict] | None = None,
         embedding_model: str | None = "text-embedding-3-small",
+        llm_model: str | None = "fake-default-model",
         fail_with: PlatformError | None = None,
         fail_on: set[str] | None = None,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -60,6 +61,7 @@ class FakePlatformClient:
              "label": "fake-pgvector", "project_id": 1, "shared": False},
         ])
         self.embedding_model = embedding_model
+        self.llm_model = llm_model
         self.fail_with = fail_with
         self.fail_on = fail_on
         # buckets[project_id][bucket][filename] -> bytes
@@ -161,7 +163,7 @@ class FakePlatformClient:
         if not await_response:
             task_id = f"fake-task-{self._next_task}"
             self._next_task += 1
-            self.started_tasks.append((tool_name, toolkit_config.get("id"), dict(tool_params)))
+            self.started_tasks.append((tool_name, toolkit_config.get("toolkit_id", toolkit_config.get("id")), dict(tool_params)))
             return ToolInvocation(task_id=task_id)
         outcome = self.tool_results.get(tool_name)
         if isinstance(outcome, ToolInvocation):
@@ -335,6 +337,10 @@ class FakePlatformClient:
     def project_budget(self, project_id: int) -> ProjectBudget:
         self._enter("project_budget", project_id=project_id)
         return self.budget
+
+    def default_llm_model(self, project_id: int) -> str | None:
+        self._enter("default_llm_model", project_id=project_id)
+        return self.llm_model
 
     def list_models(self, project_id: int, *, include_shared: bool = True, section: str = "llm") -> list[dict]:
         self._enter("list_models", project_id=project_id, include_shared=include_shared, section=section)

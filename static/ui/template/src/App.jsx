@@ -4,18 +4,26 @@ import { createAppTheme, getThemeMode } from './theme.js'
 import { ACCESS_DENIED_MESSAGE, apiGet, getConfig } from './lib/api.js'
 import Rail from './components/Rail.jsx'
 import RunsPage from './pages/RunsPage.jsx'
+import RunPage from './pages/RunPage.jsx'
+import NewRunPage from './pages/NewRunPage.jsx'
+import SourcesPage from './pages/SourcesPage.jsx'
 import PlaceholderPage, { PAGES } from './pages/PlaceholderPage.jsx'
 
-const ROUTES = ['runs', ...Object.keys(PAGES)]
+const ROUTES = ['runs', 'sources', ...Object.keys(PAGES)]
+
+// "#runs" -> {name}, "#runs/new" -> {name, view: 'new'}, "#runs/12" -> {name, view: 'run', id: '12'}
+function parseRoute() {
+  const [name, arg] = window.location.hash.replace(/^#\/?/, '').split('/')
+  if (!ROUTES.includes(name)) return { name: 'runs' }
+  if (name === 'runs' && arg === 'new') return { name, view: 'new' }
+  if (name === 'runs' && /^\d+$/.test(arg || '')) return { name, view: 'run', id: arg }
+  return { name }
+}
 
 function useHashRoute() {
-  const read = () => {
-    const name = window.location.hash.replace(/^#\/?/, '')
-    return ROUTES.includes(name) ? name : 'runs'
-  }
-  const [route, setRoute] = useState(read)
+  const [route, setRoute] = useState(parseRoute)
   useEffect(() => {
-    const onChange = () => setRoute(read())
+    const onChange = () => setRoute(parseRoute())
     window.addEventListener('hashchange', onChange)
     return () => window.removeEventListener('hashchange', onChange)
   }, [])
@@ -23,15 +31,20 @@ function useHashRoute() {
 }
 
 function Page({ route, me }) {
-  if (route === 'runs') return <RunsPage me={me} />
-  return <PlaceholderPage page={route} restricted={route === 'settings' && !me.is_admin} />
+  if (route.name === 'runs') {
+    if (route.view === 'new') return <NewRunPage me={me} />
+    if (route.view === 'run') return <RunPage key={route.id} id={route.id} me={me} />
+    return <RunsPage me={me} />
+  }
+  if (route.name === 'sources') return <SourcesPage me={me} />
+  return <PlaceholderPage page={route.name} restricted={route.name === 'settings' && !me.is_admin} />
 }
 
 function Shell({ me }) {
   const route = useHashRoute()
   return (
     <Box sx={{ display: 'grid', gridTemplateColumns: '240px minmax(0, 1fr)', minHeight: '100vh' }}>
-      <Rail projectLabel={`Project ${me.project_id ?? getConfig().project_id ?? ''}`.trim()} current={route} isAdmin={me.is_admin} />
+      <Rail projectLabel={`Project ${me.project_id ?? getConfig().project_id ?? ''}`.trim()} current={route.name} isAdmin={me.is_admin} />
       <Box component="main" sx={{ px: { xs: 3, lg: 4 }, pt: 3, pb: 12, minWidth: 0 }}>
         <Page route={route} me={me} />
       </Box>

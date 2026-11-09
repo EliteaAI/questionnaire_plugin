@@ -782,6 +782,22 @@ class PlatformClient:
             raw=raw,
         )
 
+    def default_llm_model(self, project_id: int) -> str | None:
+        """Name of the project's default chat model (``configurations/models?section=llm``)."""
+        data = self._exchange(
+            "GET", self._url("configurations", "models", project_id), project_id=project_id,
+            params={"include_shared": "true", "section": "llm"},
+        ).json_dict()
+        name = data.get("default_model_name")
+        if isinstance(name, str) and name:
+            return name
+        items = data.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and item.get("default") and isinstance(item.get("name"), str):
+                    return item["name"]
+        return None
+
     def list_models(self, project_id: int, *, include_shared: bool = True, section: str = "llm") -> list[dict]:
         """GET configurations/models/<project_id>?include_shared=...&section=... (``items``)."""
         data = self._exchange(

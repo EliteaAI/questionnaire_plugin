@@ -84,7 +84,7 @@ def test_viewer_is_read_only(app):
 def test_editor_can_create_but_not_delete_or_touch_settings(app):
     c = app.test_client()
     created = c.post("/backend/runs", json={"name": "new"}, headers=hdr(EDITOR))
-    assert created.status_code == 201 and created.get_json()["status"] == "created"
+    assert created.status_code == 201 and created.get_json()["status"] == "draft"
     rid = created.get_json()["id"]
     assert c.get(f"/backend/runs/{rid}", headers=hdr(EDITOR)).get_json()["events"][0]["message"] == "run created"
     assert c.delete(f"/backend/runs/{rid}", headers=hdr(EDITOR)).status_code == 403
