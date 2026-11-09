@@ -110,6 +110,8 @@ class ExtractStage:
             state["tokens_in"] = int(state.get("tokens_in", 0)) + stats.tokens_in
             state["tokens_out"] = int(state.get("tokens_out", 0)) + stats.tokens_out
             state["duplicates"] = int(state.get("duplicates", 0)) + duplicates
+            state["window_retries"] = int(state.get("window_retries", 0)) + stats.window_retries
+            state["window_splits"] = int(state.get("window_splits", 0)) + stats.window_splits
             run = session.get(Run, ctx.run_id)
             progress = {**(run.progress or {}), "extraction": state, "total": state["questions"]}
             fenced_update(session, ctx.run_id, ctx.lease.worker_id, progress=progress)

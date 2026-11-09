@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ..platform.errors import PlatformError, PlatformTimeout
 from ..platform.llm import LlmJsonError, LlmResult
 from .xlsx import RowBlock, SheetBlocks, render_window, windows
 
@@ -25,6 +26,10 @@ LANGUAGE_SAMPLE = 30
 MAX_QUESTION_CHARS = 4000
 MAX_EXTRACTION_OUTPUT_TOKENS = 12000
 _SCHEMA_RETRIES = 1
+WINDOW_RETRIES = 2              # transient model failures (timeout, 5xx, rate limit) per window
+MIN_SPLIT_ROWS = 8              # a window that keeps returning broken JSON is split until this size
+_RETRY_BACKOFF_SECONDS = 5.0
+_sleep = __import__("time").sleep
 
 
 class ExtractedRecord(BaseModel):
@@ -69,6 +74,8 @@ class ExtractionStats:
     rows_skipped: int = 0
     non_questions: int = 0
     schema_failures: int = 0
+    window_retries: int = 0
+    window_splits: int = 0
     language: str | None = None
     language_votes: dict[str, int] = field(default_factory=dict)
 
@@ -156,6 +163,33 @@ def extract_sheet(
 
 
 def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats) -> list[ExtractedRecord]:
+    """One window, bounded: a transient model failure is retried ``WINDOW_RETRIES`` times;
+    an answer that stays broken JSON (usually cut off at the output cap on a dense window)
+    is retried as two half windows, down to ``MIN_SPLIT_ROWS`` rows. Anything else raises."""
+    failures = 0
+    while True:
+        try:
+            return _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, stats)
+        except LlmJsonError:
+            if len(window) >= 2 * MIN_SPLIT_ROWS:
+                half = len(window) // 2
+                with _STATS_LOCK:
+                    stats.window_splits += 1
+                return [*_extract_window(llm, prompt, file_name, sheet, window[:half],
+                                         {b.row: b for b in window[:half]}, model, stats),
+                        *_extract_window(llm, prompt, file_name, sheet, window[half:],
+                                         {b.row: b for b in window[half:]}, model, stats)]
+            raise
+        except PlatformError as exc:
+            if not (exc.retryable or isinstance(exc, PlatformTimeout)) or failures >= WINDOW_RETRIES:
+                raise
+            failures += 1
+            with _STATS_LOCK:
+                stats.window_retries += 1
+            _sleep(_RETRY_BACKOFF_SECONDS * failures)
+
+
+def _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, stats) -> list[ExtractedRecord]:
     messages = extraction_messages(prompt, render_window(window, sheet.header), file_name, sheet.sheet)
     attempt = 0
     while True:

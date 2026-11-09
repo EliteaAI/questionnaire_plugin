@@ -227,3 +227,67 @@ def test_export_stage_writes_nothing_after_the_lease_is_lost(session_factory):
     with session_factory() as s:
         assert s.query(RunExport).count() == 0
     assert not any(k.startswith("runs/") and "/export/" in k for k in srv.platform.buckets[P].get("questionnaire-1-runs", {}))
+
+
+class _WindowLlm:
+    """Extraction stub: answers every rendered row; ``fail`` decides per call what goes wrong."""
+
+    def __init__(self, fail):
+        self.fail, self.calls = fail, []
+
+    def complete_json(self, messages, model=None, max_tokens=0):
+        from plugins.questionnaire_plugin.core.platform.llm import LlmResult
+        from plugins.questionnaire_plugin.tests.fakes import _ROW_RE
+        rows = [int(m.group("row")) for m in _ROW_RE.finditer(messages[-1]["content"])]
+        self.calls.append(rows)
+        error = self.fail(len(self.calls), rows)
+        if error is not None:
+            raise error
+        items = [{"row": r, "client_number": f"K{r:03d}", "text": f"q{r}", "group": "S", "file_context": None,
+                  "is_question": True, "confidence": 0.9} for r in rows]
+        return {"questions": items}, LlmResult("{}", "m", 1, 1, 1, {})
+
+
+def _window_sheet(rows=20):
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    return SheetBlocks("S", [RowBlock("S", r, {"D": f"K{r:03d}", "E": f"q{r}"}) for r in range(2, 2 + rows)])
+
+
+def test_extraction_window_retries_a_timeout_then_succeeds(monkeypatch):
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformTimeout
+    monkeypatch.setattr(Q, "_sleep", lambda _s: None)
+    llm = _WindowLlm(lambda n, rows: PlatformTimeout("model call timed out") if n == 1 else None)
+    stats = Q.ExtractionStats()
+    out = Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0, stats=stats)
+    assert len(out) == 20 and stats.window_retries == 1 and len(llm.calls) == 2
+
+
+def test_extraction_window_gives_up_after_bounded_retries(monkeypatch):
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformTimeout
+    monkeypatch.setattr(Q, "_sleep", lambda _s: None)
+    llm = _WindowLlm(lambda n, rows: PlatformTimeout("model call timed out"))
+    with pytest.raises(PlatformTimeout):
+        Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0)
+    assert len(llm.calls) == 1 + Q.WINDOW_RETRIES
+
+
+def test_extraction_window_with_broken_json_is_split_in_halves(monkeypatch):
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.platform.llm import LlmJsonError
+    # a window above 10 rows comes back cut off (broken JSON); halves of 10 rows succeed
+    llm = _WindowLlm(lambda n, rows: LlmJsonError("model answer is not JSON") if len(rows) > 10 else None)
+    stats = Q.ExtractionStats()
+    out = Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(20), window_rows=60, overlap_rows=0, stats=stats)
+    assert sorted(q.location["row"] for q in out) == list(range(2, 22))
+    assert stats.window_splits == 1 and [len(c) for c in llm.calls] == [20, 10, 10]
+
+
+def test_extraction_window_does_not_retry_an_expired_credential():
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformError
+    llm = _WindowLlm(lambda n, rows: PlatformError("session expired", status=401, kind="unauthorized"))
+    with pytest.raises(PlatformError):
+        Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0)
+    assert len(llm.calls) == 1
