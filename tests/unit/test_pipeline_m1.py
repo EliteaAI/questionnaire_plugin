@@ -291,3 +291,30 @@ def test_extraction_window_does_not_retry_an_expired_credential():
     with pytest.raises(PlatformError):
         Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0)
     assert len(llm.calls) == 1
+
+
+def test_understanding_with_too_many_queries_is_clipped_and_the_batch_is_answered():
+    import json
+    from plugins.questionnaire_plugin.core.answering.engine import MAX_QUERIES_PER_QUESTION, QuestionInput, R0Engine
+    from plugins.questionnaire_plugin.core.platform.client import SearchHit
+    from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient
+    understanding = json.dumps({"items": [
+        {"question_id": 1, "queries": ["support hours"]},
+        {"question_id": 2, "queries": ["a", "b", " ", "c", "d"]},       # 4 real queries and one empty: was a batch error
+        {"question_id": 3, "queries": ["invoice cycle"]}]})
+    answers = json.dumps({"answers": [
+        {"question_id": i, "status": "answered", "answer_en": f"Answer {i}.", "evidence": [1]} for i in (1, 2, 3)]})
+    searched = []
+
+    def search(query):
+        searched.append(query)
+        return [(SearchHit("Support runs from 8 to 18.", {"name": "Handbook.pdf", "page": 1, "chunk_id": "c1"}, 0.9), None)]
+
+    engine = R0Engine(FakeLlmClient([understanding, answers]), search,
+                      {"prompt.understanding": "u", "prompt.answering": "a"}, {"search.rephrase_retries": 2})
+    out = engine.answer_batch([QuestionInput(i, f"Q{i}", f"item {i}", "S", None) for i in (1, 2, 3)])
+    by_id = {r.question_id: r for r in out.results}
+    assert [by_id[i].status for i in (1, 2, 3)] == ["answered"] * 3
+    assert by_id[2].queries == ["a", "b", "c"] and by_id[2].flags == ["queries_clipped"]
+    assert by_id[1].flags == [] and by_id[3].flags == [] and by_id[1].queries == ["support hours"]
+    assert len(by_id[2].queries) == MAX_QUERIES_PER_QUESTION and "d" not in searched

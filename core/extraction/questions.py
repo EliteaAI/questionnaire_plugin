@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -29,7 +31,7 @@ _SCHEMA_RETRIES = 1
 WINDOW_RETRIES = 2              # transient model failures (timeout, 5xx, rate limit) per window
 MIN_SPLIT_ROWS = 8              # a window that keeps returning broken JSON is split until this size
 _RETRY_BACKOFF_SECONDS = 5.0
-_sleep = __import__("time").sleep
+_sleep = time.sleep
 
 
 class ExtractedRecord(BaseModel):
@@ -198,7 +200,8 @@ def _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, s
         try:
             return parse_extraction(payload, by_row)
         except ValidationError as exc:
-            stats.schema_failures += 1
+            with _STATS_LOCK:
+                stats.schema_failures += 1
             if attempt >= _SCHEMA_RETRIES:
                 raise LlmJsonError(f"extraction answer failed validation: {str(exc)[:300]}") from exc
             attempt += 1
@@ -207,7 +210,7 @@ def _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, s
                          + "\nReturn the corrected JSON object only."}]
 
 
-_STATS_LOCK = __import__("threading").Lock()
+_STATS_LOCK = threading.Lock()
 
 
 def _count(stats: ExtractionStats, result: LlmResult) -> None:
