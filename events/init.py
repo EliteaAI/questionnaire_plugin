@@ -5,11 +5,20 @@
 
 import time
 
-import requests
-
 from pylon.core.tools import log, web
 
 from ..methods.descriptor import redact_descriptor
+
+
+def registration_tls_verify(config, settings) -> bool:
+    """TLS verification for the registration call, which carries the proxy secret: on unless the
+    deployment explicitly turns it off (``ai_run_platform_verify``), following ``platform_tls_verify``."""
+    value = config.get("ai_run_platform_verify")
+    if value is None or value == "":
+        return bool(getattr(settings, "platform_tls_verify", True))
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
 
 
 class Event:
@@ -19,10 +28,11 @@ class Event:
     def handle_pylon_modules_initialized(self, _context, _event, payload):
         if self.context.id != payload:
             return
+        import requests  # shipped by the Pylon base image
         config = self.descriptor.config
         url = config.get("ai_run_platform_url") or ""
         token = config.get("ai_run_platform_token") or ""
-        verify = config.get("ai_run_platform_verify", False)
+        verify = registration_tls_verify(config, self.settings)
         timeout = config.get("ai_run_platform_timeout", 120)
         delay = config.get("ai_run_platform_delay", 5)
         if not url:
