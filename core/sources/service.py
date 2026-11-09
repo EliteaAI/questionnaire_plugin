@@ -198,38 +198,63 @@ class SourceService:
                            message=f"indexing {len(files)} files")
 
     def refresh_sync(self, session: Session, project_id: int, source: Source) -> SyncOutcome | None:
-        """Poll ``index_meta`` once for the running sync; finish it when terminal. Caller commits."""
+        """Poll ``index_meta`` once for the running sync; finish or fail it when terminal. Caller commits.
+
+        Every transition out of ``running`` first claims the row with a conditional UPDATE
+        (``running -> finalising``); only the process that won the claim writes the final
+        state. A claim older than ``STALL_SECONDS`` (its owner died) is taken over with the
+        same kind of conditional UPDATE. The in-memory row is never changed without a
+        matching row update, so a losing poller cannot overwrite another one's result.
+        """
         sync = scoped_query(session, SourceSync, project_id, SourceSync.source_id == source.id,
                             SourceSync.status.in_(("running", "finalising"))).order_by(SourceSync.id.desc()).first()
         if sync is None:
             return None
+        waiting = SyncOutcome(sync.id, "running", sync.decision or "", 0, "being finalised by another process")
         if sync.status == "finalising":
-            # claimed by a process that died before finishing: take it over after the stall window
-            if (utcnow() - as_utc(sync.started_at)) > dt.timedelta(seconds=STALL_SECONDS):
-                sync.status = "running"
-            else:
-                return SyncOutcome(sync.id, "running", sync.decision or "", 0, "being finalised by another process")
+            if not _take_over_stale_claim(session, sync):
+                return waiting
+            meta = self._meta_or_none(project_id, source)
+            if meta is not None and meta.is_terminal and meta.state not in ("failed", "cancelled"):
+                return self.finish_sync(session, project_id, source, sync, meta)
+            return self._fail(session, project_id, source, sync, "finalisation was interrupted; sync again")
         if not source.toolkit_id:
-            return self._fail(session, project_id, source, sync, "source has no toolkit")
+            return self._claim_and_fail(session, project_id, source, sync, "source has no toolkit", waiting)
         try:
             meta = self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name)
         except PlatformError as exc:
             if exc.retryable:
                 return SyncOutcome(sync.id, "running", sync.decision or "", 0, "waiting for the index")
-            return self._fail(session, project_id, source, sync, f"{exc.kind}: {exc.detail}")
+            return self._claim_and_fail(session, project_id, source, sync, f"{exc.kind}: {exc.detail}", waiting)
         if not meta.is_terminal:
             if meta.state == "not_found" and (utcnow() - as_utc(sync.started_at)) > dt.timedelta(minutes=10):
-                return self._fail(session, project_id, source, sync, "index was never created by the platform")
+                return self._claim_and_fail(session, project_id, source, sync,
+                                            "index was never created by the platform", waiting)
             if _stalled(meta, STALL_SECONDS):
-                return self._fail(session, project_id, source, sync,
-                                  f"index run stalled: no progress from the platform for {STALL_SECONDS // 60} minutes")
+                return self._claim_and_fail(
+                    session, project_id, source, sync,
+                    f"index run stalled: no progress from the platform for {STALL_SECONDS // 60} minutes", waiting)
             return SyncOutcome(sync.id, "running", sync.decision or "", meta.indexed or 0,
                                f"{meta.indexed or 0} of {meta.total or '?'} files indexed")
         if not _claim_running(session, sync):
-            return SyncOutcome(sync.id, "running", sync.decision or "", 0, "being finalised by another process")
+            return waiting
         if meta.state in ("failed", "cancelled"):
             return self._fail(session, project_id, source, sync, f"index {meta.state}: {_report_text(meta)}")
         return self.finish_sync(session, project_id, source, sync, meta)
+
+    def _meta_or_none(self, project_id: int, source: Source) -> IndexMeta | None:
+        if not source.toolkit_id:
+            return None
+        try:
+            return self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name)
+        except PlatformError:
+            return None
+
+    def _claim_and_fail(self, session: Session, project_id: int, source: Source, sync: SourceSync, message: str,
+                        waiting: SyncOutcome) -> SyncOutcome:
+        if not _claim_running(session, sync):
+            return waiting
+        return self._fail(session, project_id, source, sync, message)
 
     def finish_sync(self, session: Session, project_id: int, source: Source, sync: SourceSync, meta: IndexMeta) -> SyncOutcome:
         files = self.list_files(project_id, source)
@@ -312,7 +337,7 @@ class SourceService:
                 with session_factory() as session:
                     source = scoped_query(session, Source, project_id, Source.id == source_id).one()
                     sync = session.get(SourceSync, outcome.sync_id)
-                    result = self._fail(session, project_id, source, sync, "sync timed out")
+                    result = self._claim_and_fail(session, project_id, source, sync, "sync timed out", outcome)
                     session.commit()
                 return result
             sleep(poll_seconds)
@@ -325,11 +350,33 @@ def _claim_running(session: Session, sync: SourceSync) -> bool:
     """Atomically move the sync from ``running`` to ``finalising``: the API's list refresh
     and the worker's poll may both see the terminal index state, only one may write."""
     from sqlalchemy import update
-    result = session.execute(update(SourceSync).where(SourceSync.id == sync.id, SourceSync.status == "running")
-                             .values(status="finalising"))
+    now = utcnow()
+    result = session.execute(
+        update(SourceSync).where(SourceSync.id == sync.id, SourceSync.status == "running")
+        .values(status="finalising", claimed_at=now).execution_options(synchronize_session=False))
     if result.rowcount != 1:
+        session.expire(sync)
         return False
-    sync.status = "finalising"
+    session.flush()
+    session.refresh(sync)
+    return True
+
+
+def _take_over_stale_claim(session: Session, sync: SourceSync) -> bool:
+    """Re-claim a ``finalising`` sync whose claimer stopped before finishing: only when the
+    claim is older than ``STALL_SECONDS``, and only for one process (conditional UPDATE)."""
+    from sqlalchemy import update
+    now = utcnow()
+    cutoff = now - dt.timedelta(seconds=STALL_SECONDS)
+    result = session.execute(
+        update(SourceSync).where(SourceSync.id == sync.id, SourceSync.status == "finalising",
+                                 (SourceSync.claimed_at.is_(None)) | (SourceSync.claimed_at < cutoff))
+        .values(claimed_at=now).execution_options(synchronize_session=False))
+    if result.rowcount != 1:
+        session.expire(sync)
+        return False
+    session.flush()
+    session.refresh(sync)
     return True
 
 

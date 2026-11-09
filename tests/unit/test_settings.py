@@ -35,3 +35,21 @@ def test_api_secret_required_and_minimum_length():
     with pytest.raises(SettingsError):
         s.require_api_secret()
     Settings.from_config({"database_url": "sqlite://", "ui_host_shared_secret": "a" * 16}).require_api_secret()
+
+
+def test_platform_tls_verification_defaults_on_and_parses_off():
+    from plugins.questionnaire_plugin.core.settings import Settings, SettingsError
+    import pytest
+    assert Settings(database_url="sqlite://").platform_tls_verify is True
+    assert Settings.from_env({"QUESTIONNAIRE_DATABASE_URL": "sqlite://"}).platform_tls_verify is True
+    assert Settings.from_config({"database_url": "sqlite://"}).platform_tls_verify is True
+    assert Settings.from_env({"QUESTIONNAIRE_DATABASE_URL": "sqlite://", "QUESTIONNAIRE_PLATFORM_TLS_VERIFY": "false"}).platform_tls_verify is False
+    assert Settings.from_config({"database_url": "sqlite://", "platform_tls_verify": False}).platform_tls_verify is False
+    with pytest.raises(SettingsError):
+        Settings.from_env({"QUESTIONNAIRE_DATABASE_URL": "sqlite://", "QUESTIONNAIRE_PLATFORM_TLS_VERIFY": "maybe"})
+
+
+def test_runtime_and_request_clients_honour_tls_setting(monkeypatch):
+    from plugins.questionnaire_plugin.core.pipeline.runtime import RunServices
+    import dataclasses
+    assert {f.name: f.default for f in dataclasses.fields(RunServices)}["verify_tls"] is True

@@ -29,4 +29,5 @@ def current_session_material() -> SessionMaterial:
 def platform_for_request(settings: Settings) -> PlatformClient:
     if not settings.platform_api_url:
         raise RuntimeError("platform_api_url is not configured")
-    return PlatformClient(settings.platform_api_url, current_session_material().to_auth(), verify=False)
+    return PlatformClient(settings.platform_api_url, current_session_material().to_auth(),
+                          verify=settings.platform_tls_verify)

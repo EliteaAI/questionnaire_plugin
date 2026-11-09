@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator
 
 from openpyxl import load_workbook
+
+from ..files import check_xlsx_archive
 from openpyxl.utils import get_column_letter
 
 MAX_CELL_CHARS = 2000
@@ -69,10 +71,13 @@ def _heading_level(text: str) -> int:
     return match.group(1).count(".") + 1
 
 
-def load_sheet_blocks(data: bytes | io.BytesIO, *, heading_column: int = 1) -> list[SheetBlocks]:
-    """Read every sheet of an .xlsx into row blocks. Pure; no model calls."""
-    stream = io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
-    workbook = load_workbook(stream, data_only=True, read_only=False)
+def load_sheet_blocks(data: bytes, *, heading_column: int = 1) -> list[SheetBlocks]:
+    """Read every sheet of an .xlsx into row blocks. Pure; no model calls.
+
+    Raises ``UnsafeWorkbook`` before parsing when the archive is unreadable or too large
+    unpacked (``core/files.py``)."""
+    check_xlsx_archive(bytes(data))
+    workbook = load_workbook(io.BytesIO(data), data_only=True, read_only=False)
     sheets: list[SheetBlocks] = []
     for worksheet in workbook.worksheets[:MAX_SHEETS]:
         sheets.append(_load_one(worksheet, heading_column))

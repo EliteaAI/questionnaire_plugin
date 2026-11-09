@@ -121,3 +121,128 @@ def test_descriptor_route_is_redacted(app):
     c = app.test_client()
     body = c.get("/descriptor", headers=hdr(VIEWER)).get_json()
     assert SECRET not in str(body)
+
+
+# ------------------------------------------------------------------ M1 routes: full matrix (review fix 5)
+
+STRANGER_ID = STRANGER
+
+
+@pytest.fixture
+def m1(session_factory, sqlite_url):
+    """Project 1 holds one of everything the M1 routes address; project 2 has its own admin."""
+    import datetime as dt
+    from plugins.questionnaire_plugin.core.db.models import (
+        Evaluation, GoldSet, RunAnswer, RunExport, RunQuestion, Source,
+    )
+    from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
+    settings = Settings(database_url=sqlite_url, ui_host_shared_secret=SECRET, platform_api_url="http://platform",
+                        credential_key=__import__("cryptography.fernet", fromlist=["Fernet"]).Fernet.generate_key().decode())
+    roles = StaticRoleResolver({(P1, ADMIN): ["admin"], (P1, EDITOR): ["editor"], (P1, VIEWER): ["viewer"],
+                                (P2, ADMIN): ["admin"]})
+    fake = FakePlatformClient()
+    flask_app, _ = make_plugin_app(session_factory, settings, roles, platform=fake)
+    now = dt.datetime.now(dt.timezone.utc)
+    with session_factory() as s:
+        src = Source(project_id=P1, name="Lib", type="uploaded_files", scope={}, status="ok", toolkit_id=1, index_name="qsrc1")
+        run = Run(project_id=P1, name="r", status="answering", stage="answering", source_ids=[1],
+                  files=[{"name": "a.xlsx", "size": 1, "key": "runs/1/input/a.xlsx"}])
+        s.add_all([src, run]); s.flush()
+        q = RunQuestion(project_id=P1, run_id=run.id, ordinal=1, client_number="K1", text_original="q", location={})
+        s.add(q); s.flush()
+        s.add(RunAnswer(project_id=P1, run_id=run.id, run_question_id=q.id, attempt=1, status="answered",
+                        answer_en="a", created_at=now))
+        export = RunExport(project_id=P1, run_id=run.id, kind="partial", artifact_key="runs/1/export/x.xlsx",
+                           created_at=now, row_count=1)
+        gold = GoldSet(project_id=P1, name="g")
+        s.add_all([export, gold]); s.flush()
+        ev = Evaluation(project_id=P1, gold_set_id=gold.id, run_id=run.id, scores={})
+        s.add(ev); s.commit()
+        ids = {"sid": src.id, "rid": run.id, "eid": export.id, "gid": gold.id, "evid": ev.id}
+    fake.ensure_bucket(P1, "questionnaire-1-runs")
+    fake.upload_artifact(P1, "questionnaire-1-runs", "runs/1/export/x.xlsx", b"PK")
+    fake.ensure_bucket(P1, "questionnaire-1-src-1")
+    return flask_app.test_client(), ids
+
+
+# (method, path, body) for every route added in M1 that addresses an object of project 1
+M1_OBJECT_READS = [
+    ("GET", "/backend/sources/{sid}", None),
+    ("GET", "/backend/sources/{sid}/syncs", None),
+    ("GET", "/backend/runs/{rid}/answers", None),
+    ("GET", "/backend/runs/{rid}/exports", None),
+    ("GET", "/backend/runs/{rid}/exports/{eid}/download", None),
+]
+M1_OBJECT_WRITES = [
+    ("POST", "/backend/sources/{sid}/files", {"files": [{"name": "a.pdf"}]}),
+    ("POST", "/backend/sources/{sid}/sync", {}),
+    ("POST", "/backend/runs/{rid}/files", {"files": [{"name": "a.xlsx"}]}),
+    ("POST", "/backend/runs/{rid}/start", None),
+    ("POST", "/backend/runs/{rid}/resume", None),
+    ("POST", "/backend/runs/{rid}/pause", None),
+    ("POST", "/backend/runs/{rid}/cancel", None),
+    ("POST", "/backend/runs/{rid}/exports", None),
+]
+M1_ADMIN_LISTS = [
+    ("GET", "/backend/gold-sets", None),
+    ("GET", "/backend/evaluations", None),
+]
+M1_ADMIN_ONLY = [
+    ("GET", "/backend/gold-sets/{gid}", None),
+    ("GET", "/backend/evaluations/{evid}", None),
+    ("POST", "/backend/evaluations", {"gold_set_id": "{gid}", "run_id": "{rid}"}),
+    ("DELETE", "/backend/sources/{sid}", None),
+]
+M1_CREATES = [
+    ("POST", "/backend/sources", {"name": "x"}),
+    ("POST", "/backend/runs", {"name": "x", "source_ids": []}),
+]
+
+
+def _call(client, method, path, body, ids, headers):
+    path = path.format(**ids)
+    if isinstance(body, dict):
+        body = {k: (int(v.format(**ids)) if isinstance(v, str) and v.startswith("{") else v) for k, v in body.items()}
+    return client.open(path, method=method, json=body, headers=headers)
+
+
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_ADMIN_ONLY + M1_ADMIN_LISTS + M1_CREATES)
+def test_m1_unauthenticated_and_non_members_are_refused(m1, method, path, body):
+    client, ids = m1
+    assert _call(client, method, path, body, ids, {}).status_code == 403                       # no proxy secret
+    assert _call(client, method, path, body, ids, hdr(ADMIN, secret=None)).status_code == 403  # identity without secret
+    assert _call(client, method, path, body, ids, hdr(STRANGER_ID)).status_code == 403         # not a project member
+
+
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_ADMIN_ONLY)
+def test_m1_foreign_project_actor_gets_404_not_data(m1, method, path, body):
+    """An admin of project 2 addressing project 1's objects through project 2 sees nothing."""
+    client, ids = m1
+    response = _call(client, method, path, body, ids, hdr(ADMIN, project=P2))
+    assert response.status_code == 404, (method, path, response.status_code, response.data[:200])
+
+
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_WRITES + M1_CREATES)
+def test_m1_viewer_cannot_write(m1, method, path, body):
+    client, ids = m1
+    assert _call(client, method, path, body, ids, hdr(VIEWER)).status_code == 403
+
+
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS)
+def test_m1_viewer_can_read(m1, method, path, body):
+    client, ids = m1
+    assert _call(client, method, path, body, ids, hdr(VIEWER)).status_code == 200
+
+
+@pytest.mark.parametrize("method,path,body", M1_ADMIN_ONLY + M1_ADMIN_LISTS)
+def test_m1_admin_only_routes_refuse_editors_and_viewers(m1, method, path, body):
+    client, ids = m1
+    assert _call(client, method, path, body, ids, hdr(EDITOR)).status_code == 403
+    assert _call(client, method, path, body, ids, hdr(VIEWER)).status_code == 403
+
+
+def test_m1_lists_are_scoped_for_the_foreign_admin(m1):
+    client, ids = m1
+    assert client.get("/backend/sources", headers=hdr(ADMIN, project=P2)).get_json()["total"] == 0
+    assert client.get("/backend/gold-sets", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []
+    assert client.get("/backend/evaluations", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []

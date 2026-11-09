@@ -48,7 +48,7 @@ class Clients:
 class RunServices:
     platform_api_url: str
     credential_box: CredentialBox
-    verify_tls: bool = False
+    verify_tls: bool = True
     llm_timeout: float = 180.0
 
     def clients(self, run: Run) -> Clients:

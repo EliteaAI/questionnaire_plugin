@@ -70,6 +70,8 @@ class SourceSync(ProjectScoped, Base):
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
     report: Mapped[dict[str, Any] | None] = _json()
+    # Set when a process claims the finished index for finalisation (status running -> finalising).
+    claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class CatalogItem(ProjectScoped, Base):

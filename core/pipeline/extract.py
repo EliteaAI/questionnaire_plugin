@@ -12,6 +12,7 @@ from ..extraction.questions import (
     ExtractionStats, assign_numbers, detect_language, extract_sheet, harmonise_number_column, mark_exact_duplicates,
 )
 from ..extraction.xlsx import load_sheet_blocks
+from ..files import UnsafeWorkbook
 from ..runs import lifecycle
 from ..runs.leasing import fenced_update
 from .runtime import runs_bucket

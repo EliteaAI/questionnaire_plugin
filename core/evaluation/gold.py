@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import io
 import re
-import zipfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,10 +18,11 @@ from sqlalchemy.orm import Session
 from ..db.models import GoldQuestion, GoldSet
 from ..db.scoped import new_scoped
 from ..extraction.xlsx import clean_text
+from ..files import MAX_XLSX_UNCOMPRESSED_BYTES, UnsafeWorkbook, check_xlsx_archive
 
 NO_INFO = "no_info_found"
 MAX_ROWS = 20000
-MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = MAX_XLSX_UNCOMPRESSED_BYTES
 MAX_PAGE_RANGE = 500
 
 _PAGE = re.compile(r"^(?:pages?|pp?\.?)\s*(\d+)(?:\s*-\s*(\d+))?$", re.I)
@@ -103,9 +103,10 @@ def _cell(row: tuple, index: int) -> Any:
 
 def parse_gold_workbook(data: bytes) -> list[GoldRow]:
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            if sum(info.file_size for info in archive.infolist()) > MAX_UNCOMPRESSED_BYTES:
-                raise GoldError("workbook is too large when unpacked")
+        check_xlsx_archive(data, max_uncompressed=MAX_UNCOMPRESSED_BYTES)
+    except UnsafeWorkbook as exc:
+        raise GoldError(str(exc)) from exc
+    try:
         workbook = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
     except GoldError:
         raise

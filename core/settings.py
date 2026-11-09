@@ -46,6 +46,9 @@ class Settings:
     poll_seconds: float = DEFAULT_POLL_SECONDS
     roles_cache_seconds: int = DEFAULT_ROLES_CACHE_SECONDS
     stage_set: str = "m1"
+    # TLS verification of calls to the platform. On by default; switch it off only where pylon_main is
+    # reached over plain http inside the compose network (nothing to verify there anyway).
+    platform_tls_verify: bool = True
 
     def __post_init__(self) -> None:
         if not self.database_url:
@@ -91,6 +94,7 @@ class Settings:
             poll_seconds=_float(config.get("poll_seconds"), DEFAULT_POLL_SECONDS),
             roles_cache_seconds=_int(config.get("roles_cache_seconds"), DEFAULT_ROLES_CACHE_SECONDS),
             stage_set=_text(config.get("stage_set")) or "m1",
+            platform_tls_verify=_bool(config.get("platform_tls_verify"), True),
         )
 
     @classmethod
@@ -111,6 +115,7 @@ class Settings:
             poll_seconds=_float(env.get("QUESTIONNAIRE_POLL_SECONDS"), DEFAULT_POLL_SECONDS),
             roles_cache_seconds=_int(env.get("QUESTIONNAIRE_ROLES_CACHE_SECONDS"), DEFAULT_ROLES_CACHE_SECONDS),
             stage_set=_text(env.get("QUESTIONNAIRE_STAGE_SET")) or "m1",
+            platform_tls_verify=_bool(env.get("QUESTIONNAIRE_PLATFORM_TLS_VERIFY"), True),
         )
 
     def redacted(self) -> dict[str, Any]:
@@ -131,6 +136,23 @@ def _text(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = _text(value).lower()
+    if not text:
+        return default
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise SettingsError(f"expected a boolean, got {text!r}")
 
 
 def _int(value: Any, default: int) -> int:

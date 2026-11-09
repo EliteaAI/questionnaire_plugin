@@ -37,11 +37,10 @@ def pg():
 def start_worker(worker_tag: str, answer_delay: str = "0.4") -> subprocess.Popen:
     env = {
         **os.environ, "WORKER_MODE": "1", "QUESTIONNAIRE_DATABASE_URL": DB_URL, "QUESTIONNAIRE_STAGE_SET": "m1",
-        "QUESTIONNAIRE_SERVICES_FACTORY": "plugins.questionnaire_plugin.tests.fakes:services_from_env",
         "FAKE_ANSWER_DELAY": answer_delay, "QUESTIONNAIRE_LEASE_SECONDS": "3", "QUESTIONNAIRE_HEARTBEAT_SECONDS": "1",
         "QUESTIONNAIRE_POLL_SECONDS": "0.2", "QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS": "1", "PYTHONPATH": PYLON_ROOT,
     }
-    return subprocess.Popen([sys.executable, "-m", "plugins.questionnaire_plugin.worker.main"], env=env,
+    return subprocess.Popen([sys.executable, "-m", "plugins.questionnaire_plugin.tests.integration.fake_worker"], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 

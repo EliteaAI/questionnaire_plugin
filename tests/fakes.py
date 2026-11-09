@@ -97,7 +97,7 @@ def services(answer_delay: float = 0.0, xlsx: bytes | None = None, **kw) -> Fake
 
 
 def services_from_env() -> FakeRunServices:
-    """Used by the worker subprocess in the integration test (QUESTIONNAIRE_SERVICES_FACTORY)."""
+    """Used by the test-only worker launcher (tests/integration/fake_worker.py)."""
     import os
     srv = services(answer_delay=float(os.environ.get("FAKE_ANSWER_DELAY", "0.3")))
     # the run in that test references toolkit 1 / index qsrc1 without going through sync

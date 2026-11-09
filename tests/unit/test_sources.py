@@ -216,3 +216,72 @@ def test_sources_api_flow_and_authorization(app):
     assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 200
     assert c.get(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 404
+
+
+def test_concurrent_finalisers_never_overwrite_each_other(session_factory):
+    """Two pollers (API list refresh and worker) see the finished index; only the claim owner writes."""
+    import datetime as dt
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.sources import service as svc
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+    first, second = session_factory(), session_factory()
+    try:
+        src1, src2 = first.get(Source, sid), second.get(Source, sid)
+        sync2 = second.query(SourceSync).one()                 # loaded while still running
+        assert sync2.status == "running"
+        sync1 = first.query(SourceSync).one()
+        assert svc._claim_running(first, sync1) is True         # first wins the claim, has not finished yet
+        first.commit()
+        # second polls: the row is finalising and the claim is fresh -> it must not touch the row
+        out = service.refresh_sync(second, P, src2)
+        assert out.status == "running" and "another process" in out.message
+        second.commit()
+        with session_factory() as s:
+            row = s.query(SourceSync).one()
+            assert row.status == "finalising" and row.claimed_at is not None
+        # second also cannot claim a row it still believes is running
+        assert svc._claim_running(second, sync2) is False
+        second.commit()                                         # the caller ends its transaction (as the routes do)
+        # first finishes; a late poll by the second session changes nothing
+        meta = IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)
+        first.refresh(sync1)
+        service.finish_sync(first, P, src1, sync1, meta); first.commit()
+        assert service.refresh_sync(second, P, src2) is None
+        second.commit()
+        with session_factory() as s:
+            assert s.query(SourceSync).one().status == "finished"
+            assert s.get(Source, sid).sync_state == "idle"
+    finally:
+        first.close(); second.close()
+
+
+def test_stale_claim_is_taken_over_by_exactly_one_poller(session_factory):
+    import datetime as dt
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.sources import service as svc
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+        sync = s.query(SourceSync).one()
+        sync.status = "finalising"; sync.claimed_at = utcnow() - dt.timedelta(seconds=svc.STALL_SECONDS + 5); s.commit()
+    first, second = session_factory(), session_factory()
+    try:
+        a, b = first.query(SourceSync).one(), second.query(SourceSync).one()
+        assert svc._take_over_stale_claim(first, a) is True
+        first.commit()
+        assert svc._take_over_stale_claim(second, b) is False     # the fresh claim now belongs to the first
+        second.commit()
+        out = service.refresh_sync(first, P, first.get(Source, sid)); first.commit()
+        assert out is None or out.status in ("finished", "running")
+    finally:
+        first.close(); second.close()

@@ -166,38 +166,35 @@ def configure_logging() -> None:
     )
 
 
-def main() -> int:
+def production_services(settings: Settings):
+    """Platform and model clients for the real stage sets; ``None`` for the scaffold sets."""
+    if settings.stage_set in ("noop", "block_forever"):
+        return None
+    if not settings.platform_api_url:
+        raise SettingsError(f"PLATFORM_API_URL is required for stage set {settings.stage_set}")
+    try:
+        return RunServices(settings.platform_api_url, CredentialBox(settings.credential_key),
+                           verify_tls=settings.platform_tls_verify)
+    except CredentialError as exc:
+        raise SettingsError(str(exc)) from exc
+
+
+def main(services_factory=None) -> int:
+    """Worker entrypoint. ``services_factory(settings)`` builds the services; the production
+    entrypoint always uses ``production_services`` (tests pass their own factory in code,
+    never through the environment)."""
     configure_logging()
     if os.environ.get("WORKER_MODE", "") != "1":
         log.error("refusing to start: WORKER_MODE is not 1")
         return 2
     try:
         settings = Settings.from_env()
+        services = (services_factory or production_services)(settings)
     except SettingsError as exc:
         log.error("invalid settings: %s", exc)
         return 2
     engine = make_engine(settings.database_url)
     wait_for_head(engine, timeout_seconds=float(os.environ.get("QUESTIONNAIRE_SCHEMA_WAIT_SECONDS", "300")))
-    services = None
-    factory_path = os.environ.get("QUESTIONNAIRE_SERVICES_FACTORY", "")
-    if factory_path:
-        # Test hook: "<module>:<callable>" returning the services (fake platform and model).
-        module_name, _, attr = factory_path.partition(":")
-        if not module_name.startswith("plugins.questionnaire_plugin.tests."):
-            log.error("refusing services factory outside the plugin's tests package: %s", module_name)
-            return 2
-        import importlib
-        services = getattr(importlib.import_module(module_name), attr)()
-        log.warning("worker %s: using services from %s (test mode)", "boot", factory_path)
-    elif settings.stage_set not in ("noop", "block_forever"):
-        if not settings.platform_api_url:
-            log.error("invalid settings: PLATFORM_API_URL is required for stage set %s", settings.stage_set)
-            return 2
-        try:
-            services = RunServices(settings.platform_api_url, CredentialBox(settings.credential_key))
-        except CredentialError as exc:
-            log.error("invalid settings: %s", exc)
-            return 2
     worker = Worker(
         settings, make_session_factory(engine),
         shutdown_grace_seconds=float(os.environ.get("QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS", DEFAULT_SHUTDOWN_GRACE_SECONDS)),

@@ -3,6 +3,9 @@
 
 service_location_url: http://127.0.0.1:8080
 platform_api_url: ""
+# Verify TLS certificates on calls to the platform (worker: QUESTIONNAIRE_PLATFORM_TLS_VERIFY). Keep true;
+# a plain-http platform URL inside the compose network needs no override.
+platform_tls_verify: true
 
 # Registration with the platform (empty = do not register)
 ai_run_platform_url: ""
