@@ -34,8 +34,17 @@ def export_filename(run: Any, exported_at: dt.datetime, partial: bool) -> str:
     return "-".join(p for p in parts if p) + ("-partial" if partial else "") + ".xlsx"
 
 
+_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
+
+
 def _cell(ws, value: Any, *, wrap: bool = False, bold: bool = False) -> WriteOnlyCell:
     cell = WriteOnlyCell(ws, value=value)
+    if isinstance(value, str):
+        # Questionnaire text and model output are untrusted: never let a cell become a
+        # live formula (openpyxl types a leading "=" as a formula).
+        cell.data_type = "s"
+        if value.startswith(_FORMULA_LEADERS):
+            cell.value = "'" + value
     cell.alignment = _WRAP if wrap else _TOP
     if bold:
         cell.font = _BOLD

@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from pylon.core.tools import log, web
 
 from ..core.crypto import CredentialError
-from ..core.db.base import utcnow
+from ..core.db.base import as_utc, utcnow
 from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import create_export, export_to_dict
@@ -143,7 +143,7 @@ class Route:
             run = _run_or_404(session, actor, run_id)
             if run.status not in (lifecycle.PAUSED, lifecycle.FAILED):
                 return _error(409, f"run is {run.status}, only paused or failed runs resume")
-            if run.lease_until is not None and run.lease_until > utcnow():
+            if run.lease_until is not None and as_utc(run.lease_until) > utcnow():
                 return _error(409, "the run is still held by a worker; try again in a minute")
             _capture_credential(self, actor, run)
             target = run.stage if run.stage in lifecycle.WORKER_STAGES else lifecycle.QUEUED
@@ -201,8 +201,6 @@ class Route:
         query = (args.get("q") or "").strip()[:MAX_SEARCH_CHARS] or None
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)
-            latest = (select(RunAnswer).where(RunAnswer.run_id == run.id, RunAnswer.is_final.is_(True))
-                      .order_by(RunAnswer.run_question_id, RunAnswer.attempt.desc())).subquery()
             base = (scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id)
                     .outerjoin(RunAnswer, (RunAnswer.run_question_id == RunQuestion.id) & RunAnswer.is_final.is_(True)))
             criteria = []
@@ -234,7 +232,6 @@ class Route:
                 select(RunQuestion.group).where(RunQuestion.run_id == run.id, RunQuestion.project_id == actor.project_id)
                 .distinct().order_by(RunQuestion.group)) if g]
             items = [{"question": _question_dict(r), "answer": _answer_dict(answers.get(r.id))} for r in rows]
-        _ = latest
         return {"items": items, "total": int(total), "limit": limit, "offset": offset, "counts": counts, "groups": groups}
 
     @web.route("/backend/runs/<int:run_id>/exports", methods=["GET"])

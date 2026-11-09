@@ -49,7 +49,7 @@ class SyncStage:
                         raise SyncFailed(f"source {source_id} is missing or disabled")
                     name = source.name
                     running = scoped_query(session, SourceSync, ctx.project_id, SourceSync.source_id == source.id,
-                                           SourceSync.status == "running").first()
+                                           SourceSync.status.in_(("running", "finalising"))).first()
                     if running is None:
                         if source.last_sync_at is not None and source.status in ("ok", "partial"):
                             ctx.event(f"{name}: index is up to date, reusing it", sync_id=source.last_sync_report and source.last_sync_report.get("sync_id"))

@@ -200,9 +200,15 @@ class SourceService:
     def refresh_sync(self, session: Session, project_id: int, source: Source) -> SyncOutcome | None:
         """Poll ``index_meta`` once for the running sync; finish it when terminal. Caller commits."""
         sync = scoped_query(session, SourceSync, project_id, SourceSync.source_id == source.id,
-                            SourceSync.status == "running").order_by(SourceSync.id.desc()).first()
+                            SourceSync.status.in_(("running", "finalising"))).order_by(SourceSync.id.desc()).first()
         if sync is None:
             return None
+        if sync.status == "finalising":
+            # claimed by a process that died before finishing: take it over after the stall window
+            if (utcnow() - as_utc(sync.started_at)) > dt.timedelta(seconds=STALL_SECONDS):
+                sync.status = "running"
+            else:
+                return SyncOutcome(sync.id, "running", sync.decision or "", 0, "being finalised by another process")
         if not source.toolkit_id:
             return self._fail(session, project_id, source, sync, "source has no toolkit")
         try:
@@ -219,6 +225,8 @@ class SourceService:
                                   f"index run stalled: no progress from the platform for {STALL_SECONDS // 60} minutes")
             return SyncOutcome(sync.id, "running", sync.decision or "", meta.indexed or 0,
                                f"{meta.indexed or 0} of {meta.total or '?'} files indexed")
+        if not _claim_running(session, sync):
+            return SyncOutcome(sync.id, "running", sync.decision or "", 0, "being finalised by another process")
         if meta.state in ("failed", "cancelled"):
             return self._fail(session, project_id, source, sync, f"index {meta.state}: {_report_text(meta)}")
         return self.finish_sync(session, project_id, source, sync, meta)
@@ -311,6 +319,18 @@ class SourceService:
 
 
 STALL_SECONDS = 15 * 60
+
+
+def _claim_running(session: Session, sync: SourceSync) -> bool:
+    """Atomically move the sync from ``running`` to ``finalising``: the API's list refresh
+    and the worker's poll may both see the terminal index state, only one may write."""
+    from sqlalchemy import update
+    result = session.execute(update(SourceSync).where(SourceSync.id == sync.id, SourceSync.status == "running")
+                             .values(status="finalising"))
+    if result.rowcount != 1:
+        return False
+    sync.status = "finalising"
+    return True
 
 
 def _stalled(meta: IndexMeta, seconds: int) -> bool:

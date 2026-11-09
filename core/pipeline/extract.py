@@ -65,6 +65,7 @@ class ExtractStage:
                         window_rows=int(settings.get("extraction.window_rows", 60)),
                         overlap_rows=int(settings.get("extraction.overlap_rows", 10)),
                         stats=stats, check=ctx.check,
+                        parallel=max(1, min(int(settings.get("run.parallel_calls", 4)), 16)),
                     ))
                     ctx.event(f"{name} · sheet {sheet.sheet}: {len(questions)} questions so far",
                               rows=len(sheet.blocks), windows=stats.windows)

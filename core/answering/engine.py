@@ -57,10 +57,11 @@ class Evidence:
     chunk_id: str | None
     score: float
     source_name: str | None = None
+    title: str | None = None          # document title from the PDF metadata, when the loader stored one
 
     def reference(self) -> dict[str, Any]:
         return {
-            "item_key": self.name, "name": self.name, "url": None, "page_number": self.page_number,
+            "item_key": self.name, "name": self.name, "title": self.title, "url": None, "page_number": self.page_number,
             "section_number": None, "section_title": None, "quote": self.text[:MAX_QUOTE_CHARS],
             "chunk_id": self.chunk_id, "score": round(self.score, 4), "source": self.source_name,
         }
@@ -138,9 +139,10 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
         value = _int(meta.get("page"))
         page = value + 1 if value is not None else None
     chunk_id = meta.get("chunk_id")
+    title = meta.get("title")
     return Evidence(index=index, text=hit.page_content or "", name=name, page_number=page,
                     chunk_id=str(chunk_id) if chunk_id is not None else None, score=float(hit.score or 0.0),
-                    source_name=source_name)
+                    source_name=source_name, title=str(title).strip() if isinstance(title, str) and title.strip() else None)
 
 
 def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None]]) -> list[Evidence]:
@@ -205,7 +207,22 @@ def answer_messages(prompt: str, questions: Sequence[QuestionInput], evidence: S
     return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(parts)}]
 
 
+def _normalise_answers(payload: Any) -> Any:
+    """Models sometimes return ``Answered`` or ``NOT_FOUND``; the schema is strict, so lower-case first."""
+    if isinstance(payload, list):
+        payload = {"answers": payload}
+    if isinstance(payload, dict) and isinstance(payload.get("answers"), list):
+        for item in payload["answers"]:
+            if isinstance(item, dict) and isinstance(item.get("status"), str):
+                item["status"] = item["status"].strip().lower()
+    return payload
+
+
 def _parse(model_cls, payload: Any):
+    if model_cls is AnswerPayload:
+        payload = _normalise_answers(payload)
+    elif isinstance(payload, list):
+        payload = {"items": payload}
     try:
         return model_cls.model_validate(payload)
     except ValidationError as exc:

@@ -34,7 +34,7 @@ class ExtractedRecord(BaseModel):
 
     row: int = Field(ge=1)
     client_number: str | None = None
-    text: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    text: str = Field(min_length=1)
     group: str | None = None
     file_context: str | None = None
     is_question: bool = True
@@ -108,34 +108,45 @@ def extraction_messages(prompt: str, rendered: str, file_name: str, sheet: str) 
 def extract_sheet(
     llm, prompt: str, file_name: str, sheet: SheetBlocks, *, model: str | None = None,
     window_rows: int = DEFAULT_WINDOW_ROWS, overlap_rows: int = DEFAULT_OVERLAP_ROWS,
-    stats: ExtractionStats | None = None, check: Callable[[], None] | None = None,
+    stats: ExtractionStats | None = None, check: Callable[[], None] | None = None, parallel: int = 1,
 ) -> list[ExtractedQuestion]:
-    """Run the window prompt over one sheet and merge the windows by location."""
+    """Run the window prompt over one sheet (``parallel`` windows at a time) and merge the
+    windows by location; the earlier window wins for a row seen twice in the overlap."""
+    from concurrent.futures import ThreadPoolExecutor
     stats = stats if stats is not None else ExtractionStats()
     merged: dict[int, ExtractedRecord] = {}
     stats.rows_seen += len(sheet.blocks)
     stats.rows_skipped += sheet.skipped_rows
-    for window in windows(sheet.blocks, window_rows, overlap_rows):
+    all_windows = list(windows(sheet.blocks, window_rows, overlap_rows))
+    stats.windows += len(all_windows)
+
+    def one(window: list[RowBlock]) -> list[ExtractedRecord]:
         if check:
             check()
-        stats.windows += 1
-        by_row = {b.row: b for b in window}
-        records = _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats)
+        return _extract_window(llm, prompt, file_name, sheet, window, {b.row: b for b in window}, model, stats)
+
+    if max(1, int(parallel)) == 1:
+        results = [one(w) for w in all_windows]
+    else:
+        with ThreadPoolExecutor(max_workers=max(1, int(parallel))) as pool:
+            results = list(pool.map(one, all_windows))      # keeps window order
+    for records in results:
         for record in records:
             if record.row in merged:
                 continue          # first window wins (dedupe by location)
             merged[record.row] = record
     out: list[ExtractedQuestion] = []
+    blocks_by_row = {b.row: b for b in sheet.blocks}
     for row in sorted(merged):
         record = merged[row]
         if not record.is_question or not record.text.strip():
             stats.non_questions += 1
             continue
-        block = sheet.blocks and next((b for b in sheet.blocks if b.row == row), None)
+        block = blocks_by_row.get(row)
         out.append(ExtractedQuestion(
-            client_number=(record.client_number or "").strip() or None,
+            client_number=(record.client_number or "").strip()[:64] or None,
             number_generated=False,
-            text=record.text.strip(),
+            text=record.text.strip()[:MAX_QUESTION_CHARS],
             group=(record.group or sheet.sheet).strip() or sheet.sheet,
             file_context=(record.file_context or (block.heading if block else "") or "").strip()[:1000] or None,
             location={"file": file_name, "sheet": sheet.sheet, "row": row},
@@ -162,10 +173,14 @@ def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats)
                          + "\nReturn the corrected JSON object only."}]
 
 
+_STATS_LOCK = __import__("threading").Lock()
+
+
 def _count(stats: ExtractionStats, result: LlmResult) -> None:
-    stats.model_calls += 1
-    stats.tokens_in += result.tokens_in
-    stats.tokens_out += result.tokens_out
+    with _STATS_LOCK:
+        stats.model_calls += 1
+        stats.tokens_in += result.tokens_in
+        stats.tokens_out += result.tokens_out
 
 
 def assign_numbers(questions: list[ExtractedQuestion]) -> None:

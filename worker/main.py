@@ -183,6 +183,9 @@ def main() -> int:
     if factory_path:
         # Test hook: "<module>:<callable>" returning the services (fake platform and model).
         module_name, _, attr = factory_path.partition(":")
+        if not module_name.startswith("plugins.questionnaire_plugin.tests."):
+            log.error("refusing services factory outside the plugin's tests package: %s", module_name)
+            return 2
         import importlib
         services = getattr(importlib.import_module(module_name), attr)()
         log.warning("worker %s: using services from %s (test mode)", "boot", factory_path)

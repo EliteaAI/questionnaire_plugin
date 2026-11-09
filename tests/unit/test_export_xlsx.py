@@ -86,3 +86,26 @@ def test_no_fills_and_filename(session_factory):
     assert wb["Answers"]["A1"].font.bold
     assert export_filename(run, NOW, True) == f"acme-rfp-q4-{run.id}-20261109-1405-partial.xlsx"
     assert export_filename(run, NOW, False).endswith("-20261109-1405.xlsx")
+
+
+def test_untrusted_text_never_becomes_a_formula(session_factory):
+    """Questionnaire text and model output starting with = + - @ are stored as text (formula injection)."""
+    import io
+    from openpyxl import load_workbook
+    from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuestion
+    from plugins.questionnaire_plugin.core.export.xlsx import build_export
+    import datetime as dt
+    with session_factory() as s:
+        run = Run(project_id=1, name="inj", status="finished"); s.add(run); s.flush()
+        q = RunQuestion(project_id=1, run_id=run.id, ordinal=1, client_number="=1+1", text_original='=WEBSERVICE("http://x")',
+                        group="G", location={}); s.add(q); s.flush()
+        a = RunAnswer(project_id=1, run_id=run.id, run_question_id=q.id, attempt=1, status="answered",
+                      answer_en="+cmd|' /C calc'!A0", references=[{"name": "-a.pdf", "page_number": 1}],
+                      created_at=dt.datetime.now(dt.timezone.utc))
+        s.add(a); s.commit()
+        data = build_export(run, [q], {q.id: a}, sources={}, exported_at=dt.datetime.now(dt.timezone.utc), partial=False)
+    ws = load_workbook(io.BytesIO(data))["Answers"]
+    row = [c for c in ws[2]]
+    assert all(c.data_type != "f" for c in row)
+    texts = [c.value for c in row if isinstance(c.value, str)]
+    assert "'=WEBSERVICE(\"http://x\")" in texts and "'=1+1" in texts and "'+cmd|' /C calc'!A0" in texts
