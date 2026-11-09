@@ -97,7 +97,7 @@ class BatchOutcome:
 class _Queries(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question_id: int
-    queries: list[str] = Field(min_length=1, max_length=MAX_QUERIES_PER_QUESTION)
+    queries: list[str] = Field(default_factory=list)   # clipped to MAX_QUERIES_PER_QUESTION in code, not rejected
 
 
 class UnderstandAnswer(BaseModel):
@@ -258,6 +258,7 @@ class R0Engine:
         retries_allowed = int(self.settings.get("search.rephrase_retries", 2))
         by_id = {q.id: q for q in questions}
         queries_by_q: dict[int, list[str]] = {}
+        clipped: set[int] = set()          # items whose understanding answer had more queries than allowed
         results: dict[int, QuestionResult] = {}
         pending = list(questions)
         previous: dict[int, list[str]] = {}
@@ -273,8 +274,10 @@ class R0Engine:
             understood = _parse(UnderstandAnswer, payload)
             for item in understood.items:
                 if item.question_id in by_id:
-                    queries_by_q.setdefault(item.question_id, [])
-                    queries_by_q[item.question_id] = [q.strip() for q in item.queries if q.strip()][:MAX_QUERIES_PER_QUESTION]
+                    cleaned = [q.strip() for q in item.queries if q.strip()]
+                    if len(cleaned) > MAX_QUERIES_PER_QUESTION:
+                        clipped.add(item.question_id)
+                    queries_by_q[item.question_id] = cleaned[:MAX_QUERIES_PER_QUESTION]
             # search every query once; evidence is shared by the batch (same group)
             raw: list[tuple[SearchHit, str | None]] = []
             for q in pending:
@@ -298,12 +301,12 @@ class R0Engine:
                 evidence_by_index = {ev.index: ev for ev in evidence}
                 chosen = [evidence_by_index[i] for i in item.evidence if i in evidence_by_index][:max_refs]
                 status = item.status
-                flags: list[str] = []
+                flags: list[str] = ["queries_clipped"] if q.id in clipped else []
                 text = (item.answer_en or "").strip() or None
                 if status in (STATUS_ANSWERED, STATUS_SUGGESTED) and not chosen:
                     flags.append("no_reference")
                     status = STATUS_NOT_FOUND          # PLAN.md §5.6: no reference demotes to not_found, text kept as note
-                if status == STATUS_NOT_FOUND and item.evidence == [] and retries < retries_allowed and not flags:
+                if status == STATUS_NOT_FOUND and item.evidence == [] and retries < retries_allowed and "no_reference" not in flags:
                     continue                           # try again with rephrased queries
                 if text and len(re.findall(r"[.!?](\s|$)", text)) > 4:
                     flags.append("long_answer")
@@ -324,7 +327,8 @@ class R0Engine:
                     results[q.id] = QuestionResult(
                         question_id=q.id, status=STATUS_NOT_FOUND,
                         not_found_reason="no evidence found after rephrasing the search queries",
-                        evidence={"hits": [], "retries": retries}, queries=list(queries_by_q.get(q.id) or []))
+                        evidence={"hits": [], "retries": retries}, queries=list(queries_by_q.get(q.id) or []),
+                        flags=["queries_clipped"] if q.id in clipped else [])
                 break
             retries += 1
             previous = {q.id: queries_by_q.get(q.id, []) for q in pending}
