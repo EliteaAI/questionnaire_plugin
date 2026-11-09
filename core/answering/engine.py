@@ -154,12 +154,13 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
 
 
 def _text(value: Any, limit: int) -> str | None:
-    """A non-empty single-line string from chunk metadata, cut to ``limit``; anything else is unknown."""
-    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-        return None
-    text = " ".join(str(value).split())[:limit]
-    return text or None
+    """A non-empty single-line string from chunk metadata, cut to ``limit``; anything else is unknown.
 
+    Numbers are refused too: a section number stored as a JSON number has lost its form (4.10 -> 4.1)."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())[:limit]
+    return text or None
 
 
 def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None]]) -> list[Evidence]:
@@ -332,7 +333,9 @@ class R0Engine:
                     not_found_reason=(item.not_found_reason or ("no reference cited" if "no_reference" in flags else None)),
                     references=[ev.reference() for ev in chosen],
                     evidence={"hits": [{"name": ev.name, "page_number": ev.page_number, "score": ev.score,
-                                        "chunk_id": ev.chunk_id} for ev in evidence[:12]], "retries": retries},
+                                        "chunk_id": ev.chunk_id, "section_number": ev.section_number,
+                                        "section_title": ev.section_title} for ev in evidence[:12]],
+                              "retries": retries},
                     queries=list(queries_by_q.get(q.id) or []), flags=flags,
                 )
                 answered_ids.add(q.id)

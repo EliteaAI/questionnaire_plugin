@@ -25,7 +25,7 @@ def test_section_values_are_bounded_single_line_text():
     ref = _ref({"name": "x.pdf", "section_number": "9" * 500, "section_title": "Line one\n" + "t" * 500})
     assert len(ref["section_number"]) == MAX_SECTION_NUMBER_CHARS
     assert ref["section_title"].startswith("Line one t") and len(ref["section_title"]) == MAX_SECTION_TITLE_CHARS
-    for bad in ({"x": 1}, ["a"], True, "", "   "):
+    for bad in ({"x": 1}, ["a"], True, 4.1, 3, "", "   "):
         assert _ref({"name": "x.pdf", "section_title": bad})["section_title"] is None
 
 
