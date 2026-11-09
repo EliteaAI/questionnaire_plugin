@@ -263,6 +263,8 @@ class Run(ProjectScoped, Timestamped, Base):
     language: Mapped[str | None] = mapped_column(String(16))
     extra_context: Mapped[str | None] = mapped_column(Text)
     files: Mapped[list[Any]] = _json(nullable=False, default=list)
+    # Sources chosen for this run (M1: no config yet). Ordered list of source ids.
+    source_ids: Mapped[list[Any]] = _json(nullable=False, default=list)
     sources_snapshot: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
     settings_snapshot: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
     stale_sources: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

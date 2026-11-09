@@ -39,6 +39,8 @@ class FakePlatformClient:
         tool_results: dict[str, Any] | None = None,
         budget: ProjectBudget | None = None,
         models: list[dict] | None = None,
+        configurations: list[dict] | None = None,
+        embedding_model: str | None = "text-embedding-3-small",
         fail_with: PlatformError | None = None,
         fail_on: set[str] | None = None,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -53,6 +55,11 @@ class FakePlatformClient:
             monthly_limit=None, effective_limit=None, limit_source="unlimited", spent=0.0
         )
         self.models: list[dict] = list(models or [])
+        self.configurations: list[dict] = list(configurations if configurations is not None else [
+            {"id": 1, "type": "pgvector", "section": "vectorstorage", "elitea_title": "fake-pgvector",
+             "label": "fake-pgvector", "project_id": 1, "shared": False},
+        ])
+        self.embedding_model = embedding_model
         self.fail_with = fail_with
         self.fail_on = fail_on
         # buckets[project_id][bucket][filename] -> bytes
@@ -61,6 +68,7 @@ class FakePlatformClient:
         self._max_upload = max_upload_bytes
         self._next_toolkit_id = 1
         self._next_task = 1
+        self.started_tasks: list[tuple[str, Any, dict]] = []
         self.closed = False
 
     # ---- plumbing
@@ -101,12 +109,33 @@ class FakePlatformClient:
         self.toolkits[toolkit_id] = row
         return dict(row)
 
-    def get_toolkit(self, project_id: int, toolkit_id: int) -> dict:
-        self._enter("get_toolkit", project_id=project_id, toolkit_id=toolkit_id)
+    def get_toolkit(self, project_id: int, toolkit_id: int, *, expand: bool = False) -> dict:
+        self._enter("get_toolkit", project_id=project_id, toolkit_id=toolkit_id, expand=expand)
         row = self.toolkits.get(toolkit_id)
         if row is None or row["project_id"] != project_id:
-            raise NotFound(f"No such tool with id {toolkit_id}", status=404)
-        return dict(row)
+            raise NotFound(f"No such tool with id {toolkit_id}", status=400)
+        out = {**row, "settings": dict(row.get("settings") or {})}
+        if expand and isinstance(out["settings"].get("pgvector_configuration"), dict):
+            out["settings"]["pgvector_configuration"] = {
+                **out["settings"]["pgvector_configuration"], "connection_string": "postgresql://fake/pgvector",
+            }
+        return out
+
+    def delete_toolkit(self, project_id: int, toolkit_id: int) -> None:
+        self._enter("delete_toolkit", project_id=project_id, toolkit_id=toolkit_id)
+        row = self.toolkits.get(toolkit_id)
+        if row is None or row["project_id"] != project_id:
+            raise NotFound(f"No such tool with id {toolkit_id}", status=400)
+        del self.toolkits[toolkit_id]
+
+    def list_configurations(self, project_id: int, *, type: str | None = None, include_shared: bool = True) -> list[dict]:
+        self._enter("list_configurations", project_id=project_id, type=type, include_shared=include_shared)
+        rows = [c for c in self.configurations if type is None or c.get("type") == type]
+        return [dict(c) for c in rows]
+
+    def default_embedding_model(self, project_id: int) -> str | None:
+        self._enter("default_embedding_model", project_id=project_id)
+        return self.embedding_model
 
     def test_toolkit_tool(
         self,
@@ -132,8 +161,12 @@ class FakePlatformClient:
         if not await_response:
             task_id = f"fake-task-{self._next_task}"
             self._next_task += 1
+            self.started_tasks.append((tool_name, toolkit_config.get("id"), dict(tool_params)))
             return ToolInvocation(task_id=task_id)
-        return ToolInvocation(success=True, result=self.tool_results.get(tool_name), execution_time_seconds=0.0)
+        outcome = self.tool_results.get(tool_name)
+        if isinstance(outcome, ToolInvocation):
+            return outcome
+        return ToolInvocation(success=True, result=outcome, execution_time_seconds=0.0)
 
     # ---- index
 

@@ -467,12 +467,63 @@ class PlatformClient:
             "POST", self._url("elitea_core", "tools", "prompt_lib", project_id), project_id=project_id, json_body=body
         ).json_dict()
 
-    def get_toolkit(self, project_id: int, toolkit_id: int) -> dict:
-        """GET elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>."""
+    def get_toolkit(self, project_id: int, toolkit_id: int, *, expand: bool = False) -> dict:
+        """GET elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>[?expand=true].
+
+        ``expand`` resolves credential references (e.g. the pgvector connection string)
+        and needs edit rights on the platform; ``index_data`` requires the expanded form.
+        """
         _int_id(toolkit_id, "toolkit_id")
-        return self._exchange(
-            "GET", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id), project_id=project_id
+        params = {"expand": "true"} if expand else None
+        try:
+            return self._exchange(
+                "GET", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id),
+                project_id=project_id, params=params,
+            ).json_dict()
+        except PlatformError as exc:
+            # The platform answers a missing toolkit with 400 "No such tool with id".
+            if exc.status == 400 and "no such tool" in exc.detail.lower():
+                raise NotFound(exc.detail, status=400) from exc
+            raise
+
+    def delete_toolkit(self, project_id: int, toolkit_id: int) -> None:
+        """DELETE elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>."""
+        _int_id(toolkit_id, "toolkit_id")
+        self._exchange(
+            "DELETE", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id), project_id=project_id
+        )
+
+    def list_configurations(self, project_id: int, *, type: str | None = None, include_shared: bool = True) -> list[dict]:
+        """GET configurations/configurations/<project_id>?type=...&include_shared=... (``items``)."""
+        params: dict[str, Any] = {"include_shared": _flag(include_shared), "limit": 100}
+        if type:
+            params["type"] = type
+        data = self._exchange(
+            "GET", self._url("configurations", "configurations", project_id), project_id=project_id, params=params
         ).json_dict()
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise PlatformError("configuration list has no items", kind="bad_payload", retryable=True)
+        return [i for i in items if isinstance(i, dict)]
+
+    def default_embedding_model(self, project_id: int) -> str | None:
+        """Name of the project's default embedding model (``configurations/models?section=embedding``)."""
+        data = self._exchange(
+            "GET", self._url("configurations", "models", project_id), project_id=project_id,
+            params={"include_shared": "true", "section": "embedding"},
+        ).json_dict()
+        name = data.get("default_model_name")
+        if isinstance(name, str) and name:
+            return name
+        items = data.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and item.get("default") and isinstance(item.get("name"), str):
+                    return item["name"]
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    return item["name"]
+        return None
 
     def test_toolkit_tool(
         self,
