@@ -97,7 +97,7 @@ def toolkit_config_for(source: Source, toolkit: dict[str, Any]) -> dict[str, Any
 @dataclass
 class SyncOutcome:
     sync_id: int
-    status: str            # running | finished | failed
+    status: str            # running | finished | failed | timed_out
     decision: str
     item_count: int = 0
     message: str = ""
@@ -214,7 +214,15 @@ class SourceService:
         if sync.status == "finalising":
             if not _take_over_stale_claim(session, sync):
                 return waiting
-            meta = self._meta_or_none(project_id, source)
+            try:
+                meta = self._meta_or_none(project_id, source)
+            except PlatformError:
+                # A transient platform error must not fail a completed index: hand the row
+                # back to the normal poll (we hold the fresh claim, so no other process writes it).
+                sync.status = "running"
+                sync.claimed_at = None
+                session.flush()
+                return SyncOutcome(sync.id, "running", sync.decision or "", 0, "waiting for the index")
             if meta is not None and meta.is_terminal and meta.state not in ("failed", "cancelled"):
                 return self.finish_sync(session, project_id, source, sync, meta)
             return self._fail(session, project_id, source, sync, "finalisation was interrupted; sync again")
@@ -247,7 +255,9 @@ class SourceService:
             return None
         try:
             return self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name)
-        except PlatformError:
+        except PlatformError as exc:
+            if exc.retryable:
+                raise
             return None
 
     def _claim_and_fail(self, session: Session, project_id: int, source: Source, sync: SourceSync, message: str,
@@ -337,8 +347,13 @@ class SourceService:
                 with session_factory() as session:
                     source = scoped_query(session, Source, project_id, Source.id == source_id).one()
                     sync = session.get(SourceSync, outcome.sync_id)
-                    result = self._claim_and_fail(session, project_id, source, sync, "sync timed out", outcome)
+                    message = f"sync timed out after {int(timeout_seconds // 60)} minutes"
+                    result = self._claim_and_fail(session, project_id, source, sync, message, outcome)
                     session.commit()
+                if result.status == "running":
+                    # Another process holds the finalising claim; this waiter still gives up.
+                    return SyncOutcome(result.sync_id, "timed_out", result.decision, 0,
+                                       f"{message}; another process is finalising it")
                 return result
             sleep(poll_seconds)
 

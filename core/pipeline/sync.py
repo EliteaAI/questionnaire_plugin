@@ -68,6 +68,8 @@ class SyncStage:
                 outcome = service.wait_for_sync(ctx.session_factory, ctx.project_id, source_id,
                                                 poll_seconds=self.poll_seconds, timeout_seconds=SYNC_TIMEOUT_SECONDS,
                                                 sleep=self.sleep, check=ctx.check)
+                if outcome.status == "timed_out":
+                    raise SyncFailed(f"{name}: {outcome.message}")
                 if outcome.status != "finished":
                     raise SyncFailed(f"{name}: sync failed: {outcome.message}")
                 with ctx.session_factory() as session:

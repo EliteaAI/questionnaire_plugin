@@ -160,6 +160,62 @@ def test_wait_for_sync_polls_until_terminal(session_factory):
         assert s.get(Source, sid).status == "partial"
 
 
+
+def test_takeover_with_transient_platform_error_keeps_the_sync_alive(session_factory):
+    import datetime as dt
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.sources import service as svc
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+        sync = s.query(SourceSync).one()
+        sync.status = "finalising"; sync.claimed_at = utcnow() - dt.timedelta(seconds=svc.STALL_SECONDS + 5); s.commit()
+    fake.fail_with = PlatformError("upstream 503", status=503, kind="server_error", retryable=True)
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "running"
+        assert s.query(SourceSync).one().status == "running"     # handed back to the normal poll, not failed
+    fake.fail_on = set()
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "finished"
+        assert s.get(Source, sid).status == "ok"
+
+
+def test_wait_for_sync_timeout_while_another_process_finalises_says_timed_out(session_factory):
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    fake = FakePlatformClient(index_states={1: ["in_progress"] * 5})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="run"); s.commit()
+        sync = s.query(SourceSync).one()
+        sync.status = "finalising"; sync.claimed_at = utcnow(); s.commit()   # a live claim held by another process
+
+    out = service.wait_for_sync(session_factory, P, sid, poll_seconds=1, timeout_seconds=0, sleep=lambda _s: None)
+    assert out.status == "timed_out"
+    assert "timed out" in out.message and "indexed" not in out.message
+
+
+def test_wait_for_sync_timeout_fails_the_sync_with_a_timeout_message(session_factory):
+    fake = FakePlatformClient(index_states={1: ["in_progress"] * 5})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="run"); s.commit()
+    out = service.wait_for_sync(session_factory, P, sid, poll_seconds=1, timeout_seconds=0, sleep=lambda _s: None)
+    assert out.status == "failed" and out.message.startswith("sync timed out")
+
+
 # ----------------------------------------------------------------------------- API
 
 
