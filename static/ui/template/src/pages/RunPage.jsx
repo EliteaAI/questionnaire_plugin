@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Alert, Box, CircularProgress } from '@mui/material'
+import { Alert, Box, Button, CircularProgress, Paper, Typography } from '@mui/material'
+import FileDownloadOutlined from '@mui/icons-material/FileDownloadOutlined'
 import PageHeader from '../components/PageHeader.jsx'
 import StatusChip from '../components/StatusChip.jsx'
 import ProgressCard from '../components/ProgressCard.jsx'
 import ResultsSection from '../components/ResultsSection.jsx'
 import RunNotice from '../components/RunNotice.jsx'
+import Stepper from '../components/Stepper.jsx'
 import SourcesUsed from '../components/SourcesUsed.jsx'
 import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatDuration, formatLanguage } from '../lib/format.js'
-import { LIVE_STATUSES, SETTLED_STATUSES, startDownload } from '../lib/runs.js'
+import { LIVE_STATUSES, SETTLED_STATUSES, latestExport, runStep, startDownload } from '../lib/runs.js'
 
 const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
@@ -87,20 +89,42 @@ export default function RunPage({ id, me }) {
     `Language ${formatLanguage(run.language)}`,
   ].join(' · ')
 
+  const live = LIVE_STATUSES.includes(run.status)
+  const hasQuestions = run.progress?.total > 0
+  const newest = run.status === 'finished' ? latestExport(run.exports) : null
+  const download = newest ? (
+    <Button variant="contained" component="a" href={apiDownloadUrl(`/runs/${id}/exports/${newest.id}/download`)} startIcon={<FileDownloadOutlined />}>
+      Download Excel
+    </Button>
+  ) : (
+    <Button variant="contained" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={exportExcel}>Download Excel</Button>
+  )
+
+  // Working runs show the status chip at the right; otherwise it sits beside the title, next to the download.
   return (
     <Box component="section" aria-labelledby="run-h">
-      <PageHeader id="run-h" title={run.name} description={meta} action={<StatusChip status={run.status} />} />
+      <PageHeader
+        id="run-h" title={run.name} description={meta}
+        badge={live ? undefined : <StatusChip status={run.status} />}
+        action={live ? <StatusChip status={run.status} /> : hasQuestions ? download : null}
+      />
+      <Stepper active={runStep(run)} />
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
         {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)}>{actionError}</Alert>}
         {run.status === 'draft' && <Alert severity="info" variant="outlined">This run has not started yet. Files are still being added.</Alert>}
-        {LIVE_STATUSES.includes(run.status) && (
+        {live && (
           <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} />
         )}
         {(run.status === 'paused' || run.status === 'failed') && (
           <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} />
         )}
-        <SourcesUsed sources={run.sources} />
-        {run.progress?.total > 0 && <ResultsSection run={run} busy={busy} onExport={exportExcel} />}
+        {live && <SourcesUsed sources={run.sources} />}
+        {hasQuestions && <ResultsSection run={run} />}
+        {!hasQuestions && ['finished', 'cancelled'].includes(run.status) && (
+          <Paper variant="outlined" sx={{ px: 4, py: 6 }}>
+            <Typography component="h2" variant="h2">No questions in this run.</Typography>
+          </Paper>
+        )}
       </Box>
     </Box>
   )

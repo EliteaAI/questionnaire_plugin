@@ -14,3 +14,13 @@ export function startDownload(url) {
   link.click()
   link.remove()
 }
+
+// Step of the six-step run stepper a run is on (1 Config ... 6 Results).
+export function runStep(run) {
+  const { status } = run
+  if (status === 'draft') return 2
+  if (status === 'finished') return 6
+  if (['answering', 'checking', 'translating', 'exporting'].includes(status)) return 5
+  if (['paused', 'failed', 'cancelled'].includes(status)) return run.progress?.total > 0 ? 5 : 3
+  return 3
+}

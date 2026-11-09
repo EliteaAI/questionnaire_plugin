@@ -82,11 +82,8 @@ export default function NewRunPage({ me }) {
 
   return (
     <Box component="section" aria-labelledby="new-run-h">
-      <PageHeader id="new-run-h" title="New run" description="Upload the questionnaire. The app reads the questions from it." />
-      <Stepper active={2} />
-      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 3 }}>
-        Configs arrive in a later milestone; pick sources directly.
-      </Typography>
+      <PageHeader id="new-run-h" title="New run" description="Pick the sources, upload the questionnaire and let the app answer it from them." />
+      <Stepper active={2} note="Configs arrive in a later milestone; pick sources directly." />
       {!me.can_edit ? (
         <Alert severity="info" variant="outlined">You have view access only. Ask an editor to start a run.</Alert>
       ) : (
@@ -133,16 +130,18 @@ export default function NewRunPage({ me }) {
           <Box>
             <DropZone large title="Drop the questionnaire here or click to browse" accept=".xlsx" disabled={locked} onFiles={addFiles} />
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mt: 1.5 }} aria-label="Accepted file types">
-              <Chip label=".xlsx" size="small" variant="outlined" />
+              <Chip label=".xlsx" variant="outlined" sx={{ height: 26, borderRadius: 999, borderColor: 'divider', color: 'text.secondary', fontSize: 12, fontWeight: 500 }} />
               <Typography variant="caption" color="text.secondary">Word, PDF and screenshots arrive in a later milestone.</Typography>
             </Box>
             {files.length > 0 && (
               <Box component="ul" sx={{ listStyle: 'none', m: 0, mt: 2, p: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
                 {files.map(file => (
-                  <Paper component="li" key={file.name} variant="outlined" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, px: 2, py: 1 }}>
-                    <InsertDriveFileOutlined color="success" sx={{ fontSize: 18 }} aria-hidden />
-                    <Typography sx={{ fontWeight: 600, flex: 1 }}>{file.name}</Typography>
-                    <Typography variant="caption" color="text.secondary">{formatSize(file.size)}</Typography>
+                  <Paper component="li" key={file.name} variant="outlined" sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.5, px: 2, py: 1.75 }}>
+                    <InsertDriveFileOutlined color="success" sx={{ fontSize: 18, mt: '3px' }} aria-hidden />
+                    <Box sx={{ flex: 1, minWidth: 0, wordBreak: 'break-word' }}>
+                      <Typography sx={{ fontWeight: 600 }}>{file.name}</Typography>
+                      <Typography variant="caption" color="text.secondary">{formatSize(file.size)}</Typography>
+                    </Box>
                     <IconButton size="small" aria-label={`Remove ${file.name}`} disabled={locked} onClick={() => setFiles(prev => prev.filter(f => f !== file))}>
                       <CloseIcon sx={{ fontSize: 16 }} />
                     </IconButton>
@@ -157,8 +156,8 @@ export default function NewRunPage({ me }) {
 
           {error && <Alert severity="error" variant="outlined">{error}</Alert>}
           <Typography aria-live="polite" color="text.secondary">{progress}</Typography>
-          <Box sx={{ display: 'flex', gap: 1.5 }}>
-            <Button variant="outlined" component="a" href="#runs">Cancel</Button>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1.5, mt: 1.5 }}>
+            <Button variant="outlined" component="a" href="#runs">Back</Button>
             <Button
               variant="contained" disabled={!ready || busy} onClick={start}
               startIcon={busy ? <CircularProgress size={14} color="inherit" aria-hidden /> : null}

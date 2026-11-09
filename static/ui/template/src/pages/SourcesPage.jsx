@@ -12,6 +12,7 @@ import { formatDate, formatLabel } from '../lib/format.js'
 
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
 const POLL_MS = 5000
+const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }
 const TYPES = { uploaded_files: 'Uploaded files' }
 
 // A running sync wins over the stored status; a failed sync reads "Sync failed", not "Error".
@@ -95,8 +96,8 @@ export default function SourcesPage({ me }) {
               <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Sources</caption>
               <TableHead>
                 <TableRow>
-                  {['Name', 'Type', 'Files', 'Status', 'Last synced'].map(h => <TableCell key={h} component="th" scope="col">{h}</TableCell>)}
-                  {me.can_edit && <TableCell component="th" scope="col" align="right">Actions</TableCell>}
+                  {['Name', 'Type', 'Role', 'Last sync', 'Items', 'Status'].map(h => <TableCell key={h} component="th" scope="col">{h}</TableCell>)}
+                  {me.can_edit && <TableCell component="th" scope="col" align="right"><Box component="span" sx={SR_ONLY}>Actions</Box></TableCell>}
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -105,20 +106,21 @@ export default function SourcesPage({ me }) {
                   return (
                     <TableRow key={source.id} hover selected={open} onClick={() => setSelectedId(open ? null : source.id)} sx={{ cursor: 'pointer' }}>
                       <TableCell sx={{ fontWeight: 600 }}>
-                        <Link component="button" type="button" underline="hover" color="inherit" aria-expanded={open} sx={{ font: 'inherit', textAlign: 'left' }}>
+                        <Link component="button" type="button" underline="hover" aria-expanded={open} sx={{ font: 'inherit', fontWeight: 600, textAlign: 'left' }}>
                           {source.name}
                         </Link>
                       </TableCell>
                       <TableCell>{TYPES[source.type] || formatLabel(source.type)}</TableCell>
+                      <TableCell>{formatLabel(source.role)}</TableCell>
+                      <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(source.last_sync_at)}</TableCell>
                       <TableCell>{source.item_count ?? 0}</TableCell>
                       <TableCell><StatusChip status={chipStatus(source)} /></TableCell>
-                      <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(source.last_sync_at)}</TableCell>
                       {me.can_edit && (
                         <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
-                          <Button size="small" variant="outlined" sx={{ mr: 1 }} onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
+                          <Button size="small" variant="text" onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
                             Upload files
                           </Button>
-                          <Button size="small" variant="outlined" disabled={source.sync_state === 'indexing'} onClick={event => { event.stopPropagation(); sync(source.id) }}>
+                          <Button size="small" variant="text" disabled={source.sync_state === 'indexing'} onClick={event => { event.stopPropagation(); sync(source.id) }}>
                             Sync now
                           </Button>
                         </TableCell>

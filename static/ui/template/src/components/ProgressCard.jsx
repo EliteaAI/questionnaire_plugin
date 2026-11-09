@@ -23,7 +23,7 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
   const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0
 
   return (
-    <Paper variant="outlined" sx={{ p: 3 }}>
+    <Paper variant="outlined" sx={{ p: 2.5 }}>
       <Box role="group" aria-label="Stages" sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
         {STAGES.map((stage, index) => (
           <ToneChip
@@ -41,7 +41,7 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
           </Box>
           <LinearProgress
             variant="determinate" value={percent} aria-label="Answered questions"
-            sx={{ mt: 1, height: 10, borderRadius: 999, bgcolor: t => t.custom.neutral }}
+            sx={{ mt: 1, height: 12, borderRadius: 999, bgcolor: t => t.custom.neutral }}
           />
         </Box>
       )}

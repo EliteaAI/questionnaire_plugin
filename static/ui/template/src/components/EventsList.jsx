@@ -6,7 +6,7 @@ const timeOf = ts => (ts ? new Date(ts).toLocaleTimeString('en-GB') : '–')
 // Last events of the run, oldest first as the backend sends them.
 export default function EventsList({ events }) {
   return (
-    <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
+    <Paper variant="outlined" sx={{ p: 2 }}>
       {events.length === 0 && <Typography color="text.secondary">No events yet.</Typography>}
       <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0 }}>
         {events.map((event, index) => (

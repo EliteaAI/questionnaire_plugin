@@ -17,6 +17,7 @@ import { formatDate, formatDuration, formatLanguage, formatMoney } from '../lib/
 const DESCRIPTION = 'Every questionnaire you processed, with its files, config, results and Excel.'
 const PAGE_SIZE = 50
 const DASH = '–'
+const PAUSE_NOTES = { cost_limit: 'project cost limit reached', credential_expired: 'session expired' }
 
 function NewRunButton() {
   return (
@@ -79,6 +80,9 @@ function StatusCell({ run }) {
   return (
     <>
       <StatusChip status={run.status} detail={answering && total ? `${done} / ${total}` : undefined} />
+      {run.status === 'paused' && PAUSE_NOTES[run.pause_reason] && (
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>{PAUSE_NOTES[run.pause_reason]}</Typography>
+      )}
       {answering && total > 0 && (
         <LinearProgress
           variant="determinate" value={percent} aria-label="Run progress"
@@ -108,7 +112,7 @@ function RunsTable({ runs, total }) {
               {runs.map(run => (
                 <TableRow key={run.id} hover onClick={() => { window.location.hash = `runs/${run.id}` }} sx={{ cursor: 'pointer' }}>
                   <TableCell sx={{ minWidth: 230, fontWeight: 600 }}>
-                    <Box component="a" href={`#runs/${run.id}`} sx={{ color: 'inherit', textDecoration: 'none', '&:hover': { textDecoration: 'underline' } }}>
+                    <Box component="a" href={`#runs/${run.id}`} sx={{ color: 'primary.main', textDecoration: 'none', '&:hover': { textDecoration: 'underline' } }}>
                       {run.name}
                     </Box>
                   </TableCell>
