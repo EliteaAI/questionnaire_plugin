@@ -159,7 +159,8 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
     snapshot = run.settings_snapshot or {}
     cost = run.cost or {}
     rows: list[tuple[str, Any]] = [
-        ("Run name", run.name), ("Run id", run.id), ("Status", run.status),
+        ("Run name", run.name), ("Run id", run.id),
+        ("Status", "finished" if (not partial and run.status == "exporting") else run.status),
         ("Exported at", exported_at.isoformat()), ("Partial", "yes" if partial else "no"),
         ("Language", language_name(run.language) if run.language else None),
         ("Questions total", len(questions)),
