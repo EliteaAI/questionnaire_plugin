@@ -199,6 +199,9 @@ class Route:
             return _error(400, "unknown status")
         group = args.get("group") or None
         query = (args.get("q") or "").strip()[:MAX_SEARCH_CHARS] or None
+        order = args.get("order") or "question"
+        if order not in ("question", "recent"):
+            return _error(400, "order must be question or recent")
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)
             base = (scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id)
@@ -214,9 +217,12 @@ class Route:
                 criteria.append(RunAnswer.id.is_(None))
             elif status:
                 criteria.append(RunAnswer.status == status)
+            if order == "recent":
+                criteria.append(RunAnswer.id.is_not(None))      # newest answers first; pending rows have none
             stmt = base.where(*criteria) if criteria else base
             total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-            rows = session.execute(stmt.order_by(RunQuestion.ordinal).limit(limit).offset(offset)).scalars().all()
+            ordering = (RunAnswer.created_at.desc(), RunAnswer.id.desc()) if order == "recent" else (RunQuestion.ordinal,)
+            rows = session.execute(stmt.order_by(*ordering).limit(limit).offset(offset)).scalars().all()
             answers = {a.run_question_id: a for a in session.execute(
                 select(RunAnswer).where(RunAnswer.run_question_id.in_([r.id for r in rows]), RunAnswer.is_final.is_(True))
             ).scalars()} if rows else {}

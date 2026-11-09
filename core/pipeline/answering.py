@@ -94,7 +94,10 @@ class AnsweringStage:
 
     @staticmethod
     def _pending(session, ctx: RunContext) -> list[RunQuestion]:
-        final = exists().where(RunAnswer.run_question_id == RunQuestion.id, RunAnswer.is_final.is_(True))
+        """Questions without a final answer, plus those whose final answer is ``error``: a
+        resumed run retries what failed (as a new attempt; the error attempt stays in history)."""
+        final = exists().where(RunAnswer.run_question_id == RunQuestion.id, RunAnswer.is_final.is_(True),
+                               RunAnswer.status != STATUS_ERROR)
         return session.execute(
             scoped_select(RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
                           RunQuestion.excluded_by_user.is_(False), ~final).order_by(RunQuestion.ordinal)
@@ -229,10 +232,18 @@ class AnsweringStage:
             now = utcnow()
             per_question = max(1, len(batch))
             counts = {"answered": 0, "suggested": 0, "not_found": 0, "errors": 0}
+            superseded = 0
             for result in outcome.results:
                 last = session.execute(
                     select(RunAnswer.attempt).where(RunAnswer.run_question_id == result.question_id)
                     .order_by(RunAnswer.attempt.desc()).limit(1)).scalar_one_or_none() or 0
+                previous = session.execute(
+                    select(RunAnswer).where(RunAnswer.run_question_id == result.question_id, RunAnswer.is_final.is_(True))
+                ).scalars().all()
+                for old in previous:            # only error attempts reach here (see _pending)
+                    old.is_final = False
+                    counts["errors"] -= 1 if old.status == STATUS_ERROR else 0
+                    superseded += 1
                 session.add(new_scoped(RunAnswer, ctx.project_id, run_id=ctx.run_id, run_question_id=result.question_id,
                                        attempt=last + 1, status=result.status, answer_en=result.answer_en,
                                        not_found_reason=result.not_found_reason, references=result.references,
@@ -247,7 +258,7 @@ class AnsweringStage:
             progress = dict(run.progress or {})
             for key, value in counts.items():
                 progress[key] = int(progress.get(key, 0)) + value
-            progress["done"] = int(progress.get("done", 0)) + len(outcome.results)
+            progress["done"] = int(progress.get("done", 0)) + len(outcome.results) - superseded
             cost = dict(run.cost or {})
             cost["tokens_in"] = int(cost.get("tokens_in", 0)) + outcome.tokens_in
             cost["tokens_out"] = int(cost.get("tokens_out", 0)) + outcome.tokens_out

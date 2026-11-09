@@ -158,3 +158,38 @@ def test_number_column_is_harmonised_per_sheet():
     mixed = [ExtractedQuestion("1.%d." % r if r % 2 else f"K{r:03d}", False, "q", "S", None, {"sheet": "S", "row": r}, 1.0)
              for r in range(2, 12)]
     assert harmonise_number_column(mixed, sheet) == 0      # no clear majority: leave as extracted
+
+
+def test_rate_limit_text_in_a_failed_tool_is_retried():
+    from plugins.questionnaire_plugin.core.platform.client import classify_tool_error
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformUnavailable, RateLimited
+    text = ("Tool execution failed: Search failed: Error code: 429 - {'error': {'message': 'No deployments available "
+            "for selected model, Try again in 5 seconds.'}}")
+    assert isinstance(classify_tool_error(text), RateLimited) and classify_tool_error(text).retryable
+    assert isinstance(classify_tool_error("Error code: 503 upstream"), PlatformUnavailable)
+    other = classify_tool_error("Index 'x' not found")
+    assert other.kind == "tool_failed" and not other.retryable
+
+
+def test_resume_retries_error_answers_as_a_new_attempt(session_factory):
+    xlsx = brind_like_workbook(rows_per_sheet=2, sheets=("EPAM",))
+    srv = services(xlsx=xlsx)
+    run_id, _ = _run(session_factory, srv, xlsx)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    with session_factory() as s:
+        run = s.get(Run, run_id); run.status = lifecycle.ANSWERING; run.stage = "answering"; run.worker_credential = b"x"; s.commit()
+    from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage
+    srv.platform.fail_with, srv.platform.fail_on = PlatformUnavailable("502"), {"search_index"}
+    stages = stage_set_by_name("m1"); stages[3] = AnsweringStage(sleep=lambda _s: None)
+    assert _drive(session_factory, run_id, srv, stages[:4]) == lifecycle.FINISHED
+    with session_factory() as s:
+        assert s.get(Run, run_id).progress["errors"] == 2
+        run = s.get(Run, run_id); run.status = lifecycle.ANSWERING; run.stage = "answering"; run.worker_credential = b"x"; s.commit()
+    srv.platform.fail_with = None                                     # the outage is over: Resume
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        answers = s.query(RunAnswer).filter_by(run_id=run_id).order_by(RunAnswer.run_question_id, RunAnswer.attempt).all()
+        assert [(a.attempt, a.status, a.is_final) for a in answers] == [
+            (1, "error", False), (2, "answered", True), (1, "error", False), (2, "answered", True)]
+        progress = s.get(Run, run_id).progress
+        assert progress["done"] == 2 and progress["errors"] == 0 and progress["answered"] == 2

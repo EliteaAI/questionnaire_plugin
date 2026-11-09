@@ -10,6 +10,7 @@ import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet } from '../lib/api.js'
 import { LIVE_STATUSES, latestExport } from '../lib/runs.js'
 
 const PAGE_SIZE = 50
+const RECENT_LIMIT = 10
 const DEBOUNCE_MS = 400
 const STATUS_OPTIONS = [['answered', 'Answered'], ['suggested', 'Suggested'], ['not_found', 'Not found'], ['error', 'Error']]
 
@@ -36,10 +37,11 @@ export default function ResultsSection({ run, busy, onExport }) {
 
   useEffect(() => {
     const controller = new AbortController()
-    const params = new URLSearchParams({ limit: PAGE_SIZE, offset })
-    if (status !== 'all') params.set('status', status)
-    if (group !== 'all') params.set('group', group)
-    if (q) params.set('q', q)
+    // While the run works the section shows its newest answers only: no filters, no paging.
+    const params = live ? new URLSearchParams({ order: 'recent', limit: RECENT_LIMIT }) : new URLSearchParams({ limit: PAGE_SIZE, offset })
+    if (!live && status !== 'all') params.set('status', status)
+    if (!live && group !== 'all') params.set('group', group)
+    if (!live && q) params.set('q', q)
     setLoading(true)
     apiGet(`/runs/${run.id}/answers?${params}`, { signal: controller.signal })
       .then(data => { setPage(data); setError(null); setLoading(false) })
@@ -49,7 +51,7 @@ export default function ResultsSection({ run, busy, onExport }) {
         setLoading(false)
       })
     return () => controller.abort()
-  }, [run.id, status, group, q, offset, refreshKey])
+  }, [run.id, live, status, group, q, offset, refreshKey])
 
   const select = setter => event => { setter(event.target.value); setOffset(0) }
   const total = page.total ?? 0
@@ -58,7 +60,7 @@ export default function ResultsSection({ run, busy, onExport }) {
   return (
     <Box component="section" aria-labelledby="results-h">
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 2 }}>
-        <Typography id="results-h" component="h2" variant="h2">{run.status === 'answering' ? 'Last answered' : 'Results'}</Typography>
+        <Typography id="results-h" component="h2" variant="h2">{live ? 'Last answered' : 'Results'}</Typography>
         <Box sx={{ display: 'flex', gap: 1.5 }}>
           <Button variant="outlined" aria-expanded={showEvents} onClick={() => setShowEvents(v => !v)}>
             {showEvents ? 'Hide events' : 'Show events'}
@@ -76,33 +78,35 @@ export default function ResultsSection({ run, busy, onExport }) {
       <SummaryTiles
         counts={page.counts}
         selected={status}
-        onSelect={key => { setStatus(prev => (prev === key ? 'all' : key)); setOffset(0) }}
+        onSelect={live ? undefined : key => { setStatus(prev => (prev === key ? 'all' : key)); setOffset(0) }}
       />
-      <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'flex-end', mb: 2 }}>
-        <Field id="r-status" label="Status" sx={{ width: 170 }}>
-          <Select id="r-status" value={status} onChange={select(setStatus)} fullWidth size="small" inputProps={{ 'aria-labelledby': 'r-status-label' }}>
-            <MenuItem value="all">All statuses</MenuItem>
-            {STATUS_OPTIONS.map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
-          </Select>
-        </Field>
-        <Field id="r-group" label="Group" sx={{ width: 170 }}>
-          <Select id="r-group" value={group} onChange={select(setGroup)} fullWidth size="small" inputProps={{ 'aria-labelledby': 'r-group-label' }}>
-            <MenuItem value="all">All groups</MenuItem>
-            {(page.groups || []).map(name => <MenuItem key={name} value={name}>{name}</MenuItem>)}
-          </Select>
-        </Field>
-        <Field id="r-search" label="Search" sx={{ width: 240 }}>
-          <TextField
-            id="r-search" type="search" size="small" fullWidth placeholder="Search questions and answers"
-            value={search} onChange={event => setSearch(event.target.value)}
-            InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon sx={{ fontSize: 18 }} /></InputAdornment> }}
-          />
-        </Field>
-      </Box>
+      {!live && (
+        <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'flex-end', mb: 2 }}>
+          <Field id="r-status" label="Status" sx={{ width: 170 }}>
+            <Select id="r-status" value={status} onChange={select(setStatus)} fullWidth size="small" inputProps={{ 'aria-labelledby': 'r-status-label' }}>
+              <MenuItem value="all">All statuses</MenuItem>
+              {STATUS_OPTIONS.map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+            </Select>
+          </Field>
+          <Field id="r-group" label="Group" sx={{ width: 170 }}>
+            <Select id="r-group" value={group} onChange={select(setGroup)} fullWidth size="small" inputProps={{ 'aria-labelledby': 'r-group-label' }}>
+              <MenuItem value="all">All groups</MenuItem>
+              {(page.groups || []).map(name => <MenuItem key={name} value={name}>{name}</MenuItem>)}
+            </Select>
+          </Field>
+          <Field id="r-search" label="Search" sx={{ width: 240 }}>
+            <TextField
+              id="r-search" type="search" size="small" fullWidth placeholder="Search questions and answers"
+              value={search} onChange={event => setSearch(event.target.value)}
+              InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon sx={{ fontSize: 18 }} /></InputAdornment> }}
+            />
+          </Field>
+        </Box>
+      )}
       {error && <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>{error}</Alert>}
-      {!error && !loading && items.length === 0 && <Typography color="text.secondary">No questions match these filters.</Typography>}
+      {!error && !loading && items.length === 0 && <Typography color="text.secondary">{live ? 'No answers yet.' : 'No questions match these filters.'}</Typography>}
       {items.length > 0 && <AnswersTable rows={items} busy={loading} />}
-      {total > 0 && (
+      {!live && total > 0 && (
         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 1.5, mt: 1.5 }}>
           <Typography variant="caption" color="text.secondary" aria-live="polite">
             {offset + 1}–{Math.min(offset + PAGE_SIZE, total)} of {total}

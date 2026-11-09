@@ -142,6 +142,9 @@ def test_answers_paging_filters_and_exports(env):
     assert c.get(f"/backend/runs/{rid}/answers?group=CCTV", headers=hdr(VIEWER)).get_json()["total"] == 1
     assert c.get(f"/backend/runs/{rid}/answers?q=annually", headers=hdr(VIEWER)).get_json()["total"] == 1
     assert c.get(f"/backend/runs/{rid}/answers?status=bogus", headers=hdr(VIEWER)).status_code == 400
+    recent = c.get(f"/backend/runs/{rid}/answers?order=recent", headers=hdr(VIEWER)).get_json()
+    assert recent["total"] == 2 and all(i["answer"] for i in recent["items"])
+    assert c.get(f"/backend/runs/{rid}/answers?order=sideways", headers=hdr(VIEWER)).status_code == 400
     # partial export of a running run; viewers may download, not create
     assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).status_code == 403
     created = c.post(f"/backend/runs/{rid}/exports", headers=hdr(EDITOR))

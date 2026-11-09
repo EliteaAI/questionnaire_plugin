@@ -16,12 +16,12 @@ const TONES = {
   outline: t => [t.palette.background.paper, t.palette.text.secondary],
 }
 
-// Counts per answer status. Every tile except Pending filters the table when clicked.
+// Counts per answer status. Tiles filter the table when clicked, except Pending or when onSelect is not given.
 export default function SummaryTiles({ counts, selected, onSelect }) {
   return (
     <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 1.5, mb: 2 }}>
       {TILES.map(({ key, label, tone }) => {
-        const filterable = key !== 'pending'
+        const filterable = key !== 'pending' && Boolean(onSelect)
         const on = selected === key
         return (
           <Box

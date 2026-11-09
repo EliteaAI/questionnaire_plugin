@@ -271,6 +271,25 @@ def wait_for_terminal(
         sleep(min(poll_seconds, remaining))
 
 
+_RATE_LIMIT_TEXT = re.compile(r"error code:\s*429|rate.?limit|too many requests|no deployments available|try again in",
+                              re.I)
+_UNAVAILABLE_TEXT = re.compile(r"error code:\s*5\d\d|timed? ?out|temporarily unavailable|connection (reset|refused|error)",
+                               re.I)
+
+
+def classify_tool_error(text: str) -> PlatformError:
+    """A failed tool reports its error as text inside a successful HTTP response. Rate limits
+    and upstream outages are transient: they must be retried, never turned into a final
+    answer (PLAN.md §12, "rate limits arriving as text inside HTTP 200 bodies")."""
+    from .errors import RateLimited
+    detail = str(text)
+    if _RATE_LIMIT_TEXT.search(detail):
+        return RateLimited(detail, status=None)
+    if _UNAVAILABLE_TEXT.search(detail):
+        return PlatformUnavailable(detail)
+    return PlatformError(detail, kind="tool_failed")
+
+
 _STEPBACK_PREFIX = re.compile(r"^Found \d+ documents matching the query\n")
 
 
@@ -642,7 +661,7 @@ class PlatformClient:
         if inv.requires_authorization:
             raise PlatformError(inv.error or "toolkit needs authorization", kind="requires_authorization")
         if inv.success is False:
-            raise PlatformError(inv.error or "search failed", kind="tool_failed")
+            raise classify_tool_error(inv.error or "search failed")
         return parse_search_result(inv.result)
 
     # ---- artifacts
