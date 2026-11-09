@@ -184,6 +184,7 @@ def _count(stats: ExtractionStats, result: LlmResult) -> None:
 
 
 NUMBER_COLUMN_MAJORITY = 0.8
+NUMBER_COLUMN_UNIQUE = 0.95   # share of distinct values a row identifier column must reach
 
 
 def harmonise_number_column(questions: list[ExtractedQuestion], sheet: SheetBlocks) -> int:
@@ -192,7 +193,10 @@ def harmonise_number_column(questions: list[ExtractedQuestion], sheet: SheetBloc
     Questionnaires often carry several id-like columns (a section number and a requirement
     id); the model picks one per row and is not always consistent. When at least 80% of
     the extracted numbers equal the text of one column, every row that has a value in that
-    column takes it. Returns the number of rows changed.
+    column takes it. When the most chosen column repeats values (a section number shared by
+    several rows), a column of short identifiers that are unique per row, and that the model
+    used at least once, is used instead, whatever the majority. Returns the number of rows
+    changed.
     """
     blocks = {b.row: b for b in sheet.blocks}
     votes: dict[str, int] = {}
@@ -208,7 +212,11 @@ def harmonise_number_column(questions: list[ExtractedQuestion], sheet: SheetBloc
     if not votes or numbered == 0:
         return 0
     column, count = max(votes.items(), key=lambda kv: kv[1])
-    if count / numbered < NUMBER_COLUMN_MAJORITY:
+    rows = [blocks[q.location.get("row")] for q in questions if q.location.get("row") in blocks]
+    unique = _unique_id_column(rows, candidates=set(votes)) if _distinct_ratio(rows, column) < NUMBER_COLUMN_UNIQUE else None
+    if unique:
+        column = unique
+    elif count / numbered < NUMBER_COLUMN_MAJORITY:
         return 0
     changed = 0
     for q in questions:
@@ -218,6 +226,31 @@ def harmonise_number_column(questions: list[ExtractedQuestion], sheet: SheetBloc
             q.client_number = value
             changed += 1
     return changed
+
+
+def _column_values(rows, column: str) -> list[str]:
+    return [v for v in ((b.cells.get(column) or "").strip() for b in rows) if v]
+
+
+def _distinct_ratio(rows, column: str) -> float:
+    values = _column_values(rows, column)
+    return len(set(values)) / len(values) if values else 0.0
+
+
+def _unique_id_column(rows, candidates: set[str]) -> str | None:
+    """A column of short, space-free values that are unique per row and present on most
+    question rows, among the columns the model used for at least one number: the row's own
+    identifier. A number shared by several rows (a section number) cannot tell items apart,
+    so this column wins over it, even when the model chose the shared one more often."""
+    best, best_cover = None, 0.0
+    for column in sorted(candidates):
+        values = _column_values(rows, column)
+        cover = len(values) / len(rows) if rows else 0.0
+        if cover < NUMBER_COLUMN_MAJORITY or any(len(v) > 64 or any(ch.isspace() for ch in v) for v in values):
+            continue
+        if len(set(values)) / len(values) >= NUMBER_COLUMN_UNIQUE and cover > best_cover:
+            best, best_cover = column, cover
+    return best
 
 
 def assign_numbers(questions: list[ExtractedQuestion]) -> None:

@@ -160,6 +160,23 @@ def test_number_column_is_harmonised_per_sheet():
     assert harmonise_number_column(mixed, sheet) == 0      # no clear majority: leave as extracted
 
 
+def test_number_column_prefers_the_row_unique_identifier_over_a_shared_section_number():
+    from plugins.questionnaire_plugin.core.extraction.questions import ExtractedQuestion, harmonise_number_column
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    # C is a section number shared by pairs of rows; D is the item id, unique per row; E is the question text.
+    blocks = [RowBlock("S", r, {"C": f"7.{r // 2}.", "D": f"K07.{r:03d}_({r})", "E": f"question text {r}"})
+              for r in range(2, 22)]
+    sheet = SheetBlocks("S", blocks)
+    qs = [ExtractedQuestion(f"7.{r // 2}.", False, f"question text {r}", "S", None, {"sheet": "S", "row": r}, 1.0)
+          for r in range(2, 22)]                  # the model took the section column on 15 of 20 rows
+    for q in qs[:5]:
+        q.client_number = f"K07.{q.location['row']:03d}_({q.location['row']})"
+    assert harmonise_number_column(qs, sheet) == 15
+    assert [q.client_number for q in qs[4:7]] == ["K07.006_(6)", "K07.007_(7)", "K07.008_(8)"]
+    never = [ExtractedQuestion(f"7.{r // 2}.", False, "t", "S", None, {"sheet": "S", "row": r}, 1.0) for r in range(2, 22)]
+    assert harmonise_number_column(never, sheet) == 0      # a column the model never used is not guessed
+
+
 def test_rate_limit_text_in_a_failed_tool_is_retried():
     from plugins.questionnaire_plugin.core.platform.client import classify_tool_error
     from plugins.questionnaire_plugin.core.platform.errors import PlatformUnavailable, RateLimited
