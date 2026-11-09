@@ -1,4 +1,4 @@
-"""Gold sets from the Brind-layout workbook (treated as untrusted data; nothing is executed).
+"""Gold sets from the reviewed-answers workbook layout (treated as untrusted data; nothing is executed).
 
 First sheet is the instructions page and is skipped; every other sheet is a group. Per
 question row: D client number, E question, G approved answer, H evidence files and I
@@ -160,7 +160,7 @@ def _ref_key(rows: list[GoldRow]) -> set:
 
 
 def compare_gold_files(a_rows: list[GoldRow], b_rows: list[GoldRow]) -> dict[str, Any]:
-    """Cross-check two gold files. Rows pair on (group, client number): the AACS and CCTV sheets
+    """Cross-check two gold files. Rows pair on (group, client number): two sheets may
     reuse the same client numbers, so the number alone is not unique. Rows without a client
     number are not comparable and are counted as ``unnumbered``."""
 

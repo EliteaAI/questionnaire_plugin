@@ -55,12 +55,12 @@ def test_files_start_and_credential_capture(env):
     assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 400   # no files
     assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "q.docx"}]}, headers=hdr(EDITOR)).status_code == 400
     assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "../x.xlsx"}]}, headers=hdr(EDITOR)).status_code == 400
-    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "Brind.xlsx"}]}, headers=hdr(EDITOR)).status_code == 400  # not uploaded
-    fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/Brind.xlsx", b"PK...")
-    ok = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "Brind.xlsx"}]}, headers=hdr(EDITOR))
-    assert ok.status_code == 201 and ok.get_json()["files"] == [{"name": "Brind.xlsx", "size": 5}]
+    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "questionnaire.xlsx"}]}, headers=hdr(EDITOR)).status_code == 400  # not uploaded
+    fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/questionnaire.xlsx", b"PK...")
+    ok = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "questionnaire.xlsx"}]}, headers=hdr(EDITOR))
+    assert ok.status_code == 201 and ok.get_json()["files"] == [{"name": "questionnaire.xlsx", "size": 5}]
     assert ok.get_json()["upload"]["prefix"] == f"runs/{rid}/input/"
-    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "Brind.xlsx"}]}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "questionnaire.xlsx"}]}, headers=hdr(VIEWER)).status_code == 403
     # start without a platform session cookie is refused; with it the credential is stored encrypted
     without_session(c)
     assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 401
@@ -73,7 +73,7 @@ def test_files_start_and_credential_capture(env):
         material = CredentialBox(KEY).open(run.worker_credential)
         assert (material.cookie_name, material.cookie_value) == ("centry_auth_session", "sess-abc-123")
     assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 409
-    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "Brind.xlsx"}]}, headers=hdr(EDITOR)).status_code == 409
+    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "questionnaire.xlsx"}]}, headers=hdr(EDITOR)).status_code == 409
     # foreign project sees nothing
     for path in ("files", "start", "resume", "pause", "cancel", "exports"):
         assert c.post(f"/backend/runs/{rid}/{path}", headers=hdr(ADMIN, project=P2),
@@ -115,9 +115,9 @@ def test_pause_resume_cancel_rules(env):
 
 def _seed_answers(sf, rid):
     with sf() as s:
-        q1 = RunQuestion(project_id=P1, run_id=rid, ordinal=1, client_number="K01", text_original="Is there a policy?", group="EPAM", location={})
-        q2 = RunQuestion(project_id=P1, run_id=rid, ordinal=2, client_number="K02", text_original="How often reviewed?", group="EPAM", location={})
-        q3 = RunQuestion(project_id=P1, run_id=rid, ordinal=3, client_number="A01", text_original="Kamera?", group="CCTV", location={})
+        q1 = RunQuestion(project_id=P1, run_id=rid, ordinal=1, client_number="K01", text_original="Is there a handbook?", group="Vendor", location={})
+        q2 = RunQuestion(project_id=P1, run_id=rid, ordinal=2, client_number="K02", text_original="How often reviewed?", group="Vendor", location={})
+        q3 = RunQuestion(project_id=P1, run_id=rid, ordinal=3, client_number="A01", text_original="Kamera?", group="Site", location={})
         s.add_all([q1, q2, q3]); s.flush()
         from plugins.questionnaire_plugin.core.db.base import utcnow
         s.add(RunAnswer(project_id=P1, run_id=rid, run_question_id=q1.id, attempt=1, status="answered", answer_en="Yes, annually.",
@@ -130,16 +130,16 @@ def _seed_answers(sf, rid):
 
 def test_answers_paging_filters_and_exports(env):
     c, fake, sf = env
-    rid = c.post("/backend/runs", json={"name": "Brind", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    rid = c.post("/backend/runs", json={"name": "Sample", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
     assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(EDITOR)).status_code == 409    # draft
     _seed_answers(sf, rid)
     page = c.get(f"/backend/runs/{rid}/answers?limit=2", headers=hdr(VIEWER)).get_json()
-    assert page["total"] == 3 and len(page["items"]) == 2 and page["groups"] == ["CCTV", "EPAM"]
+    assert page["total"] == 3 and len(page["items"]) == 2 and page["groups"] == ["Site", "Vendor"]
     assert page["counts"] == {"answered": 1, "suggested": 0, "not_found": 1, "error": 0, "pending": 1}
     assert page["items"][0]["answer"]["references"] == [{"name": "A.pdf", "page_number": 3}]
     assert c.get(f"/backend/runs/{rid}/answers?status=pending", headers=hdr(VIEWER)).get_json()["items"][0]["question"]["client_number"] == "A01"
     assert c.get(f"/backend/runs/{rid}/answers?status=not_found", headers=hdr(VIEWER)).get_json()["total"] == 1
-    assert c.get(f"/backend/runs/{rid}/answers?group=CCTV", headers=hdr(VIEWER)).get_json()["total"] == 1
+    assert c.get(f"/backend/runs/{rid}/answers?group=Site", headers=hdr(VIEWER)).get_json()["total"] == 1
     assert c.get(f"/backend/runs/{rid}/answers?q=annually", headers=hdr(VIEWER)).get_json()["total"] == 1
     assert c.get(f"/backend/runs/{rid}/answers?status=bogus", headers=hdr(VIEWER)).status_code == 400
     recent = c.get(f"/backend/runs/{rid}/answers?order=recent", headers=hdr(VIEWER)).get_json()

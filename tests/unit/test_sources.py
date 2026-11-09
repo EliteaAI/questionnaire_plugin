@@ -21,7 +21,7 @@ P = 1
 
 def _source(sf, **kw):
     with sf() as s:
-        src = Source(project_id=P, name=kw.pop("name", "Policies"), type="uploaded_files", scope={}, **kw)
+        src = Source(project_id=P, name=kw.pop("name", "Documents"), type="uploaded_files", scope={}, **kw)
         s.add(src); s.commit()
         return src.id
 
@@ -29,7 +29,7 @@ def _source(sf, **kw):
 def test_names_and_validation():
     assert bucket_name(1, 7) == "questionnaire-1-src-7"
     assert index_name(42) == "qsrc42"
-    assert validate_file_name("EPAM_Policy.pdf") == "EPAM_Policy.pdf"
+    assert validate_file_name("Handbook.pdf") == "Handbook.pdf"
     for bad in ("../x.pdf", "a/b.pdf", "x.exe", "", "evil\x00.pdf"):
         with pytest.raises(SourceError):
             validate_file_name(bad)

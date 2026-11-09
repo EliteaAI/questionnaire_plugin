@@ -9,7 +9,7 @@ from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunCo
 from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformUnavailable
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
-from plugins.questionnaire_plugin.tests.fakes import brind_like_workbook, services
+from plugins.questionnaire_plugin.tests.fakes import sample_questionnaire_workbook, services
 
 P = 1
 
@@ -18,11 +18,11 @@ def _run(sf, srv, xlsx, **kw):
     with sf() as s:
         src = Source(project_id=P, name="Lib", type="uploaded_files", scope={}, status="new")
         s.add(src); s.flush()
-        run = Run(project_id=P, name="Brind", status=lifecycle.QUEUED, source_ids=[src.id],
-                  files=[{"name": "Brind.xlsx", "size": len(xlsx), "key": "runs/1/input/Brind.xlsx"}],
+        run = Run(project_id=P, name="Sample", status=lifecycle.QUEUED, source_ids=[src.id],
+                  files=[{"name": "questionnaire.xlsx", "size": len(xlsx), "key": "runs/1/input/questionnaire.xlsx"}],
                   worker_credential=b"fake", **kw)
         s.add(run); s.commit()
-        srv.platform.upload_artifact(P, "questionnaire-1-src-%d" % src.id, "EPAM_Policy.pdf", b"%PDF")
+        srv.platform.upload_artifact(P, "questionnaire-1-src-%d" % src.id, "Handbook.pdf", b"%PDF")
         return run.id, src.id
 
 
@@ -35,24 +35,24 @@ def _drive(sf, run_id, srv, stages=None):
 
 
 def test_m1_pipeline_end_to_end(session_factory):
-    xlsx = brind_like_workbook(rows_per_sheet=4)
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=4)
     srv = services(xlsx=xlsx)
     run_id, src_id = _run(session_factory, srv, xlsx)
     assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
     with session_factory() as s:
         run = s.get(Run, run_id)
         assert run.language == "en" and run.progress["total"] == 8 and run.progress["done"] == 8
-        assert run.progress["answered"] == 8 and run.progress["extraction"]["files_done"] == ["Brind.xlsx"]
+        assert run.progress["answered"] == 8 and run.progress["extraction"]["files_done"] == ["questionnaire.xlsx"]
         assert run.sources_snapshot[str(src_id)]["decision"] == "clean_reindex"
         assert run.settings_snapshot["model.answering"] == "fake-default-model"
         assert run.worker_credential is None                         # deleted on terminal state
         questions = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
-        assert [q.client_number for q in questions][:2] == ["K01.000_EPAM", "K01.001_EPAM"]
-        assert all(q.file_context and q.location["sheet"] in ("EPAM", "CCTV") for q in questions)
+        assert [q.client_number for q in questions][:2] == ["K01.000_Vendor", "K01.001_Vendor"]
+        assert all(q.file_context and q.location["sheet"] in ("Vendor", "Site") for q in questions)
         answers = s.query(RunAnswer).filter_by(run_id=run_id).all()
         assert len(answers) == 8 and {a.run_question_id for a in answers} == {q.id for q in questions}
         ref = answers[0].references[0]
-        assert ref["name"] == "EPAM_Policy.pdf" and ref["page_number"] == 3 and ref["quote"].startswith("The information")
+        assert ref["name"] == "Handbook.pdf" and ref["page_number"] == 3 and ref["quote"].startswith("The staff")
         assert answers[0].queries and answers[0].search_step == "primary_all" and answers[0].model == "fake-default-model"
         export = s.query(RunExport).one()
         assert export.kind == "full" and export.row_count == 8
@@ -62,7 +62,7 @@ def test_m1_pipeline_end_to_end(session_factory):
         assert src.toolkit_id and src.index_name == f"qsrc{src_id}" and src.item_count == 1
         messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
     assert any("questions extracted" in m for m in messages) and messages[-1] == "run finished"
-    # batches of 3 within a group: EPAM 4 → 2 calls, CCTV 4 → 2 calls = 4 understanding + 4 answer calls + ...
+    # batches of 3 within a group: Vendor 4 → 2 calls, Site 4 → 2 calls = 4 understanding + 4 answer calls + ...
     answer_calls = [c for c in srv.llm.calls if "Evidence:" in c[-1]["content"]]
     assert len(answer_calls) == 4
     search_calls = [c for c in srv.platform.calls if c[0] == "search_index"]
@@ -70,7 +70,7 @@ def test_m1_pipeline_end_to_end(session_factory):
 
 
 def test_resume_answers_only_pending_questions(session_factory):
-    xlsx = brind_like_workbook(rows_per_sheet=3)
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=3)
     srv = services(xlsx=xlsx)
     run_id, _ = _run(session_factory, srv, xlsx)
     # run up to and including extraction only
@@ -100,7 +100,7 @@ def test_resume_answers_only_pending_questions(session_factory):
     (BudgetExceeded("limit", code="project_budget_exceeded"), "cost_limit"),
 ])
 def test_platform_refusals_pause_the_run(session_factory, error, reason):
-    xlsx = brind_like_workbook(rows_per_sheet=2, sheets=("EPAM",))
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2, sheets=("Vendor",))
     srv = services(xlsx=xlsx)
     run_id, _ = _run(session_factory, srv, xlsx)
     assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
@@ -116,7 +116,7 @@ def test_platform_refusals_pause_the_run(session_factory, error, reason):
 
 
 def test_transport_errors_retry_then_become_error_status(session_factory):
-    xlsx = brind_like_workbook(rows_per_sheet=2, sheets=("EPAM",))
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2, sheets=("Vendor",))
     srv = services(xlsx=xlsx)
     run_id, _ = _run(session_factory, srv, xlsx)
     assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
@@ -138,7 +138,7 @@ def test_transport_errors_retry_then_become_error_status(session_factory):
 def test_missing_credential_pauses_before_any_platform_call(session_factory):
     from plugins.questionnaire_plugin.core.pipeline.runtime import RunServices
     from cryptography.fernet import Fernet
-    xlsx = brind_like_workbook(rows_per_sheet=1, sheets=("EPAM",))
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=1, sheets=("Vendor",))
     srv = services(xlsx=xlsx)
     run_id, _ = _run(session_factory, srv, xlsx)
     real = RunServices("http://platform", CredentialBox(Fernet.generate_key().decode()))
@@ -172,7 +172,7 @@ def test_rate_limit_text_in_a_failed_tool_is_retried():
 
 
 def test_resume_retries_error_answers_as_a_new_attempt(session_factory):
-    xlsx = brind_like_workbook(rows_per_sheet=2, sheets=("EPAM",))
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2, sheets=("Vendor",))
     srv = services(xlsx=xlsx)
     run_id, _ = _run(session_factory, srv, xlsx)
     assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
@@ -198,7 +198,7 @@ def test_resume_retries_error_answers_as_a_new_attempt(session_factory):
 def test_export_stage_writes_nothing_after_the_lease_is_lost(session_factory):
     from plugins.questionnaire_plugin.core.pipeline.export import ExportStage
     from plugins.questionnaire_plugin.core.runs.leasing import LeaseLost
-    xlsx = brind_like_workbook(rows_per_sheet=1, sheets=("EPAM",))
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=1, sheets=("Vendor",))
     srv = services(xlsx=xlsx)
     run_id, _ = _run(session_factory, srv, xlsx)
     with session_factory() as s:

@@ -24,7 +24,7 @@ _ROW_RE = re.compile(r"^\[(?P<sheet>[^!\]]+)!(?P<row>\d+)\] (?P<cells>.*)$", re.
 _QID_RE = re.compile(r"Question id (\d+)")
 
 
-def brind_like_workbook(rows_per_sheet: int = 5, sheets=("EPAM", "CCTV")) -> bytes:
+def sample_questionnaire_workbook(rows_per_sheet: int = 5, sheets=("Vendor", "Site")) -> bytes:
     wb = Workbook()
     wb.remove(wb.active)
     for sheet in sheets:
@@ -34,7 +34,7 @@ def brind_like_workbook(rows_per_sheet: int = 5, sheets=("EPAM", "CCTV")) -> byt
         ws.append(["Requirement text: the organisation shall ..."])
         ws.merge_cells(start_row=3, start_column=1, end_row=3 + rows_per_sheet, end_column=1)
         for i in range(rows_per_sheet):
-            ws.append(["Basic", None, "1.1.", f"K01.00{i}_{sheet}", f"question {i} of {sheet}: is the policy reviewed?", "Completed"])
+            ws.append(["Basic", None, "1.1.", f"K01.00{i}_{sheet}", f"question {i} of {sheet}: is the handbook reviewed?", "Completed"])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -58,7 +58,7 @@ def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0) -> FakeLlm
             return json.dumps({"language": "en", "votes": {"en": 5}})
         if '{"items"' in system:                                  # understanding (engine appends the JSON shape)
             ids = [int(i) for i in _QID_RE.findall(user)]
-            return json.dumps({"items": [{"question_id": i, "queries": [f"policy review q{i}"]} for i in ids]})
+            return json.dumps({"items": [{"question_id": i, "queries": [f"handbook review q{i}"]} for i in ids]})
         if "Evidence:" in user:                                  # answering
             calls["answer"] += 1
             if answer_delay:
@@ -81,14 +81,14 @@ def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0) -> FakeLlm
 
 
 def fake_platform(xlsx: bytes | None = None, run_id: int = 1, project_id: int = 1) -> FakePlatformClient:
-    hits = [SearchHit("The information security policy is reviewed annually by the CISO.",
-                      {"name": "EPAM_Policy.pdf", "page": 2, "chunk_id": "c1", "id": "h1"}, 0.81),
-            SearchHit("Access reviews happen quarterly.", {"name": "EPAM_Access.pdf", "page": 6, "chunk_id": "c7"}, 0.55)]
+    hits = [SearchHit("The staff handbook is reviewed annually by the operations lead.",
+                      {"name": "Handbook.pdf", "page": 2, "chunk_id": "c1", "id": "h1"}, 0.81),
+            SearchHit("Supplier reviews happen quarterly.", {"name": "Operations.pdf", "page": 6, "chunk_id": "c7"}, 0.55)]
     platform = FakePlatformClient(search_results=hits,
                                   index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=9)]})
     if xlsx is not None:
         platform.ensure_bucket(project_id, f"questionnaire-{project_id}-runs")
-        platform.upload_artifact(project_id, f"questionnaire-{project_id}-runs", f"runs/{run_id}/input/Brind.xlsx", xlsx)
+        platform.upload_artifact(project_id, f"questionnaire-{project_id}-runs", f"runs/{run_id}/input/questionnaire.xlsx", xlsx)
     return platform
 
 

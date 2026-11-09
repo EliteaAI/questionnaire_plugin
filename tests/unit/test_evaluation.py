@@ -32,20 +32,20 @@ def gold_workbook(extra_rows=()) -> bytes:
     wb = openpyxl.Workbook()
     wb.active.title = "Instructions"
     wb.active.append(["how to fill this in"])
-    epam = wb.create_sheet("EPAM")
-    epam.append(HEADER)
-    epam.append(["1. Program Management"])                        # section row: no question
-    epam.append(["req", "Basic", "1.1.", "K01.001_P[1]", "Is the policy reviewed?", "Completed",
-                 "Yes, annually.", "EPAM_A.pdf ;; EPAM_B.pdf", "page 3-5, 23-24 ;; Section 4.5.2"])
-    epam.append(["req", "Basic", "1.2.", "K01.002_P[1]", "Is there a DR site?", "Not found", "no_info_found",
+    vendor = wb.create_sheet("Vendor")
+    vendor.append(HEADER)
+    vendor.append(["1. Service Management"])                        # section row: no question
+    vendor.append(["req", "Basic", "1.1.", "K01.001_P[1]", "Is the handbook reviewed?", "Completed",
+                 "Yes, annually.", "Doc_A.pdf ;; Doc_B.pdf", "page 3-5, 23-24 ;; Section 4.5.2"])
+    vendor.append(["req", "Basic", "1.2.", "K01.002_P[1]", "Is there a weekend helpdesk?", "Not found", "no_info_found",
                  None, None])
-    epam.append(["req", "Basic", "1.3.", "K01.003_P[1]", "Is data encrypted?", "Completed", "Yes, AES-256.",
-                 "Crypto.pdf", "Appendix D.2"])
+    vendor.append(["req", "Basic", "1.3.", "K01.003_P[1]", "Are invoices sent monthly?", "Completed", "Yes, on the first working day.",
+                 "Billing.pdf", "Appendix D.2"])
     for row in extra_rows:
-        epam.append(row)
-    cctv = wb.create_sheet("CCTV")
-    cctv.append(HEADER)
-    cctv.append(["req", "Alap", "1.1.", "K01.001_P[1]", "Kérdés?", "Megvalósult", None, None, None])
+        vendor.append(row)
+    site = wb.create_sheet("Site")
+    site.append(HEADER)
+    site.append(["req", "Alap", "1.1.", "K01.001_P[1]", "Kérdés?", "Megvalósult", None, None, None])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -67,16 +67,16 @@ def test_parse_locations():
 def test_parse_gold_workbook():
     rows = parse_gold_workbook(gold_workbook())
     assert [(r.group, r.client_number) for r in rows] == [
-        ("EPAM", "K01.001_P[1]"), ("EPAM", "K01.002_P[1]"), ("EPAM", "K01.003_P[1]"), ("CCTV", "K01.001_P[1]")]
-    first, no_info, appendix, cctv = rows
-    assert first.text == "Is the policy reviewed?" and first.approved_answer == "Yes, annually."
+        ("Vendor", "K01.001_P[1]"), ("Vendor", "K01.002_P[1]"), ("Vendor", "K01.003_P[1]"), ("Site", "K01.001_P[1]")]
+    first, no_info, appendix, site = rows
+    assert first.text == "Is the handbook reviewed?" and first.approved_answer == "Yes, annually."
     assert first.acceptable_references == [
-        {"name": "EPAM_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": []},
-        {"name": "EPAM_B.pdf", "pages": [], "sections": ["4.5.2"]},
+        {"name": "Doc_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": []},
+        {"name": "Doc_B.pdf", "pages": [], "sections": ["4.5.2"]},
     ]
     assert no_info.is_no_info and no_info.approved_answer == "no_info_found" and no_info.acceptable_references == []
     assert appendix.acceptable_references[0]["sections"] == ["Appendix D.2"] and not appendix.is_no_info
-    assert cctv.approved_answer is None and not cctv.is_no_info
+    assert site.approved_answer is None and not site.is_no_info
 
 
 def test_no_info_is_case_insensitive():
@@ -91,25 +91,25 @@ def test_unreadable_workbook_is_refused():
 
 def test_load_gold_set_is_project_scoped(session_factory):
     with session_factory() as s:
-        gold = load_gold_set(s, P1, "Brind", gold_workbook(), "d")
+        gold = load_gold_set(s, P1, "Sample", gold_workbook(), "d")
         s.commit()
         questions = s.query(GoldQuestion).filter_by(gold_set_id=gold.id).order_by(GoldQuestion.id).all()
         assert gold.project_id == P1 and len(questions) == 4
         assert all(q.project_id == P1 for q in questions)
         assert questions[0].acceptable_references[0] == {
-            "name": "EPAM_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": [], "group": "EPAM"}
-        assert questions[1].acceptable_references[0]["group"] == "EPAM"       # group kept without evidence
+            "name": "Doc_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": [], "group": "Vendor"}
+        assert questions[1].acceptable_references[0]["group"] == "Vendor"       # group kept without evidence
         assert questions[1].approved_answer == "no_info_found"
         assert questions[3].approved_answer is None
 
 
 def test_compare_gold_files():
-    def row(num, answer, refs=None, group="EPAM"):
+    def row(num, answer, refs=None, group="Vendor"):
         return GoldRow(num, group, "q", answer, refs or [])
     a = [row("1", "Yes, annually.", [{"name": "A.pdf", "pages": [1], "sections": []}]), row("2", "no_info_found"),
-         row("3", "Same"), row("4", "only a"), row("1", "other group", group="AACS")]
+         row("3", "Same"), row("4", "only a"), row("1", "other group", group="Office")]
     b = [row("1", "yes annually"), row("2", "Some answer"), row("3", "same"), row("5", "only b"),
-         row("1", "other group", group="AACS")]
+         row("1", "other group", group="Office")]
     result = compare_gold_files(a, b)
     assert result["common"] == 4 and result["only_in_a"] == 1 and result["only_in_b"] == 1
     assert result["answers_differ"] == 2      # K1 punctuation differs, K2
@@ -121,38 +121,38 @@ def test_compare_gold_files():
 
 
 def test_score_references():
-    acceptable = [{"name": "Policy.pdf", "pages": [3, 4]}, {"name": "Other.pdf", "pages": []},
+    acceptable = [{"name": "Handbook.pdf", "pages": [3, 4]}, {"name": "Other.pdf", "pages": []},
                   {"name": None, "pages": [], "group": "X"}]
     ref = lambda name, page=None: {"name": name, "page_number": page}
-    assert score_references([ref("/docs/policy.PDF", 3)], acceptable) == {"doc_hit": True, "page_hit": True, "n_refs": 1}
-    assert score_references([ref("Policy.pdf", 9)], acceptable) == {"doc_hit": True, "page_hit": False, "n_refs": 1}
-    assert score_references([ref("Policy.pdf", "4")], acceptable)["page_hit"] is True
+    assert score_references([ref("/docs/handbook.PDF", 3)], acceptable) == {"doc_hit": True, "page_hit": True, "n_refs": 1}
+    assert score_references([ref("Handbook.pdf", 9)], acceptable) == {"doc_hit": True, "page_hit": False, "n_refs": 1}
+    assert score_references([ref("Handbook.pdf", "4")], acceptable)["page_hit"] is True
     assert score_references([ref("Other.pdf", 99)], acceptable)["page_hit"] is True      # no pages: doc hit counts
     assert score_references([ref("Nope.pdf", 3)], acceptable) == {"doc_hit": False, "page_hit": False, "n_refs": 1}
     assert score_references([], acceptable) == {"doc_hit": False, "page_hit": False, "n_refs": 0}
-    assert score_references([ref("Policy.pdf", 3)], [{"name": None}])["doc_hit"] is False
+    assert score_references([ref("Handbook.pdf", 3)], [{"name": None}])["doc_hit"] is False
 
 
-def _gold(num, answer, refs=(), group="EPAM", text="q"):
+def _gold(num, answer, refs=(), group="Vendor", text="q"):
     return SimpleNamespace(client_number=num, text=text, approved_answer=answer,
                            acceptable_references=[{**r, "group": group} for r in refs] or [{"name": None, "group": group}])
 
 
-def _pair(num, status, *, refs=(), flags=(), text="the answer", group="EPAM"):
+def _pair(num, status, *, refs=(), flags=(), text="the answer", group="Vendor"):
     question = SimpleNamespace(client_number=num, group=group)
     if status is None:
         return question, None
     return question, SimpleNamespace(status=status, answer_en=text, references=list(refs), flags=list(flags))
 
 
-POLICY = {"name": "Policy.pdf", "pages": [3], "sections": []}
+HANDBOOK = {"name": "Handbook.pdf", "pages": [3], "sections": []}
 
 
 def test_evaluate_metrics():
-    gold = [_gold("1", "A", [POLICY]), _gold("2", "B", [POLICY]), _gold("3", "no_info_found"),
+    gold = [_gold("1", "A", [HANDBOOK]), _gold("2", "B", [HANDBOOK]), _gold("3", "no_info_found"),
             _gold("4", "no_info_found"), _gold("5", "E"), _gold("9", "unmatched gold")]
     pairs = [
-        _pair("1", "answered", refs=[{"name": "policy.pdf", "page_number": 3}], flags=["long"]),
+        _pair("1", "answered", refs=[{"name": "handbook.pdf", "page_number": 3}], flags=["long"]),
         _pair("2", "not_found", text=None),                   # false not found
         _pair("3", "not_found", text=None),                   # agreement
         _pair("4", "suggested", refs=[{"name": "x.pdf", "page_number": 1}]),   # false positive
@@ -172,15 +172,15 @@ def test_evaluate_metrics():
 
 
 def test_evaluate_matches_on_group_when_numbers_repeat():
-    gold = [_gold("1", "english", group="AACS"), _gold("1", "hungarian", group="CCTV")]
-    scores = evaluate(gold, [_pair("1", "answered", group="CCTV")])
+    gold = [_gold("1", "english", group="Office"), _gold("1", "hungarian", group="Site")]
+    scores = evaluate(gold, [_pair("1", "answered", group="Site")])
     assert scores["matched"] == 1 and scores["unmatched_gold"] == 1
     assert evaluate(gold, [_pair("1", "answered", group="OTHER")])["matched"] == 0   # ambiguous: not guessed
 
 
 def test_page_miss_lowers_page_accuracy_only():
-    gold = [_gold("1", "A", [POLICY])]
-    scores = evaluate(gold, [_pair("1", "answered", refs=[{"name": "Policy.pdf", "page_number": 8}])])
+    gold = [_gold("1", "A", [HANDBOOK])]
+    scores = evaluate(gold, [_pair("1", "answered", refs=[{"name": "Handbook.pdf", "page_number": 8}])])
     assert scores["reference_doc_accuracy"] == 1.0 and scores["reference_page_accuracy"] == 0.0
 
 
@@ -205,9 +205,9 @@ def test_judge_scores_and_errors():
 
 
 def test_render_report():
-    scores = evaluate([_gold("1", "A", [POLICY])], [_pair("1", "answered")],
+    scores = evaluate([_gold("1", "A", [HANDBOOK])], [_pair("1", "answered")],
                       judge=FakeLlmClient(['{"score": 1, "reason": "r"}']), judge_model="m")
-    text = render_report(scores, run=SimpleNamespace(id=5, name="Baseline"), gold_set=SimpleNamespace(id=2, name="Brind"),
+    text = render_report(scores, run=SimpleNamespace(id=5, name="Baseline"), gold_set=SimpleNamespace(id=2, name="Sample"),
                          config={"model": "answer-x", "prompt_versions": [1], "search": {"cut_off": 0.1}})
     assert "| Coverage" in text and "100.0%" in text and "Correctness" in text and "50.0%" in text
     assert '"model": "answer-x"' in text and '"cut_off": 0.1' in text and "Baseline" in text
@@ -229,7 +229,7 @@ def hdr(user, project=P1):
     return {"X-User-Id": str(user), "X-Project-Id": str(project), "X-Questionnaire-Proxy-Secret": SECRET}
 
 
-def upload(client, user=ADMIN, project=P1, name="Brind", data=None, filename="gold.xlsx"):
+def upload(client, user=ADMIN, project=P1, name="Sample", data=None, filename="gold.xlsx"):
     return client.post("/backend/gold-sets", headers=hdr(user, project), content_type="multipart/form-data",
                        data={"file": (io.BytesIO(data if data is not None else gold_workbook()), filename), "name": name})
 
@@ -240,13 +240,13 @@ def make_run(session_factory):
         s.add(run)
         s.flush()
         q1 = RunQuestion(project_id=P1, run_id=run.id, ordinal=1, client_number="K01.001_P[1]", text_original="a",
-                         group="EPAM")
+                         group="Vendor")
         q2 = RunQuestion(project_id=P1, run_id=run.id, ordinal=2, client_number="K01.002_P[1]", text_original="b",
-                         group="EPAM")
+                         group="Vendor")
         s.add_all([q1, q2])
         s.flush()
         s.add(RunAnswer(project_id=P1, run_id=run.id, run_question_id=q1.id, status="answered", answer_en="Yes.",
-                        references=[{"name": "EPAM_A.pdf", "page_number": 4}], model="m1", prompt_version=3,
+                        references=[{"name": "Doc_A.pdf", "page_number": 4}], model="m1", prompt_version=3,
                         created_at=NOW))
         s.add(RunAnswer(project_id=P1, run_id=run.id, run_question_id=q2.id, status="not_found", created_at=NOW))
         s.commit()
@@ -258,7 +258,7 @@ def test_gold_set_upload_and_authz(api):
     created = upload(client)
     assert created.status_code == 201
     body = created.get_json()
-    assert body["name"] == "Brind" and body["question_count"] == 4
+    assert body["name"] == "Sample" and body["question_count"] == 4
     for user in (EDITOR, VIEWER, STRANGER):
         assert upload(client, user=user).status_code == 403
         assert client.get("/backend/gold-sets", headers=hdr(user)).status_code == 403
@@ -269,7 +269,7 @@ def test_gold_set_upload_and_authz(api):
     assert [(g["id"], g["question_count"]) for g in listing] == [(body["id"], 4)]
     detail = client.get(f"/backend/gold-sets/{body['id']}", headers=hdr(ADMIN)).get_json()
     assert detail["question_count"] == 4 and detail["questions"][0]["client_number"] == "K01.001_P[1]"
-    assert detail["questions"][0]["acceptable_references"][0]["name"] == "EPAM_A.pdf"
+    assert detail["questions"][0]["acceptable_references"][0]["name"] == "Doc_A.pdf"
 
 
 def test_gold_set_upload_validation(api):

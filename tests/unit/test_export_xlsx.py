@@ -7,7 +7,7 @@ from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuest
 from plugins.questionnaire_plugin.core.export.xlsx import build_export, export_filename
 
 NOW = dt.datetime(2026, 11, 9, 14, 5, tzinfo=dt.timezone.utc)
-SOURCES = {"1": {"name": "Policies", "index_name": "pol", "item_count": 12, "decision": "accepted",
+SOURCES = {"1": {"name": "Documents", "index_name": "pol", "item_count": 12, "decision": "accepted",
                  "synced_at": "2026-11-01", "role": "primary"}}
 
 
@@ -68,7 +68,7 @@ def test_issues_summary_links(session_factory):
     assert summary["Pending"] == 1 and summary["Questions total"] == 4 and summary["Partial"] == "yes"
     assert summary["References total"] == 2 and summary["Generated numbers"] == 1
     assert summary["Model"] == "gpt-x" and summary["Search cut-off"] == 0.4 and summary["Tokens in"] == 10
-    assert summary["Source: Policies"] == "12 items, synced 2026-11-01, accepted"
+    assert summary["Source: Documents"] == "12 items, synced 2026-11-01, accepted"
     links = wb["Links"]
     assert len(_rows(links)) == 3
     assert links["D2"].hyperlink.target == "https://x.test/a"
@@ -113,6 +113,6 @@ def test_untrusted_text_never_becomes_a_formula(session_factory):
 
 def test_only_http_links_become_hyperlinks():
     from plugins.questionnaire_plugin.core.export.xlsx import safe_link
-    assert safe_link("https://epam.sharepoint.com/sites/policy/a.pdf") and safe_link("http://host/x")
+    assert safe_link("https://example.sharepoint.com/sites/docs/a.pdf") and safe_link("http://host/x")
     for bad in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "/relative/path", "https://", "", None, 3):
         assert not safe_link(bad)

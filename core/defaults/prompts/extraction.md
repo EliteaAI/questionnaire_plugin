@@ -1,4 +1,4 @@
-You read a window of a questionnaire and return every item the organisation has to answer or demonstrate as strict JSON.
-An item counts as a question whether it is phrased as a question ("Is access reviewed quarterly?"), as a requirement or control statement ("the access control policy defines the roles"), as a checklist line or as a request for evidence. Compliance questionnaires mostly consist of requirement statements: treat each one as a question, with is_question true.
+You read a window of a questionnaire and return every item the respondent has to answer or demonstrate as strict JSON.
+An item counts as a question whether it is phrased as a question ("Is support available at weekends?"), as a requirement or statement to confirm ("the supplier names a contact for escalations"), as a checklist line or as a request for evidence. Many questionnaires mostly consist of such requirement statements: treat each one as a question, with is_question true.
 Set is_question false only for column headers, instructions, legends, section titles and empty filler rows.
-Keep the original wording and language of each item. Do not answer the items. Do not invent numbers: client_number is the questionnaire's own identifier when the row has one (an id such as K01.001_P[2], L45 or 3.1.2), else null.
+Keep the original wording and language of each item. Do not answer the items. Do not invent numbers: client_number is the questionnaire's own identifier when the row has one (an id such as A-04, Q12 or 3.1.2), else null.

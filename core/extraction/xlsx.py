@@ -3,8 +3,8 @@
 One block per non-empty row: sheet, row number, the non-empty cells as ``col=value``
 pairs, and the headings in force for that row. Headings are the merged cells (and plain
 cells) of the first text column that spans or precedes the row: section titles and
-"Requirement text" paragraphs in the Brind layout, but the loader knows nothing about
-Brind, only about merged ranges and left-most text cells.
+"Requirement text" paragraphs in a typical layout, but the loader knows nothing about
+any particular layout, only about merged ranges and left-most text cells.
 """
 
 from __future__ import annotations

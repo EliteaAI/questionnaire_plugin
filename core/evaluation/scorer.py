@@ -1,7 +1,7 @@
 """Scoring of a run against a gold set: pure code, plus an optional LLM judge for correctness.
 
 Gold and run questions are matched by exact (stripped) client number. When several gold
-questions share a number (AACS and CCTV reuse them) the run question's group picks one;
+questions share a number (two sheets may reuse them) the run question's group picks one;
 a number that stays ambiguous is not scored and counted as ``unmatched_run``.
 """
 

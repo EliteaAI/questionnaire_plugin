@@ -64,7 +64,7 @@ def test_killed_worker_mid_answering_resumes_without_duplicate_answers(pg):
         s.add(run); s.flush()
         for i in range(QUESTIONS):
             s.add(RunQuestion(project_id=1, run_id=run.id, ordinal=i + 1, client_number=f"K{i:03d}",
-                              text_original=f"question {i}", group="EPAM" if i % 2 else "AACS", location={}))
+                              text_original=f"question {i}", group="Vendor" if i % 2 else "Office", location={}))
         s.commit()
         run_id = run.id
 
