@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ..export.xlsx import safe_link
 from ..platform.client import SearchHit
 from ..platform.llm import LlmJsonError, LlmResult
 
@@ -166,13 +167,9 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
 
 def _url(value: Any) -> str | None:
     """An absolute http(s) link, else unknown: chunk metadata decides it, so nothing else is kept."""
-    if not isinstance(value, str) or len(value) > MAX_URL_CHARS:
+    if not isinstance(value, str) or len(value) > MAX_URL_CHARS or any(c in value for c in "\r\n\t"):
         return None
-    from urllib.parse import urlsplit
-    parts = urlsplit(value.strip())
-    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or any(c in value for c in "\r\n\t"):
-        return None
-    return value.strip()
+    return value.strip() if safe_link(value) else None
 
 
 def _field_text(value: Any) -> str | None:
