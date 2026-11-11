@@ -585,3 +585,21 @@ def test_default_embedding_model_never_picks_an_arbitrary_model():
     assert client.default_embedding_model(1) == "b"
     client, _ = make(ok({"items": [], "default_model_name": "c"}))
     assert client.default_embedding_model(1) == "c"
+
+
+def test_budget_refusal_relayed_by_a_model_proxy_is_a_budget_error():
+    """LiteLLM re-wraps an upstream budget refusal as a generic 429 "throttling_error" (seen on the local stack
+    forwarding to another platform): it must stay a non-retryable BudgetExceeded, not a RateLimited."""
+    from plugins.questionnaire_plugin.core.platform.errors import error_from_response
+    import json as _json
+    relayed = {"error": {"message": "litellm.RateLimitError: RateLimitError: OpenAIException - The budget for shared "
+                                    "models has been reached. Requests are unavailable until the budget resets or an "
+                                    "administrator raises the limit.. Received Model Group=1_model",
+                         "type": "throttling_error", "param": None, "code": "429"}}
+    err = error_from_response(429, _json.dumps(relayed).encode())
+    assert type(err) is BudgetExceeded and not err.retryable and err.code is None
+    with_code = {"error": {"message": "OpenAIException - {'code': 'member_budget_exceeded'}", "type": "throttling_error"}}
+    err = error_from_response(429, _json.dumps(with_code).encode())
+    assert type(err) is BudgetExceeded and err.code == "member_budget_exceeded"
+    plain = error_from_response(429, _json.dumps({"error": {"message": "slow down", "type": "throttling_error"}}).encode())
+    assert type(plain) is RateLimited and plain.retryable

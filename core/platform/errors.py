@@ -120,6 +120,20 @@ def _retry_after(headers: Mapping[str, str] | None, parsed: Any) -> float | None
         return None
 
 
+# A budget refusal relayed by a model proxy (LiteLLM re-wraps the upstream body as a generic 429
+# "throttling_error"), recognised by the platform's own budget code or message. Retrying it cannot help.
+_BUDGET_CODES = ("project_budget_exceeded", "member_budget_exceeded")
+_BUDGET_MESSAGE = "budget for shared models has been reached"
+
+
+def _relayed_budget_code(text: str) -> str | None:
+    """The budget code found in a 429 body ("" when only the message is there), or None."""
+    for code in _BUDGET_CODES:
+        if code in text:
+            return code
+    return "" if _BUDGET_MESSAGE in text.lower() else None
+
+
 def error_from_response(
     status: int,
     body: bytes,
@@ -159,6 +173,9 @@ def error_from_response(
     if status == 404:
         return NotFound(detail, status=status)
     if status == 429:
+        relayed = _relayed_budget_code(text)
+        if relayed is not None:
+            return BudgetExceeded(detail, code=relayed or None, status=status)
         return RateLimited(detail, retry_after=_retry_after(headers, parsed), status=status)
     if status >= 500:
         return PlatformUnavailable(detail, status=status)

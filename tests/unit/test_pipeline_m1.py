@@ -318,3 +318,15 @@ def test_understanding_with_too_many_queries_is_clipped_and_the_batch_is_answere
     assert by_id[2].queries == ["a", "b", "c"] and by_id[2].flags == ["queries_clipped"]
     assert by_id[1].flags == [] and by_id[3].flags == [] and by_id[1].queries == ["support hours"]
     assert len(by_id[2].queries) == MAX_QUERIES_PER_QUESTION and "d" not in searched
+
+
+@pytest.mark.parametrize("parallel", [1, 4])
+def test_extraction_window_does_not_retry_a_budget_refusal(monkeypatch, parallel):
+    """A budget refusal is not transient: the window stops at once and the stage runner pauses the run."""
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded
+    monkeypatch.setattr(Q, "_sleep", lambda _s: None)
+    llm = _WindowLlm(lambda n, rows: BudgetExceeded("budget reached", code="project_budget_exceeded"))
+    with pytest.raises(BudgetExceeded):
+        Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0, parallel=parallel)
+    assert len(llm.calls) == 1
