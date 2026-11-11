@@ -30,6 +30,10 @@ STATUS_ANSWERED, STATUS_SUGGESTED, STATUS_NOT_FOUND, STATUS_ERROR = "answered", 
 MAX_QUOTE_CHARS = 300
 MAX_SECTION_NUMBER_CHARS = 64     # fits the section_number column
 MAX_SECTION_TITLE_CHARS = 200
+MAX_URL_CHARS = 2048
+MAX_DOCUMENT_FIELD_CHARS = 200
+# Document fields a source can describe its files with (SharePoint library mode, EL-7352).
+DOCUMENT_FIELDS = ("document_id", "owner", "approver", "approval_date", "category")
 MAX_EVIDENCE_CHARS = 2500        # per chunk sent to the model
 MAX_QUERIES_PER_QUESTION = 3
 MAX_ANSWER_OUTPUT_TOKENS = 3000
@@ -62,13 +66,17 @@ class Evidence:
     title: str | None = None          # document title from the PDF metadata, when the loader stored one
     section_number: str | None = None  # "4.2", from the loader's chunk metadata (EL-7355), absent when unknown
     section_title: str | None = None   # "Access review"
+    url: str | None = None             # a link a person can open (web_url of a SharePoint file)
+    document: dict[str, str] = field(default_factory=dict)   # DOCUMENT_FIELDS the source knows
 
     def reference(self) -> dict[str, Any]:
         return {
-            "item_key": self.name, "name": self.name, "title": self.title, "url": None, "page_number": self.page_number,
+            "item_key": self.name, "name": self.name, "title": self.title, "url": self.url,
+            "page_number": self.page_number,
             "section_number": self.section_number, "section_title": self.section_title,
             "quote": self.text[:MAX_QUOTE_CHARS],
             "chunk_id": self.chunk_id, "score": round(self.score, 4), "source": self.source_name,
+            **self.document,
         }
 
 
@@ -150,7 +158,28 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
                     chunk_id=str(chunk_id) if chunk_id is not None else None, score=float(hit.score or 0.0),
                     source_name=source_name, title=str(title).strip() if isinstance(title, str) and title.strip() else None,
                     section_number=_text(meta.get("section_number"), MAX_SECTION_NUMBER_CHARS),
-                    section_title=_text(meta.get("section_title"), MAX_SECTION_TITLE_CHARS))
+                    section_title=_text(meta.get("section_title"), MAX_SECTION_TITLE_CHARS),
+                    url=_url(meta.get("web_url")),
+                    document={key: value for key in DOCUMENT_FIELDS
+                              if (value := _field_text(meta.get(key))) is not None})
+
+
+def _url(value: Any) -> str | None:
+    """An absolute http(s) link, else unknown: chunk metadata decides it, so nothing else is kept."""
+    if not isinstance(value, str) or len(value) > MAX_URL_CHARS:
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(value.strip())
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or any(c in value for c in "\r\n\t"):
+        return None
+    return value.strip()
+
+
+def _field_text(value: Any) -> str | None:
+    """A document field as bounded single-line text; a multi-value field becomes ``a, b``."""
+    if isinstance(value, list):
+        value = ", ".join(v for v in value if isinstance(v, str) and v.strip())
+    return _text(value, MAX_DOCUMENT_FIELD_CHARS)
 
 
 def _text(value: Any, limit: int) -> str | None:
