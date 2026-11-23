@@ -44,7 +44,7 @@ function NavItem({ id, label, Icon, active, hint }) {
 }
 
 export default function Rail({ projectLabel, current, isAdmin, canEdit }) {
-  // The API refuses chat for viewers, so the entry is not shown to them.
+  // Chat is an editor feature: viewers get the restricted page, so the entry is hidden for them.
   const items = MAIN_ITEMS.filter(item => item.id !== 'chat' || canEdit)
   return (
     <Box
