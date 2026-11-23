@@ -156,10 +156,12 @@ function EmptyState({ canEdit }) {
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           A run answers one questionnaire from your project's sources. Set up a source once, then start your first run.
         </Typography>
-        <Box sx={{ display: 'flex', gap: 1.5, mt: 2 }}>
-          {canEdit && <NewRunButton />}
-          <Button variant="outlined" component="a" href="#sources">Add a source</Button>
-        </Box>
+        {canEdit && (
+          <Box sx={{ display: 'flex', gap: 1.5, mt: 2 }}>
+            <NewRunButton />
+            <Button variant="outlined" component="a" href="#sources">Add a source</Button>
+          </Box>
+        )}
       </Box>
       <Box sx={{ mt: 3, pt: 2, borderTop: 1, borderColor: 'divider' }}>
         <Typography component="h3" variant="h3">How it works</Typography>
