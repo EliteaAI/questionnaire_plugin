@@ -29,7 +29,14 @@ def _dist_dir() -> str:
 class Route:
     @web.route("/ui/", endpoint="ui_index", strict_slashes=False)
     @web.route("/ui/<int:toolkit_id>", endpoint="ui_index_toolkit")
-    def ui_index(self, toolkit_id=None):
+    # The descriptor app_url is /ui/<project_id>/<toolkit_id> and the smoke check opens
+    # /ui/<project_id>/, so a request that reaches the plugin with the project in the path
+    # must also get the page.
+    @web.route("/ui/<int:project_id>/<int:toolkit_id>", endpoint="ui_index_direct")
+    @web.route("/ui/<int:project_id>/", endpoint="ui_index_project")
+    def ui_index(self, toolkit_id=None, project_id=None):  # pylint: disable=W0613
+        # The project of the config is the one the guard took from the proxy headers;
+        # a project id in the path is never trusted.
         index_path = os.path.join(_dist_dir(), "index.html")
         if not os.path.exists(index_path):
             return "UI not built. Run: cd static/ui && ./build.sh", 404
