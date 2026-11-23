@@ -10,7 +10,7 @@ from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, noop_stage_set, stage_set_by_name,
 )
 from plugins.questionnaire_plugin.core.runs import lifecycle
-from plugins.questionnaire_plugin.core.runs.leasing import LeaseLost, claim_run, fenced_update, heartbeat
+from plugins.questionnaire_plugin.core.runs.leasing import LeaseLost, claim_run, fenced_update, heartbeat, queue_position
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.worker.main import Worker
 
@@ -31,6 +31,31 @@ def test_claim_is_exclusive_and_respects_installation_cap(session_factory):
         c = claim_run(s, "w3", lease_seconds=60, installation_max_runs=2)
     assert a.id != b.id and c is None            # third run waits: installation ceiling
     assert a.status == lifecycle.QUEUED and a.lease_owner == "w1" and a.attempt == 1
+
+
+def test_queue_position_counts_waiting_runs_ahead(session_factory):
+    t0 = utcnow()
+    ids = [_add_run(session_factory, project_id=p, status=lifecycle.QUEUED, created_at=t0 + dt.timedelta(seconds=i))
+           for i, p in enumerate((1, 2, 1))]
+    with session_factory() as s:
+        first = claim_run(s, "w1", lease_seconds=60, installation_max_runs=1, clock=lambda: t0)
+        assert first.id == ids[0]
+        # the limit is reached: the other two wait, in claim order, whatever their project
+        assert queue_position(s, s.get(Run, ids[1]), t0) == 1
+        assert queue_position(s, s.get(Run, ids[2]), t0) == 2
+
+
+def test_queue_position_is_null_when_leased_cancelled_or_not_queued(session_factory):
+    t0 = utcnow()
+    leased = _add_run(session_factory, status=lifecycle.QUEUED, lease_owner="w1", lease_until=t0 + dt.timedelta(seconds=30))
+    cancelled = _add_run(session_factory, status=lifecycle.QUEUED, cancel_requested=True)
+    draft = _add_run(session_factory, status=lifecycle.DRAFT)
+    answering = _add_run(session_factory, status=lifecycle.ANSWERING, stage="answering")
+    expired = _add_run(session_factory, status=lifecycle.QUEUED, lease_owner="w1", lease_until=t0 - dt.timedelta(seconds=1))
+    with session_factory() as s:
+        assert [queue_position(s, s.get(Run, i), t0) for i in (leased, cancelled, draft, answering)] == [None] * 4
+        # a run that resumed into a stage is not queued, but still stands ahead of a later queued run
+        assert queue_position(s, s.get(Run, expired), t0) == 2
 
 
 def test_expired_lease_is_reclaimed_and_heartbeat_fences(session_factory):

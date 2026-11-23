@@ -19,6 +19,7 @@ from ..core.db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import PlatformError
 from ..core.runs import lifecycle
+from ..core.runs.leasing import queue_position
 from ..core.runs.serialize import ValidationFailure, clamp_page, run_to_dict, validate_new_run
 from ..core.runs.settings_store import (
     SettingTooLarge, SettingTypeMismatch, UnknownSetting, effective_settings, reset_setting, set_setting,
@@ -116,7 +117,8 @@ class Route:
             exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                                       .order_by(RunExport.id.desc())).scalars().all()
             from ..core.export.service import export_to_dict
-            body = run_to_dict(run, exports=[export_to_dict(e) for e in exports])
+            body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
+                               queue_position=queue_position(session, run, utcnow()))
             body["events"] = [
                 {"ts": e.ts.isoformat(), "level": e.level, "stage": e.stage, "message": e.message, "data": e.data}
                 for e in reversed(events)

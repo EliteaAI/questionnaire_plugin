@@ -17,7 +17,7 @@ from typing import Any, Callable
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
-from ..db.base import utcnow
+from ..db.base import as_utc, utcnow
 from ..db.models import Run
 from . import lifecycle
 
@@ -44,6 +44,34 @@ def count_leased(session: Session, now: dt.datetime) -> int:
     ).scalar_one())
 
 
+def _waiting(now: dt.datetime) -> tuple[Any, ...]:
+    """Filter of a run that a worker may claim now; shared by the claim and the queue
+    position so the two cannot drift."""
+    return (
+        Run.status.in_(lifecycle.CLAIMABLE),
+        Run.cancel_requested.is_(False),
+        (Run.lease_until.is_(None)) | (Run.lease_until < now),
+    )
+
+
+def queue_position(session: Session, run: Run, now: dt.datetime) -> int | None:
+    """Place of ``run`` in the claim order (1 = next), or ``None`` when it is not waiting.
+
+    The count has no project filter on purpose: ``installation_max_runs`` is a limit of the
+    whole installation, so runs of every project stand in the same line."""
+    if run.status != lifecycle.QUEUED or run.cancel_requested:
+        return None
+    if run.lease_until is not None and as_utc(run.lease_until) >= now:
+        return None
+    ahead = session.execute(
+        select(func.count()).select_from(Run).where(
+            *_waiting(now),
+            (Run.created_at < run.created_at) | ((Run.created_at == run.created_at) & (Run.id < run.id)),
+        )
+    ).scalar_one()
+    return int(ahead) + 1
+
+
 def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installation_max_runs: int,
               clock: Clock = utcnow) -> Run | None:
     """Lease one run for ``worker_id`` and commit; ``None`` when nothing is claimable or
@@ -56,11 +84,7 @@ def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installat
         return None
     stmt = (
         select(Run)
-        .where(
-            Run.status.in_(lifecycle.CLAIMABLE),
-            Run.cancel_requested.is_(False),
-            (Run.lease_until.is_(None)) | (Run.lease_until < now),
-        )
+        .where(*_waiting(now))
         .order_by(Run.created_at, Run.id)
         .limit(1)
         .with_for_update(skip_locked=True)

@@ -33,6 +33,11 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
           />
         ))}
       </Box>
+      {run.status === 'queued' && (
+        <Typography component="h2" variant="h2" role="status" aria-live="polite" sx={{ mt: 3 }}>
+          {run.queue_position ? `Queued, position ${run.queue_position}` : 'Queued, starting soon'}
+        </Typography>
+      )}
       {run.status === 'answering' && total > 0 && (
         <Box sx={{ mt: 3 }}>
           <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>

@@ -9,6 +9,11 @@ export const PAGES = {
   settings: { title: 'Settings', description: 'For project admins. Prompts, models and run limits.' },
 }
 
+const RESTRICTED = {
+  settings: { heading: 'Admins only', text: 'Settings are available to project admins.' },
+  chat: { heading: 'Editors only', text: 'Chat is available to project editors and admins. Viewers can read runs and download Excel.' },
+}
+
 export default function PlaceholderPage({ page, restricted = false }) {
   const { title, description } = PAGES[page]
   return (
@@ -26,10 +31,10 @@ export default function PlaceholderPage({ page, restricted = false }) {
         </Box>
       )}
       <Paper variant="outlined" sx={{ p: 4 }}>
-        <Typography component="h2" variant="h2">{restricted ? 'Admins only' : 'Coming in a later milestone'}</Typography>
+        <Typography component="h2" variant="h2">{restricted ? RESTRICTED[page].heading : 'Coming in a later milestone'}</Typography>
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {restricted
-            ? 'Settings are available to project admins.'
+            ? RESTRICTED[page].text
             : `The ${title} area is not available yet. It arrives in a later milestone.`}
         </Typography>
       </Paper>

@@ -7,10 +7,20 @@ from plugins.questionnaire_plugin.core.platform.roles import (
 
 
 def test_roleset_rules():
-    assert RoleSet.of(["admin"]).is_admin and RoleSet.of(["Project Admin"]).is_admin
     assert RoleSet.of(["viewer"]).is_viewer_only and not RoleSet.of(["viewer"]).can_edit
-    assert RoleSet.of(["editor"]).can_edit and not RoleSet.of(["editor"]).is_admin
+    assert RoleSet.of(["editor"]).can_edit
     assert not RoleSet.of([]).is_member
+
+
+@pytest.mark.parametrize("names,is_admin", [
+    (["admin"], True),
+    (["ADMIN"], True),
+    (["not-admin"], False),
+    (["Project Admin"], False),
+    (["editor"], False),
+])
+def test_admin_needs_the_exact_role_name(names, is_admin):
+    assert RoleSet.of(names).is_admin is is_admin
 
 
 def test_rpc_resolver_reads_role_names():
@@ -49,6 +59,11 @@ def test_cache_ttl_and_failure_not_cached():
     ("PUT", "/backend/settings/x", ["editor"], False),
     ("GET", "/ui/", ["viewer"], True),
     ("GET", "/backend/runs", [], False),
+    ("POST", "/backend/runs/1/exports", ["viewer"], True),
+    ("POST", "/backend/runs/1/exports/2", ["viewer"], False),
+    ("POST", "/backend/runs/1/start", ["viewer"], False),
+    ("POST", "/backend/runs/1/exports", [], False),
+    ("GET", "/backend/settings", ["not-admin"], False),
 ])
 def test_policy_matrix(method, path, roles, allowed):
     assert decide(method, path, RoleSet.of(roles)).allowed is allowed

@@ -43,7 +43,9 @@ function NavItem({ id, label, Icon, active, hint }) {
   )
 }
 
-export default function Rail({ projectLabel, current, isAdmin }) {
+export default function Rail({ projectLabel, current, isAdmin, canEdit }) {
+  // The API refuses chat for viewers, so the entry is not shown to them.
+  const items = MAIN_ITEMS.filter(item => item.id !== 'chat' || canEdit)
   return (
     <Box
       component="aside"
@@ -56,7 +58,7 @@ export default function Rail({ projectLabel, current, isAdmin }) {
       <Typography variant="caption" color="text.secondary" sx={{ px: 1.5 }}>{projectLabel}</Typography>
       <Typography sx={{ fontSize: 18, fontWeight: 600, px: 1.5, pt: 0.25, pb: 2.5 }}>Questionnaire</Typography>
       <Box component="nav" aria-label="Main" sx={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-        {MAIN_ITEMS.map(item => <NavItem key={item.id} {...item} active={current === item.id} />)}
+        {items.map(item => <NavItem key={item.id} {...item} active={current === item.id} />)}
         {isAdmin && (
           <>
             <Box role="separator" sx={{ height: '1px', bgcolor: 'divider', mx: 0.5, my: 1.5 }} />

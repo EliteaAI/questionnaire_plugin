@@ -26,9 +26,10 @@ class RoleSet:
 
     @property
     def is_admin(self) -> bool:
-        # Same rule as pylon_main ``admin_check_user_is_admin``: any role whose name
-        # contains "admin".
-        return any("admin" in name.lower() for name in self.names)
+        # Stricter than pylon_main ``admin_check_user_is_admin`` (any name that contains
+        # "admin"): a role such as "not-admin" must not open Settings, so the name must be
+        # exactly "admin".
+        return any(name.lower() == "admin" for name in self.names)
 
     @property
     def is_viewer_only(self) -> bool:

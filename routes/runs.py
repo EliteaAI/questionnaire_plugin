@@ -21,6 +21,7 @@ from ..core.export.service import create_export, export_to_dict
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
+from ..core.runs.leasing import queue_position
 from ..core.runs.serialize import clamp_page, run_to_dict
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
@@ -62,7 +63,8 @@ def _capture_credential(module, actor, run):
 def _body(session, actor, run):
     exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                               .order_by(RunExport.id.desc())).scalars().all()
-    return run_to_dict(run, exports=[export_to_dict(e) for e in exports])
+    return run_to_dict(run, exports=[export_to_dict(e) for e in exports],
+                       queue_position=queue_position(session, run, utcnow()))
 
 
 class Route:

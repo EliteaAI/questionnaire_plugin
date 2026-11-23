@@ -82,6 +82,25 @@ def test_files_start_and_credential_capture(env):
     assert c.get(f"/backend/runs/{rid}/answers").status_code == 403
 
 
+def test_run_detail_reports_the_queue_position(env):
+    c, _fake, sf = env
+    with sf() as s:
+        first = Run(project_id=P1, name="first", status=lifecycle.QUEUED)
+        other_project = Run(project_id=P2, name="other", status=lifecycle.QUEUED)
+        draft = Run(project_id=P1, name="draft", status=lifecycle.DRAFT)
+        s.add_all([first, other_project, draft]); s.flush()
+        s.add(Run(project_id=P1, name="second", status=lifecycle.QUEUED)); s.commit()
+        first_id, draft_id = first.id, draft.id
+        second_id = s.query(Run).filter_by(name="second").one().id
+    # a run of another project stands in the same line: the limit is per installation
+    assert c.get(f"/backend/runs/{first_id}", headers=hdr(VIEWER)).get_json()["queue_position"] == 1
+    assert c.get(f"/backend/runs/{second_id}", headers=hdr(VIEWER)).get_json()["queue_position"] == 3
+    assert c.get(f"/backend/runs/{draft_id}", headers=hdr(VIEWER)).get_json()["queue_position"] is None
+    with_session(c)
+    assert c.post(f"/backend/runs/{first_id}/pause", headers=hdr(EDITOR)).get_json()["queue_position"] is None
+    assert c.get(f"/backend/runs/{second_id}", headers=hdr(VIEWER)).get_json()["queue_position"] == 2
+
+
 def test_pause_resume_cancel_rules(env):
     c, fake, sf = env
     rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
@@ -145,8 +164,8 @@ def test_answers_paging_filters_and_exports(env):
     recent = c.get(f"/backend/runs/{rid}/answers?order=recent", headers=hdr(VIEWER)).get_json()
     assert recent["total"] == 2 and all(i["answer"] for i in recent["items"])
     assert c.get(f"/backend/runs/{rid}/answers?order=sideways", headers=hdr(VIEWER)).status_code == 400
-    # partial export of a running run; viewers may download, not create
-    assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).status_code == 403
+    # partial export of a running run; viewers may create one too (Download Excel builds it on demand)
+    assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).status_code == 201
     created = c.post(f"/backend/runs/{rid}/exports", headers=hdr(EDITOR))
     assert created.status_code == 201 and created.get_json()["kind"] == "partial" and created.get_json()["row_count"] == 3
     eid = created.get_json()["id"]
