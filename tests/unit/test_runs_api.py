@@ -164,8 +164,8 @@ def test_answers_paging_filters_and_exports(env):
     recent = c.get(f"/backend/runs/{rid}/answers?order=recent", headers=hdr(VIEWER)).get_json()
     assert recent["total"] == 2 and all(i["answer"] for i in recent["items"])
     assert c.get(f"/backend/runs/{rid}/answers?order=sideways", headers=hdr(VIEWER)).status_code == 400
-    # partial export of a running run; viewers may create one too (Download Excel builds it on demand)
-    assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).status_code == 201
+    # partial export of a running run; a viewer reads and downloads exports but cannot build one
+    assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).status_code == 403
     created = c.post(f"/backend/runs/{rid}/exports", headers=hdr(EDITOR))
     assert created.status_code == 201 and created.get_json()["kind"] == "partial" and created.get_json()["row_count"] == 3
     eid = created.get_json()["id"]

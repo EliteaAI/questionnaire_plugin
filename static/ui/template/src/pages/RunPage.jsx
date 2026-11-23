@@ -91,14 +91,21 @@ export default function RunPage({ id, me }) {
 
   const live = LIVE_STATUSES.includes(run.status)
   const hasQuestions = run.progress?.total > 0
-  const newest = run.status === 'finished' ? latestExport(run.exports) : null
-  const download = newest ? (
-    <Button variant="contained" component="a" href={apiDownloadUrl(`/runs/${id}/exports/${newest.id}/download`)} startIcon={<FileDownloadOutlined />}>
-      Download Excel
-    </Button>
-  ) : (
-    <Button variant="contained" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={exportExcel}>Download Excel</Button>
-  )
+  // A viewer cannot build an export (the platform refuses file writes for that role), so a viewer
+  // downloads the newest existing export of any run state and otherwise sees a note.
+  const newest = run.status === 'finished' || !me.can_edit ? latestExport(run.exports) : null
+  let download
+  if (newest) {
+    download = (
+      <Button variant="contained" component="a" href={apiDownloadUrl(`/runs/${id}/exports/${newest.id}/download`)} startIcon={<FileDownloadOutlined />}>
+        Download Excel
+      </Button>
+    )
+  } else if (me.can_edit) {
+    download = <Button variant="contained" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={exportExcel}>Download Excel</Button>
+  } else {
+    download = <Typography color="text.secondary">No Excel export yet. An editor can build it.</Typography>
+  }
 
   // Working runs show the status chip at the right; otherwise it sits beside the title, next to the download.
   return (

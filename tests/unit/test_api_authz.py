@@ -181,9 +181,8 @@ M1_OBJECT_WRITES = [
     ("POST", "/backend/runs/{rid}/resume", None),
     ("POST", "/backend/runs/{rid}/pause", None),
     ("POST", "/backend/runs/{rid}/cancel", None),
+    ("POST", "/backend/runs/{rid}/exports", None),
 ]
-# A viewer may create an export: Download Excel on a finished run builds one on demand.
-M1_EXPORT_CREATE = [("POST", "/backend/runs/{rid}/exports", None)]
 M1_ADMIN_LISTS = [
     ("GET", "/backend/gold-sets", None),
     ("GET", "/backend/evaluations", None),
@@ -207,7 +206,7 @@ def _call(client, method, path, body, ids, headers):
     return client.open(path, method=method, json=body, headers=headers)
 
 
-@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_EXPORT_CREATE + M1_ADMIN_ONLY + M1_ADMIN_LISTS + M1_CREATES)
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_ADMIN_ONLY + M1_ADMIN_LISTS + M1_CREATES)
 def test_m1_unauthenticated_and_non_members_are_refused(m1, method, path, body):
     client, ids = m1
     assert _call(client, method, path, body, ids, {}).status_code == 403                       # no proxy secret
@@ -215,7 +214,7 @@ def test_m1_unauthenticated_and_non_members_are_refused(m1, method, path, body):
     assert _call(client, method, path, body, ids, hdr(STRANGER_ID)).status_code == 403         # not a project member
 
 
-@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_EXPORT_CREATE + M1_ADMIN_ONLY)
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_ADMIN_ONLY)
 def test_m1_foreign_project_actor_gets_404_not_data(m1, method, path, body):
     """An admin of project 2 addressing project 1's objects through project 2 sees nothing."""
     client, ids = m1
@@ -227,13 +226,6 @@ def test_m1_foreign_project_actor_gets_404_not_data(m1, method, path, body):
 def test_m1_viewer_cannot_write(m1, method, path, body):
     client, ids = m1
     assert _call(client, method, path, body, ids, hdr(VIEWER)).status_code == 403
-
-
-@pytest.mark.parametrize("method,path,body", M1_EXPORT_CREATE)
-def test_m1_viewer_can_create_an_export(m1, method, path, body):
-    client, ids = m1
-    response = _call(client, method, path, body, ids, hdr(VIEWER))
-    assert response.status_code == 201, response.data[:200]
 
 
 @pytest.mark.parametrize("method,path,body", M1_OBJECT_READS)

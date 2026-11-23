@@ -69,7 +69,7 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mt: 2 }}>
         {canEdit && <Button variant="outlined" disabled={busy} onClick={() => onAction('pause')}>Pause</Button>}
         {canEdit && <Button variant="outlined" disabled={busy} onClick={() => onAction('cancel')}>Cancel (keeps finished answers)</Button>}
-        {total > 0 && (
+        {canEdit && total > 0 && (
           <Button variant="outlined" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={onExport}>Download partial Excel</Button>
         )}
       </Box>
