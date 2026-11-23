@@ -15,6 +15,8 @@ def test_roleset_rules():
 @pytest.mark.parametrize("names,is_admin", [
     (["admin"], True),
     (["ADMIN"], True),
+    (["super_admin"], True),
+    (["Super_Admin"], True),
     (["not-admin"], False),
     (["Project Admin"], False),
     (["editor"], False),

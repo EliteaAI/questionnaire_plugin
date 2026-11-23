@@ -28,8 +28,9 @@ class RoleSet:
     def is_admin(self) -> bool:
         # Stricter than pylon_main ``admin_check_user_is_admin`` (any name that contains
         # "admin"): a role such as "not-admin" must not open Settings, so the name must be
-        # exactly "admin".
-        return any(name.lower() == "admin" for name in self.names)
+        # exactly "admin". "super_admin" is a platform role that the auth_core migration
+        # 202604161400 adds as a project role, and its members administer the app too.
+        return any(name.lower() in ("admin", "super_admin") for name in self.names)
 
     @property
     def is_viewer_only(self) -> bool:
