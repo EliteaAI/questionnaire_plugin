@@ -44,7 +44,7 @@ function Page({ route, me }) {
 function Shell({ me }) {
   const route = useHashRoute()
   return (
-    <Box sx={{ display: 'grid', gridTemplateColumns: '240px minmax(0, 1fr)', minHeight: '100vh' }}>
+    <Box sx={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', minHeight: '100vh' }}>
       <Rail projectLabel={`Project ${me.project_id ?? getConfig().project_id ?? ''}`.trim()} current={route.name} isAdmin={me.is_admin} canEdit={me.can_edit} />
       <Box component="main" sx={{ px: { xs: 3, lg: 4 }, pt: 3, pb: 12, minWidth: 0 }}>
         <Page route={route} me={me} />

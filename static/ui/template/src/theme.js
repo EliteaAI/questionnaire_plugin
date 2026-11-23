@@ -1,6 +1,8 @@
 import { createTheme } from '@mui/material/styles'
 
 const FONT = '"Montserrat", Roboto, Arial, sans-serif'
+// Pill buttons, as in the Wiki and Inventory apps.
+const BUTTON_RADIUS = 28
 
 export function getThemeMode() {
   const value = new URLSearchParams(window.location.search).get('theme')
@@ -33,7 +35,7 @@ const palettes = {
     mode: 'light',
     ...shared,
     primary: { main: '#006DD1', light: '#2783D8', dark: '#2783D8', contrastText: '#FFFFFF' },
-    background: { default: '#F4F5F5', paper: '#FFFFFF' },
+    background: { default: '#F8FCFF', paper: '#FFFFFF' },
     divider: '#E1E5E9',
     text: { primary: '#0E131D', secondary: '#5B5E69', disabled: '#ABB3B9' },
   },
@@ -80,7 +82,7 @@ export function createAppTheme(mode) {
         defaultProps: { disableElevation: true, disableRipple: true },
         styleOverrides: {
           root: {
-            height: 36, borderRadius: 8, padding: '0 16px', textTransform: 'none', fontWeight: 600,
+            height: 40, borderRadius: BUTTON_RADIUS, padding: '0 20px', textTransform: 'none', fontWeight: 600,
             // aria-disabled keeps the button focusable so its tooltip stays reachable by keyboard.
             '&[aria-disabled="true"]': {
               backgroundColor: mode === 'light' ? '#F4F5F5' : 'rgba(255,255,255,0.06)',
