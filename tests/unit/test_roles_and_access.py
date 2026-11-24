@@ -7,9 +7,28 @@ from plugins.questionnaire_plugin.core.platform.roles import (
 
 
 def test_roleset_rules():
-    assert RoleSet.of(["viewer"]).is_viewer_only and not RoleSet.of(["viewer"]).can_edit
+    assert not RoleSet.of(["viewer"]).can_edit
     assert RoleSet.of(["editor"]).can_edit
     assert not RoleSet.of([]).is_member
+
+
+@pytest.mark.parametrize("names,can_edit", [
+    (["admin"], True),
+    (["super_admin"], True),
+    (["editor"], True),
+    (["EDITOR"], True),
+    (["viewer", "editor"], True),
+    (["viewer"], False),
+    (["Viewer"], False),
+    (["reviewer"], False),
+    (["not-editor"], False),
+    (["Project Editor"], False),
+    (["viewer", "my-custom-tag"], False),
+    (["system"], False),
+    ([], False),
+])
+def test_edit_needs_an_allowlisted_role_name(names, can_edit):
+    assert RoleSet.of(names).can_edit is can_edit
 
 
 @pytest.mark.parametrize("names,is_admin", [
@@ -69,6 +88,16 @@ def test_cache_ttl_and_failure_not_cached():
     ("POST", "/backend/runs/1/start", ["viewer"], False),
     ("POST", "/backend/runs/1/exports", [], False),
     ("GET", "/backend/settings", ["not-admin"], False),
+    ("POST", "/backend/runs", ["custom-role"], False),
+    ("POST", "/backend/runs", ["viewer", "custom-tag"], False),
+    ("GET", "/backend/runs", ["custom-role"], True),
+    ("GET", "/backend/chat", ["viewer"], False),
+    ("GET", "/backend/chat/sessions", ["viewer"], False),
+    ("POST", "/backend/chat/sessions", ["viewer"], False),
+    ("GET", "/backend/chat", ["custom-role"], False),
+    ("GET", "/backend/chat/sessions", ["editor"], True),
+    ("GET", "/backend/chat", ["admin"], True),
+    ("GET", "/backend/chatter", ["viewer"], True),
 ])
 def test_policy_matrix(method, path, roles, allowed):
     assert decide(method, path, RoleSet.of(roles)).allowed is allowed

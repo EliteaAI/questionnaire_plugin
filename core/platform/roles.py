@@ -14,6 +14,10 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Protocol
 
 
+ADMIN_ROLES = frozenset({"admin", "super_admin"})
+EDITOR_ROLES = frozenset({*ADMIN_ROLES, "editor"})
+
+
 @dataclass(frozen=True)
 class RoleSet:
     """Roles of one user in one project."""
@@ -30,15 +34,13 @@ class RoleSet:
         # "admin"): a role such as "not-admin" must not open Settings, so the name must be
         # exactly "admin". "super_admin" is a platform role that the auth_core migration
         # 202604161400 adds as a project role, and its members administer the app too.
-        return any(name.lower() in ("admin", "super_admin") for name in self.names)
-
-    @property
-    def is_viewer_only(self) -> bool:
-        return self.is_member and all(name.lower() == "viewer" for name in self.names)
+        return any(name.lower() in ADMIN_ROLES for name in self.names)
 
     @property
     def can_edit(self) -> bool:
-        return self.is_member and not self.is_viewer_only
+        # An allowlist, not "anything but viewer": the platform lets a project define its own
+        # role names, and an unknown role must fail closed to read-only.
+        return any(name.lower() in EDITOR_ROLES for name in self.names)
 
     @classmethod
     def of(cls, names: Iterable[str]) -> "RoleSet":
