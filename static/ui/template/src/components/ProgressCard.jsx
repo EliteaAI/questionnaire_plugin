@@ -17,7 +17,7 @@ function Stat({ label, value }) {
   )
 }
 
-export default function ProgressCard({ run, canEdit, busy, notice, onAction, onExport }) {
+export default function ProgressCard({ run, canEdit, busy, notice, onAction, onExport, partialHref }) {
   const active = ACTIVE_STAGE[run.status] ?? -1
   const { total = 0, done = 0 } = run.progress || {}
   const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0
@@ -71,6 +71,9 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
         {canEdit && <Button variant="outlined" disabled={busy} onClick={() => onAction('cancel')}>Cancel (keeps finished answers)</Button>}
         {canEdit && total > 0 && (
           <Button variant="outlined" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={onExport}>Download partial Excel</Button>
+        )}
+        {!canEdit && partialHref && (
+          <Button variant="outlined" component="a" href={partialHref} startIcon={<FileDownloadOutlined />}>Download partial Excel</Button>
         )}
       </Box>
     </Paper>

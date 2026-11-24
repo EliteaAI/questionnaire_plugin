@@ -77,9 +77,10 @@ function StatusCell({ run }) {
   const total = run.progress?.total || 0
   const done = run.progress?.done || 0
   const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0
+  const detail = answering && total ? `${done} / ${total}` : run.status === 'queued' && run.queue_position ? `position ${run.queue_position}` : undefined
   return (
     <>
-      <StatusChip status={run.status} detail={answering && total ? `${done} / ${total}` : undefined} />
+      <StatusChip status={run.status} detail={detail} />
       {run.status === 'paused' && PAUSE_NOTES[run.pause_reason] && (
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>{PAUSE_NOTES[run.pause_reason]}</Typography>
       )}

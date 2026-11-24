@@ -23,23 +23,36 @@ def empty_state_source():
     return source[start:source.index("\nexport default function RunsPage", start)]
 
 
-def test_viewer_sees_a_note_instead_of_the_excel_build_button():
+def test_excel_build_button_is_for_editors_only():
     source = ui_source("pages/RunPage.jsx")
-    assert "No Excel export yet. An editor can build it." in source
-    branch = re.search(r"else if \(me\.can_edit\) \{(.*?)\n  \}", source, re.DOTALL)
+    branch = re.search(r"\} else if \(me\.can_edit\) \{(.*?)\n  \} else", source, re.DOTALL)
     assert branch, "the build button is not behind can_edit"
     assert "onClick={exportExcel}" in branch.group(1)
     assert source.count("onClick={exportExcel}") == 1
 
 
-def test_viewer_downloads_the_newest_export_of_any_run_state():
+def test_viewer_downloads_a_stored_export_or_the_workbook_built_on_the_fly():
     source = ui_source("pages/RunPage.jsx")
-    assert "run.status === 'finished' || !me.can_edit ? latestExport(run.exports) : null" in source
+    assert "const viewerHref = storedHref || (hasQuestions ? apiDownloadUrl(`/runs/${id}/workbook`) : null)" in source
+    viewer = re.search(r"else if \(viewerHref\) \{(.*?)\n  \} else", source, re.DOTALL)
+    assert viewer and "href={viewerHref}" in viewer.group(1) and "onClick" not in viewer.group(1)
+    assert "partialHref={viewerHref}" in source
 
 
-def test_partial_excel_button_is_for_editors_only():
+def test_partial_excel_is_a_button_for_editors_and_a_link_for_viewers():
     source = ui_source("components/ProgressCard.jsx")
     assert re.search(r"\{canEdit && total > 0 && \(\s*<Button.*?onClick=\{onExport\}", source, re.DOTALL)
+    assert re.search(r"\{!canEdit && partialHref && \(\s*<Button[^>]*href=\{partialHref\}", source, re.DOTALL)
+
+
+def test_runs_list_shows_the_queue_position():
+    assert "run.queue_position" in ui_source("pages/RunsPage.jsx")
+
+
+def test_placeholder_page_has_a_fallback_for_an_unknown_page():
+    source = ui_source("pages/PlaceholderPage.jsx")
+    assert "PAGES[page] ??" in source and "RESTRICTED[page] ??" in source
+    assert "RESTRICTED[page]." not in source and "PAGES[page];" not in source
 
 
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])

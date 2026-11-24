@@ -31,7 +31,7 @@ def _html_safe_json(value) -> str:
     parsers treat as a line break can not end the script early."""
     text = json.dumps(value)
     for char, escaped in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"),
-                          (" ", "\\u2028"), (" ", "\\u2029")):
+                          ("\u2028", "\\u2028"), ("\u2029", "\\u2029")):
         text = text.replace(char, escaped)
     return text
 

@@ -15,7 +15,9 @@ const RESTRICTED = {
 }
 
 export default function PlaceholderPage({ page, restricted = false }) {
-  const { title, description } = PAGES[page]
+  // An unknown page name still renders a page instead of crashing the whole app.
+  const { title, description } = PAGES[page] ?? { title: 'Page', description: 'This page is not available.' }
+  const notice = RESTRICTED[page] ?? { heading: 'Not available', text: 'You do not have access to this page.' }
   return (
     <Box component="section" aria-labelledby={`${page}-h`}>
       <PageHeader id={`${page}-h`} title={title} description={description} />
@@ -31,10 +33,10 @@ export default function PlaceholderPage({ page, restricted = false }) {
         </Box>
       )}
       <Paper variant="outlined" sx={{ p: 4 }}>
-        <Typography component="h2" variant="h2">{restricted ? RESTRICTED[page].heading : 'Coming in a later milestone'}</Typography>
+        <Typography component="h2" variant="h2">{restricted ? notice.heading : 'Coming in a later milestone'}</Typography>
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {restricted
-            ? RESTRICTED[page].text
+            ? notice.text
             : `The ${title} area is not available yet. It arrives in a later milestone.`}
         </Typography>
       </Paper>

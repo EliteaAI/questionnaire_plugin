@@ -91,20 +91,22 @@ export default function RunPage({ id, me }) {
 
   const live = LIVE_STATUSES.includes(run.status)
   const hasQuestions = run.progress?.total > 0
-  // A viewer cannot build an export (the platform refuses file writes for that role), so a viewer
-  // downloads the newest existing export of any run state and otherwise sees a note.
-  const newest = run.status === 'finished' || !me.can_edit ? latestExport(run.exports) : null
+  // A viewer cannot store an export (the platform refuses file writes for that role). The
+  // viewer downloads the newest stored export, or else an Excel file that the server builds
+  // on the fly from the current answers and does not save.
+  const stored = latestExport(run.exports)
+  const storedHref = stored ? apiDownloadUrl(`/runs/${id}/exports/${stored.id}/download`) : null
+  const viewerHref = storedHref || (hasQuestions ? apiDownloadUrl(`/runs/${id}/workbook`) : null)
+  const newest = run.status === 'finished' ? stored : null
   let download
-  if (newest) {
-    download = (
-      <Button variant="contained" component="a" href={apiDownloadUrl(`/runs/${id}/exports/${newest.id}/download`)} startIcon={<FileDownloadOutlined />}>
-        Download Excel
-      </Button>
-    )
+  if (me.can_edit && newest) {
+    download = <Button variant="contained" component="a" href={storedHref} startIcon={<FileDownloadOutlined />}>Download Excel</Button>
   } else if (me.can_edit) {
     download = <Button variant="contained" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={exportExcel}>Download Excel</Button>
+  } else if (viewerHref) {
+    download = <Button variant="contained" component="a" href={viewerHref} startIcon={<FileDownloadOutlined />}>Download Excel</Button>
   } else {
-    download = <Typography color="text.secondary">No Excel export yet. An editor can build it.</Typography>
+    download = <Typography color="text.secondary">No answers to download yet.</Typography>
   }
 
   // Working runs show the status chip at the right; otherwise it sits beside the title, next to the download.
@@ -120,7 +122,7 @@ export default function RunPage({ id, me }) {
         {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)}>{actionError}</Alert>}
         {run.status === 'draft' && <Alert severity="info" variant="outlined">This run has not started yet. Files are still being added.</Alert>}
         {live && (
-          <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} />
+          <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} partialHref={viewerHref} />
         )}
         {(run.status === 'paused' || run.status === 'failed') && (
           <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} />
