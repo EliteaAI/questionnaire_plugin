@@ -222,6 +222,27 @@ def _seed_answers(sf, rid):
         s.commit()
 
 
+def test_viewer_gets_an_excel_built_in_memory_and_nothing_is_stored(env):
+    c, fake, sf = env
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.get(f"/backend/runs/{rid}/workbook", headers=hdr(VIEWER)).status_code == 409      # draft
+    _seed_answers(sf, rid)
+    response = c.get(f"/backend/runs/{rid}/workbook", headers=hdr(VIEWER))
+    assert response.status_code == 200, response.data[:200]
+    assert response.data[:2] == b"PK" and "attachment" in response.headers["Content-Disposition"]
+    assert response.headers["Cache-Control"] == "no-store"
+    assert c.get(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).get_json()["items"] == []
+    assert c.post(f"/backend/runs/{rid}/exports", headers=hdr(VIEWER)).status_code == 403
+    # a project member who is not a viewer, a stranger and a foreign project
+    assert c.get(f"/backend/runs/{rid}/workbook", headers=hdr(EDITOR)).status_code == 200
+    assert c.get(f"/backend/runs/{rid}/workbook", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.get(f"/backend/runs/{rid}/workbook").status_code == 403
+    with sf() as s:
+        empty = Run(project_id=P1, name="empty", status=lifecycle.ANSWERING); s.add(empty); s.commit()
+        empty_id = empty.id
+    assert c.get(f"/backend/runs/{empty_id}/workbook", headers=hdr(VIEWER)).status_code == 409   # nothing to export yet
+
+
 def test_answers_paging_filters_and_exports(env):
     c, fake, sf = env
     rid = c.post("/backend/runs", json={"name": "Sample", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]

@@ -17,7 +17,7 @@ from ..core.crypto import CredentialError
 from ..core.db.base import as_utc, utcnow
 from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
-from ..core.export.service import create_export, export_to_dict
+from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
@@ -295,13 +295,30 @@ class Route:
             return _error(404, "export file is gone")
         except PlatformError as exc:
             return _platform_error(exc)
-        filename = key.rsplit("/", 1)[-1]
-        response = flask.make_response(data, 200)
-        response.headers["Content-Type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        return _xlsx_response(data, key.rsplit("/", 1)[-1])
+
+    @web.route("/backend/runs/<int:run_id>/workbook", methods=["GET"])
+    def api_run_workbook(self, run_id):
+        """Excel file of the run as it stands now, built in memory and never stored. A viewer
+        uses it when no export exists: the platform refuses a file write to that role."""
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status == lifecycle.DRAFT:
+                return _error(409, "the run has not started")
+            built = build_workbook(session, actor.project_id, run)
+        if not built.row_count:
+            return _error(409, "the run has no questions yet")
+        return _xlsx_response(built.data, built.filename)
+
+
+def _xlsx_response(data: bytes, filename: str):
+    response = flask.make_response(data, 200)
+    response.headers["Content-Type"] = EXPORT_CONTENT_TYPE
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _question_dict(q: RunQuestion) -> dict:
