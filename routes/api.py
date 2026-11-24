@@ -19,7 +19,7 @@ from ..core.db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import PlatformError
 from ..core.runs import lifecycle
-from ..core.runs.leasing import queue_position
+from ..core.runs.leasing import queue_position, queue_positions
 from ..core.runs.serialize import ValidationFailure, clamp_page, run_to_dict, validate_new_run
 from ..core.runs.settings_store import (
     SettingTooLarge, SettingTypeMismatch, UnknownSetting, effective_settings, reset_setting, set_setting,
@@ -69,7 +69,8 @@ class Route:
             rows = session.execute(
                 base.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit).offset(offset)
             ).scalars().all()
-            items = [run_to_dict(run) for run in rows]
+            positions = queue_positions(session, list(rows), utcnow())     # one query for the whole page
+            items = [run_to_dict(run, queue_position=positions.get(run.id)) for run in rows]
         return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
     @web.route("/backend/runs", methods=["POST"])

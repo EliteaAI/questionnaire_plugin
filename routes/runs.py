@@ -21,7 +21,7 @@ from ..core.export.service import create_export, export_to_dict
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
-from ..core.runs.leasing import queue_position
+from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import clamp_page, run_to_dict
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
@@ -129,6 +129,7 @@ class Route:
                 return _error(400, "one of the sources no longer exists")
             _capture_credential(self, actor, run)
             run.status = lifecycle.QUEUED
+            run.queued_at = utcnow()
             run.started_by = actor.user_id
             run.pause_reason = None
             run.error = None
@@ -158,6 +159,7 @@ class Route:
             _capture_credential(self, actor, run)
             target = run.stage if run.stage in lifecycle.WORKER_STAGES else lifecycle.QUEUED
             run.status = target
+            run.queued_at = utcnow()        # a resumed run takes its place at the end of the line
             run.pause_reason = None
             run.error = None
             _event(session, actor, run, f"run resumed at {run.stage or 'start'}")
@@ -191,6 +193,9 @@ class Route:
                 run.status = lifecycle.CANCELLED
                 run.finished_at = utcnow()
                 run.worker_credential = None
+            elif run.status == lifecycle.QUEUED and cancel_if_unleased(session, run.id, utcnow()):
+                # No worker holds the run, so nobody is left to honour a cancel request: it ends now.
+                session.refresh(run)
             else:
                 run.cancel_requested = True      # the worker cancels at the next checkpoint
             _event(session, actor, run, "cancel requested")

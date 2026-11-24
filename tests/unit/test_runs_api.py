@@ -1,12 +1,15 @@
 """Run lifecycle routes (M1): files, start (credential capture), resume, pause, cancel,
 answers paging, exports; authorization for owner/editor, viewer, foreign project, no session."""
 
+import datetime as dt
 import io
 
 import pytest
 from cryptography.fernet import Fernet
+from sqlalchemy import event
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
+from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuestion, Source
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
@@ -130,6 +133,78 @@ def test_pause_resume_cancel_rules(env):
         run = s.get(Run, rid); run.status = lifecycle.FAILED; run.cancel_requested = False; s.commit()
     assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["status"] == "cancelled"
     assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).status_code == 409
+
+
+def _started_run(c, fake):
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/a.xlsx", b"x")
+    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "a.xlsx"}]}, headers=hdr(EDITOR)).status_code == 201
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 202
+    return rid
+
+
+def test_start_and_resume_stamp_the_moment_the_run_joined_the_line(env):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        run = s.get(Run, rid)
+        started_at = run.queued_at
+        assert started_at is not None
+        run.status = lifecycle.PAUSED; run.stage = "answering"; run.queued_at = None; s.commit()
+    assert c.post(f"/backend/runs/{rid}/resume", headers=hdr(EDITOR)).status_code == 202
+    with sf() as s:
+        assert s.get(Run, rid).queued_at is not None
+
+
+def test_cancel_of_a_queued_run_that_no_worker_holds_is_immediate(env):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    body = c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()
+    assert body["status"] == "cancelled" and body["queue_position"] is None
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.worker_credential is None and run.finished_at is not None and run.cancel_requested is False
+
+
+def test_cancel_of_a_queued_run_that_a_worker_holds_is_a_request(env):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        run = s.get(Run, rid); run.lease_owner = "w1"; run.lease_until = utcnow() + dt.timedelta(seconds=30); s.commit()
+    body = c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()
+    assert body["status"] == "queued"
+    with sf() as s:
+        assert s.get(Run, rid).cancel_requested is True
+
+
+def test_run_list_reports_queue_positions(env):
+    c, _fake, sf = env
+    with sf() as s:
+        s.add_all([Run(project_id=P1, name="a", status=lifecycle.QUEUED), Run(project_id=P2, name="other", status=lifecycle.QUEUED),
+                   Run(project_id=P1, name="b", status=lifecycle.QUEUED), Run(project_id=P1, name="d", status=lifecycle.DRAFT)])
+        s.commit()
+    items = {r["name"]: r["queue_position"] for r in c.get("/backend/runs", headers=hdr(VIEWER)).get_json()["items"]}
+    assert items == {"a": 1, "b": 3, "d": None}
+
+
+def test_run_list_asks_the_database_once_for_all_positions(env):
+    c, _fake, sf = env
+    with sf() as s:
+        s.add_all([Run(project_id=P1, name=f"r{i}", status=lifecycle.QUEUED) for i in range(5)]); s.commit()
+    statements = []
+
+    def listener(conn, cursor, statement, *rest):
+        statements.append(statement)
+
+    engine = sf().get_bind()
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        assert c.get("/backend/runs", headers=hdr(VIEWER)).status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    # five waiting runs, one statement for all their positions (the self-join of the run table)
+    assert sum("join run as" in s.lower() for s in statements) == 1
 
 
 def _seed_answers(sf, rid):
