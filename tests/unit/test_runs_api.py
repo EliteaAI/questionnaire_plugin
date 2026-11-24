@@ -273,7 +273,7 @@ def test_answers_paging_filters_and_exports(env):
 
 
 def test_resume_honours_a_pending_cancel(env):
-    c, fake, sf = env
+    c, _fake, sf = env
     rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
     with sf() as s:
         run = s.get(Run, rid); run.status = lifecycle.PAUSED; run.stage = "answering"; run.cancel_requested = True

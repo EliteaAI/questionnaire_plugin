@@ -13,7 +13,6 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Protocol
 
-
 ADMIN_ROLES = frozenset({"admin", "super_admin"})
 EDITOR_ROLES = frozenset({*ADMIN_ROLES, "editor"})
 
