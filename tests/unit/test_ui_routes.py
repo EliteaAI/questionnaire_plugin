@@ -3,7 +3,6 @@
 import json
 
 import pytest
-
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.routes import ui as ui_routes
