@@ -86,6 +86,9 @@ def test_invalid_source_per_type_is_refused(payload):
     "https://sharepoint.com.evil.example/sites/team",
     "https://evilsharepoint.com/sites/team",
     "https://x.sharepoint.com@evil.example/sites/team",
+    "https://evil.example\\@x.sharepoint.com/sites/a",
+    "https://user:pass@x.sharepoint.com/sites/a",
+    "https://user@x.sharepoint.com/sites/a",
     "https://127.0.0.1/sites/team",
     "https://company.sharepoint.us/sites/team",
 ])

@@ -922,7 +922,10 @@ def _valid_settings(source_type: str, settings: Any, *, partial: bool,
             parsed = urlparse(out["site_url"])
             if parsed.scheme != "https" or not parsed.netloc:
                 raise SourceError("site_url must be an https:// address")
-            if not _is_sharepoint_host(parsed.hostname, extra_hosts):
+            # urlparse and the HTTP client read a backslash differently, so a backslash or a user name
+            # in the address could name one host here and send the credential to another.
+            if "\\" in out["site_url"] or parsed.username is not None or parsed.password is not None \
+                    or not _is_sharepoint_host(parsed.hostname, extra_hosts):
                 raise SourceError("site_url must be a SharePoint address (for example https://company.sharepoint.com/sites/team)")
         if "credential" in settings or not partial:
             out["credential"] = _valid_text("credential", settings.get("credential"), MAX_CREDENTIAL_TITLE, required=True)
