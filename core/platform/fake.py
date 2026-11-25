@@ -123,6 +123,16 @@ class FakePlatformClient:
             }
         return out
 
+    def update_toolkit(self, project_id: int, toolkit_id: int, *, name: str, settings: dict) -> dict:
+        self._enter("update_toolkit", project_id=project_id, toolkit_id=toolkit_id, name=name, settings=settings)
+        _int_id(toolkit_id, "toolkit_id")
+        row = self.toolkits.get(toolkit_id)
+        if row is None or row["project_id"] != project_id:
+            raise NotFound(f"No such tool with id {toolkit_id}", status=400)
+        row["name"] = name
+        row["settings"] = settings
+        return dict(row)
+
     def delete_toolkit(self, project_id: int, toolkit_id: int) -> None:
         self._enter("delete_toolkit", project_id=project_id, toolkit_id=toolkit_id)
         row = self.toolkits.get(toolkit_id)
@@ -166,6 +176,9 @@ class FakePlatformClient:
             self.started_tasks.append((tool_name, toolkit_config.get("toolkit_id", toolkit_config.get("id")), dict(tool_params)))
             return ToolInvocation(task_id=task_id)
         outcome = self.tool_results.get(tool_name)
+        if callable(outcome):
+            # A test hook: runs inside the call, so it can act while the platform "works".
+            outcome = outcome(toolkit_config, tool_params)
         if isinstance(outcome, ToolInvocation):
             return outcome
         return ToolInvocation(success=True, result=outcome, execution_time_seconds=0.0)
@@ -181,6 +194,11 @@ class FakePlatformClient:
         if isinstance(item, IndexMeta):
             return item
         return IndexMeta(state=str(item).lower(), index_name=index_name)
+
+    def list_index_metas(self, project_id: int, toolkit_id: int) -> list[IndexMeta]:
+        self._enter("list_index_metas", project_id=project_id, toolkit_id=toolkit_id)
+        return [item if isinstance(item, IndexMeta) else IndexMeta(state=str(item).lower())
+                for item in self.index_states.get(toolkit_id, [])]
 
     def wait_for_index(
         self,

@@ -133,6 +133,32 @@ def test_create_and_get_toolkit():
         client.get_toolkit(7, "1/../2")  # type: ignore[arg-type]
 
 
+def test_update_toolkit_puts_name_and_settings():
+    client, rec = make(ok({"id": 11, "name": "kit"}))
+    client.update_toolkit(7, 11, name="kit", settings={"site_url": "https://x.sharepoint.com"})
+    put = rec.requests[0]
+    assert put.method == "PUT" and put.url.path == "/api/v2/elitea_core/tool/prompt_lib/7/11"
+    assert json.loads(put.content) == {"name": "kit", "settings": {"site_url": "https://x.sharepoint.com"}}
+    with pytest.raises(ValueError):
+        client.update_toolkit(7, "1/../2", name="kit", settings={})  # type: ignore[arg-type]
+
+
+def test_list_configurations_returns_project_then_shared_rows():
+    payload = {"items": [{"elitea_title": "own", "shared": False}], "total": 1,
+               "shared": {"items": [{"elitea_title": "team", "shared": True}], "total": 1}}
+    client, rec = make(ok(payload))
+    rows = client.list_configurations(7, type="sharepoint", include_shared=True)
+    assert [r["elitea_title"] for r in rows] == ["own", "team"]
+    params = dict(rec.requests[0].url.params)
+    assert params["type"] == "sharepoint" and params["limit"] == "100" and params["shared_limit"] == "100"
+    assert params["include_shared"] == "true"
+
+
+def test_list_configurations_without_shared_block_returns_project_rows():
+    client, _ = make(ok({"items": [{"elitea_title": "own"}]}))
+    assert client.list_configurations(7, type="sharepoint", include_shared=False) == [{"elitea_title": "own"}]
+
+
 # ------------------------------------------------------------- test_toolkit_tool
 
 
@@ -209,6 +235,15 @@ def test_index_meta_parses_first_row_and_picks_by_name():
 def test_index_meta_empty_list_is_not_found():
     client, _ = make(ok([]))
     assert client.index_meta(7, 11).state == "not_found"
+
+
+def test_list_index_metas_returns_every_index_row():
+    rows = _rows("completed", collection="docs") + _rows("in_progress", collection="other")
+    client, rec = make(ok(rows), ok([]))
+    metas = client.list_index_metas(7, 11)
+    assert rec.requests[0].url.path == "/api/v2/elitea_core/index_meta/prompt_lib/7/11"
+    assert [(m.index_name, m.state, m.indexed) for m in metas] == [("docs", "completed", 0), ("other", "in_progress", 0)]
+    assert client.list_index_metas(7, 11) == []
 
 
 class Clock:
