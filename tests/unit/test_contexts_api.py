@@ -168,16 +168,34 @@ def test_config_attach_is_refused_when_a_competing_config_version_exists(env):
         assert s.get(Config, config_id).current_version == 1
 
 
-@pytest.mark.parametrize("body", [
-    {},
-    {"overall_context_ids": list(range(1, service.MAX_CONTEXTS_PER_LEVEL + 2))},
-    {"group_contexts": [{"group": f"g{i}", "context_ids": [1]} for i in range(service.MAX_GROUPS + 1)]},
-], ids=["empty body", "too many contexts", "too many groups"])
-def test_config_attach_refuses_an_empty_body_and_oversized_lists(env, body):
+def test_config_attach_refuses_an_empty_body(env):
     c, _, sf = env
     config_id, _ = new_config(sf)
-    response = c.put(f"/backend/configs/{config_id}/contexts", json=body, headers=hdr(EDITOR))
+    response = c.put(f"/backend/configs/{config_id}/contexts", json={}, headers=hdr(EDITOR))
     assert response.status_code == 400, response.get_json()
+    with sf() as s:
+        assert s.get(Config, config_id).current_version == 1
+
+
+def test_config_attach_refuses_more_contexts_than_the_limit_allows(env):
+    c, _, sf = env
+    ids = [new_context(c, name=f"C{i}")["id"] for i in range(service.MAX_CONTEXTS_PER_LEVEL + 1)]
+    config_id, _ = new_config(sf)
+    response = c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": ids}, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.get_json()
+    assert "at most" in response.get_json()["error"]
+    with sf() as s:
+        assert s.get(Config, config_id).current_version == 1
+
+
+def test_config_attach_refuses_more_groups_than_the_limit_allows(env):
+    c, _, sf = env
+    context_id = new_context(c)["id"]
+    config_id, _ = new_config(sf)
+    groups = [{"group": f"g{i}", "context_ids": [context_id]} for i in range(service.MAX_GROUPS + 1)]
+    response = c.put(f"/backend/configs/{config_id}/contexts", json={"group_contexts": groups}, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.get_json()
+    assert "at most" in response.get_json()["error"]
     with sf() as s:
         assert s.get(Config, config_id).current_version == 1
 
