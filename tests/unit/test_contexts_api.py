@@ -268,6 +268,135 @@ def test_run_contexts_route_returns_the_snapshot(env):
     assert c.get(f"/backend/runs/{rid}/contexts", headers=hdr(ADMIN, project=P2)).status_code == 404
 
 
+def test_create_a_config_and_attach_contexts_to_it(env):
+    c, _, sf = env
+    created = c.post("/backend/configs", json={"name": "  Bank  ", "description": "For banks"}, headers=hdr(EDITOR))
+    assert created.status_code == 201
+    body = created.get_json()
+    assert (body["name"], body["description"], body["current_version"]) == ("Bank", "For banks", 0)
+    assert c.get(f"/backend/configs/{body['id']}/contexts", headers=hdr(VIEWER)).status_code == 200
+    context = new_context(c)
+    attached = c.put(f"/backend/configs/{body['id']}/contexts", json={"overall_context_ids": [context["id"]]}, headers=hdr(EDITOR))
+    assert attached.status_code == 200
+    with sf() as s:
+        assert s.get(Config, body["id"]).current_version == 1 and s.get(Config, body["id"]).project_id == P1
+
+
+@pytest.mark.parametrize("payload", [{}, {"name": ""}, {"name": 5}, {"name": "x" * 300}, {"name": "A", "description": 3},
+                                     {"name": "A", "owner": 1}, [], "A"])
+def test_create_a_config_refuses_a_bad_body(env, payload):
+    c, _, sf = env
+    assert c.post("/backend/configs", json=payload, headers=hdr(EDITOR)).status_code == 400
+    with sf() as s:
+        assert s.query(Config).count() == 0
+
+
+def _draft_run(c, **extra):
+    return c.post("/backend/runs", json={"name": "r", "source_ids": [1], **extra}, headers=hdr(EDITOR))
+
+
+def _ready_to_start(c, fake, rid):
+    fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/questionnaire.xlsx", b"PK...")
+    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "questionnaire.xlsx"}]}, headers=hdr(EDITOR)).status_code == 201
+    with_session(c)
+
+
+def test_run_create_takes_a_live_config_of_the_project_only(env):
+    c, _, sf = env
+    config_id, _ = new_config(sf)
+    assert _draft_run(c, config_id=config_id).get_json()["config_id"] == config_id
+    assert _draft_run(c, config_id=999).status_code == 400
+    assert _draft_run(c, config_id=0).status_code == 400
+    assert _draft_run(c, config_id=True).status_code == 400
+    with sf() as s:
+        foreign = Config(project_id=P2, name="Other", current_version=0)
+        gone = Config(project_id=P1, name="Gone", current_version=0, is_deleted=True)
+        s.add_all([foreign, gone])
+        s.commit()
+        foreign_id, gone_id = foreign.id, gone.id
+    for refused in (foreign_id, gone_id):
+        response = _draft_run(c, config_id=refused)
+        assert response.status_code == 400 and response.get_json()["error"] == "unknown config"
+
+
+def test_first_start_pins_the_latest_config_version_and_later_edits_do_not_move_it(env):
+    c, fake, sf = env
+    first = new_context(c, name="One")
+    config_id, version_one = new_config(sf, [version_id_of(sf, first["id"])])
+    draft = _draft_run(c, config_id=config_id).get_json()
+    rid = draft["id"]
+    assert draft["config_version_id"] is None     # nothing is pinned in a draft
+    _ready_to_start(c, fake, rid)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 202
+    second = new_context(c, name="Two")
+    assert c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": [second["id"]]},
+                 headers=hdr(EDITOR)).status_code == 200
+    with sf() as s:
+        assert s.get(Run, rid).config_version_id == version_one
+        assert s.get(Config, config_id).current_version == 2
+
+
+def test_start_takes_the_version_that_is_latest_at_that_moment(env):
+    c, fake, sf = env
+    config_id, _ = new_config(sf)
+    rid = _draft_run(c, config_id=config_id).get_json()["id"]
+    _ready_to_start(c, fake, rid)
+    second = new_context(c, name="Two")
+    assert c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": [second["id"]]},
+                 headers=hdr(EDITOR)).status_code == 200
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 202
+    with sf() as s:
+        latest = s.execute(select(ConfigVersion).where(ConfigVersion.config_id == config_id)
+                           .order_by(ConfigVersion.version.desc())).scalars().first()
+        assert latest.version == 2 and s.get(Run, rid).config_version_id == latest.id
+
+
+def test_a_config_with_no_version_pins_nothing(env):
+    c, fake, sf = env
+    created = c.post("/backend/configs", json={"name": "Empty"}, headers=hdr(EDITOR)).get_json()
+    rid = _draft_run(c, config_id=created["id"]).get_json()["id"]
+    _ready_to_start(c, fake, rid)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 202
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.config_id == created["id"] and run.config_version_id is None
+
+
+def test_start_is_refused_when_the_config_was_deleted_after_the_run_was_created(env):
+    c, fake, sf = env
+    config_id, _ = new_config(sf)
+    rid = _draft_run(c, config_id=config_id).get_json()["id"]
+    _ready_to_start(c, fake, rid)
+    with sf() as s:
+        s.get(Config, config_id).is_deleted = True
+        s.commit()
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and "config" in refused.get_json()["error"]
+    with sf() as s:
+        assert s.get(Run, rid).status == "draft"
+
+
+def test_start_after_review_keeps_the_pinned_version_when_the_config_or_a_context_changed(env):
+    c, fake, sf = env
+    first = new_context(c, name="One")
+    config_id, version_one = new_config(sf, [version_id_of(sf, first["id"])])
+    rid = _draft_run(c, config_id=config_id, review_questions=True).get_json()["id"]
+    _ready_to_start(c, fake, rid)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 202
+    with sf() as s:                    # the worker has extracted the questions and parked the run
+        run = s.get(Run, rid)
+        run.status, run.stage, run.worker_credential = "review_pending", None, None
+        s.commit()
+    second = new_context(c, name="Two")
+    assert c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": [second["id"]]},
+                 headers=hdr(EDITOR)).status_code == 200
+    assert c.delete(f"/backend/contexts/{first['id']}?confirm=true", headers=hdr(ADMIN)).status_code == 200
+    resumed = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert resumed.status_code == 202 and resumed.get_json()["status"] == "checking_config"
+    with sf() as s:
+        assert s.get(Run, rid).config_version_id == version_one
+
+
 def test_start_is_refused_when_the_config_names_a_deleted_context(env):
     c, fake, sf = env
     created = new_context(c)

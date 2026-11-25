@@ -198,14 +198,35 @@ def config_deleted_contexts(session: Session, project_id: int, version: ConfigVe
     return [e for e in _entries(session, project_id, _version_ids_of(version)) if e["deleted"]]
 
 
-def _latest_of(session: Session, project_id: int, config: Config) -> ConfigVersion | None:
+def get_live_config(session: Session, project_id: int, config_id: int) -> Config | None:
+    config = scoped_get(session, Config, project_id, config_id)
+    return None if config is None or config.is_deleted else config
+
+
+def validate_new_config(payload: Any) -> dict[str, Any]:
+    """Body of ``POST /backend/configs``: ``{"name", "description"?}``, unknown keys refused."""
+    if not isinstance(payload, dict) or set(payload) - {"name", "description"}:
+        raise ContextError("body must be an object with name and description")
+    return {"name": _clean_name(payload.get("name")), "description": _clean_description(payload.get("description"))}
+
+
+def create_config(session: Session, project_id: int, user_id: int | None, data: dict[str, Any]) -> Config:
+    """A config with no version yet (``current_version`` 0); the first attach writes version 1."""
+    config = new_scoped(Config, project_id, name=data["name"], description=data["description"],
+                        current_version=0, owner_user_id=user_id)
+    session.add(config)
+    session.flush()
+    return config
+
+
+def latest_config_version(session: Session, project_id: int, config: Config) -> ConfigVersion | None:
     return session.execute(scoped_select(
         ConfigVersion, project_id, ConfigVersion.config_id == config.id, ConfigVersion.version == config.current_version)
     ).scalar_one_or_none()
 
 
 def config_contexts_view(session: Session, project_id: int, config: Config) -> dict[str, Any]:
-    version = _latest_of(session, project_id, config)
+    version = latest_config_version(session, project_id, config)
     overall = [int(i) for i in (version.overall_context_version_ids if version else None) or []]
     groups = [(e.get("group"), [int(i) for i in e.get("context_version_ids") or []])
               for e in (version.group_contexts if version else None) or []]
@@ -270,7 +291,7 @@ def _current_version_ids(session: Session, project_id: int, context_ids: list[in
 def set_config_contexts(session: Session, project_id: int, user_id: int | None, config: Config,
                         data: dict[str, Any]) -> ConfigVersion:
     """Write a new config version that copies the latest one with the contexts changed."""
-    latest = _latest_of(session, project_id, config)
+    latest = latest_config_version(session, project_id, config)
     wanted = list(data.get("overall", [])) + [i for ids in data.get("groups", {}).values() for i in ids]
     current = _current_version_ids(session, project_id, wanted)
     overall = ([current[i] for i in data["overall"]] if "overall" in data

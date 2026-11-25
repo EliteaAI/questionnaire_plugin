@@ -257,6 +257,11 @@ def test_context_routes_follow_the_role_rules(app):
     cid = c.post("/backend/contexts", json=body, headers=hdr(EDITOR)).get_json()["id"]
     assert c.put(f"/backend/contexts/{cid}", json={"name": "Terms"}, headers=hdr(VIEWER)).status_code == 403
     assert c.post(f"/backend/contexts/{cid}/copy", headers=hdr(VIEWER)).status_code == 403
+    assert c.post("/backend/configs", json={"name": "Bank"}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post("/backend/configs", json={"name": "Bank"}, headers=hdr(STRANGER)).status_code == 403
+    made = c.post("/backend/configs", json={"name": "Bank"}, headers=hdr(EDITOR))
+    assert made.status_code == 201
+    assert c.get(f"/backend/configs/{made.get_json()['id']}/contexts", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.put("/backend/configs/1/contexts", json={}, headers=hdr(VIEWER)).status_code == 403
     assert c.get("/backend/configs/1/contexts", headers=hdr(STRANGER)).status_code == 403
     assert c.delete(f"/backend/contexts/{cid}", headers=hdr(EDITOR)).status_code == 403

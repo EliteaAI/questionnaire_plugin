@@ -10,6 +10,7 @@ PUT    /backend/contexts/<id>                  edit; a text change adds a versio
 POST   /backend/contexts/<id>/copy             copy as a new context
 DELETE /backend/contexts/<id>                  admin: soft delete; ?confirm=true when a config uses it
 GET    /backend/configs/<id>/contexts          overall and group contexts of the latest config version
+POST   /backend/configs                        create a config {name, description?}; version 0 until the first attach
 PUT    /backend/configs/<id>/contexts          attach {overall_context_ids?, group_contexts?}; new config version
 
 Access is decided by ``core/access.py``: members read, editors write, admins delete.
@@ -22,21 +23,16 @@ from pylon.core.tools import log, web
 
 from ..core.contexts.service import (
     ContextError, VersionConflict, config_contexts_view, contexts_used_by, context_to_dict, copy_context,
-    create_context, get_live_context, set_config_contexts, soft_delete_context, update_context, validate_config_contexts,
-    validate_context,
+    create_config, create_context, get_live_config, get_live_context, set_config_contexts, soft_delete_context,
+    update_context, validate_config_contexts, validate_context, validate_new_config,
 )
-from ..core.db.models import Config, Context
-from ..core.db.scoped import scoped_get, scoped_select
+from ..core.db.models import Context
+from ..core.db.scoped import scoped_select
 from ..core.runs.serialize import clamp_page
 from ..web.auth import current_actor
 from .api import _error, _json_body
 
 CONFLICT_MESSAGE = "changed by someone else, reload"
-
-
-def _live_config(session, project_id: int, config_id: int):
-    config = scoped_get(session, Config, project_id, config_id)
-    return None if config is None or config.is_deleted else config
 
 
 class Route:
@@ -124,11 +120,27 @@ class Route:
         log.info("project %s: context %s deleted by user %s", actor.project_id, context_id, actor.user_id)
         return {"ok": True}
 
+    @web.route("/backend/configs", methods=["POST"])
+    def api_config_create(self):
+        """A minimal config (name, description) with no version yet; contexts are attached afterwards."""
+        actor = current_actor()
+        try:
+            data = validate_new_config(_json_body())
+        except ContextError as exc:
+            return _error(400, str(exc))
+        with self.session_factory() as session:
+            config = create_config(session, actor.project_id, actor.user_id, data)
+            session.commit()
+            body = {"id": config.id, "name": config.name, "description": config.description,
+                    "current_version": config.current_version}
+        log.info("project %s: config %s created by user %s", actor.project_id, body["id"], actor.user_id)
+        return body, 201
+
     @web.route("/backend/configs/<int:config_id>/contexts", methods=["GET"])
     def api_config_contexts(self, config_id):
         actor = current_actor()
         with self.session_factory() as session:
-            config = _live_config(session, actor.project_id, config_id)
+            config = get_live_config(session, actor.project_id, config_id)
             if config is None:
                 return _error(404, "not found")
             return config_contexts_view(session, actor.project_id, config)
@@ -141,7 +153,7 @@ class Route:
         except ContextError as exc:
             return _error(400, str(exc))
         with self.session_factory() as session:
-            config = _live_config(session, actor.project_id, config_id)
+            config = get_live_config(session, actor.project_id, config_id)
             if config is None:
                 return _error(404, "not found")
             try:

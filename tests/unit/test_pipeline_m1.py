@@ -5,7 +5,9 @@ import pytest
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync
-from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunContext, StageRunner, stage_set_by_name
+from plugins.questionnaire_plugin.core.pipeline.stages import (
+    LeaseHandle, NoopStage, RunContext, StageRunner, stage_set_by_name,
+)
 from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformUnavailable
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
@@ -332,6 +334,82 @@ def test_extraction_window_does_not_retry_a_budget_refusal(monkeypatch, parallel
     with pytest.raises(BudgetExceeded):
         Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0, parallel=parallel)
     assert len(llm.calls) == 1
+
+
+# ------------------------------------------------------------ hold for question review
+
+
+def _review_run(session_factory, rows=2):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=rows)
+    srv = services(xlsx=xlsx)
+    run_id, _ = _run(session_factory, srv, xlsx, progress={"review_questions": True})
+    return run_id, srv
+
+
+def _answer_calls(srv):
+    return [c for c in srv.llm.calls if "Evidence:" in c[-1]["content"]]
+
+
+def test_review_flag_holds_the_run_after_extraction(session_factory):
+    run_id, srv = _review_run(session_factory)
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.REVIEW_PENDING and run.stage is None and run.finished_at is None
+        assert run.lease_owner is None and run.worker_credential is None
+        assert run.progress["total"] == 4 and run.progress["review_questions"] is True
+        assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 4
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0 and s.query(RunExport).count() == 0
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
+    assert messages[-1] == "questions ready for review" and "run finished" not in messages
+    assert _answer_calls(srv) == []
+
+
+def test_start_after_review_continues_at_answering_without_extracting_again(session_factory):
+    run_id, srv = _review_run(session_factory)
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        run = s.get(Run, run_id)      # what the start route writes: both fields, plus a fresh credential
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        assert s.get(Run, run_id).progress["answered"] == 4
+        assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 4
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
+    assert messages.count("stage extracting started") == 1 and "stage answering started" in messages
+
+
+def test_a_run_paused_in_extraction_holds_again_when_resumed(session_factory):
+    run_id, srv = _review_run(session_factory)
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.status, run.stage, run.pause_reason = lifecycle.EXTRACTING, "extracting", None
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        assert s.get(Run, run_id).status == lifecycle.REVIEW_PENDING
+
+
+class _CancelsDuringExtraction(NoopStage):
+    def execute(self, ctx):
+        with ctx.session_factory() as s:
+            s.get(Run, ctx.run_id).cancel_requested = True
+            s.commit()
+
+
+def test_a_cancel_asked_during_extraction_wins_over_the_hold(session_factory):
+    run_id, srv = _review_run(session_factory)
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    runner = StageRunner([_CancelsDuringExtraction("extracting", lifecycle.EXTRACTING)], session_factory)
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
+    assert runner.run(ctx) == lifecycle.CANCELLED
+    with session_factory() as s:
+        assert s.get(Run, run_id).status == lifecycle.CANCELLED
+
+
+# ------------------------------------------------------------ Word questions and skipped rows
 
 
 def _extract_document(session_factory, document, **kw):

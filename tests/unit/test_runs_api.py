@@ -51,6 +51,65 @@ def test_run_create_requires_known_sources(env):
     assert created["status"] == "draft" and created["source_ids"] == [1]
 
 
+def test_run_create_stores_the_review_flag_and_refuses_a_bad_one(env):
+    c, _fake, sf = env
+    plain = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()
+    assert "review_questions" not in plain["progress"]
+    held = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": True}, headers=hdr(EDITOR))
+    assert held.status_code == 201 and held.get_json()["progress"]["review_questions"] is True
+    with sf() as s:
+        assert s.get(Run, held.get_json()["id"]).progress == {"review_questions": True}
+    for bad in ("yes", 1, None):
+        refused = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": bad}, headers=hdr(EDITOR))
+        assert refused.status_code == 400 and "review_questions" in refused.get_json()["error"]
+
+
+def _review_pending_run(c, fake, sf):
+    rid = _started_run(c, fake)
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.status, run.stage, run.worker_credential = lifecycle.REVIEW_PENDING, None, None
+        s.commit()
+    return rid
+
+
+def test_start_from_review_pending_sets_status_and_stage_and_a_new_credential(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(VIEWER)).status_code == 403
+    without_session(c)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 401
+    with_session(c)
+    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert started.status_code == 202 and started.get_json()["status"] == "checking_config"
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.status, run.stage) == (lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG)
+        assert run.queued_at is not None and run.worker_credential and b"sess-abc-123" not in run.worker_credential
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=rid)]
+    assert "answering started after review" in messages
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 409    # no second start
+
+
+@pytest.mark.parametrize("status", [lifecycle.QUEUED, lifecycle.EXTRACTING, lifecycle.PAUSED, lifecycle.FINISHED])
+def test_start_is_refused_in_every_other_state(env, status):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        s.get(Run, rid).status = status
+        s.commit()
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and refused.get_json()["error"] == f"run is {status}"
+
+
+def test_cancel_in_review_pending_ends_the_run(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf)
+    assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["status"] == "cancelled"
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.CANCELLED
+
+
 def test_run_extra_context_accepts_20000_and_refuses_20001(env):
     c, fake, sf = env
     ok = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "extra_context": "x" * 20000}, headers=hdr(EDITOR))

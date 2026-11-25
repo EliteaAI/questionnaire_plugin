@@ -15,7 +15,8 @@ from pylon.core.tools import log, web
 
 from ..core.contexts.join import clamp_limit
 from ..core.contexts.service import (
-    AttachRefused, ContextError, config_deleted_contexts, set_question_contexts, validate_context_ids,
+    AttachRefused, ContextError, config_deleted_contexts, get_live_config, latest_config_version, set_question_contexts,
+    validate_context_ids,
 )
 from ..core.crypto import CredentialError
 from ..core.db.base import as_utc, utcnow
@@ -126,9 +127,10 @@ class Route:
         actor = current_actor()
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)
-            if run.status != lifecycle.DRAFT:
+            after_review = run.status == lifecycle.REVIEW_PENDING
+            if run.status != lifecycle.DRAFT and not after_review:
                 return _error(409, f"run is {run.status}")
-            if not run.files:
+            if not after_review and not run.files:
                 return _error(400, "add at least one file first")
             if not run.source_ids:
                 return _error(400, "pick at least one source")
@@ -136,17 +138,30 @@ class Route:
                                                     Source.is_deleted.is_(False))).scalars().all()
             if len(sources) != len(run.source_ids):
                 return _error(400, "one of the sources no longer exists")
-            if run.config_version_id is not None:
-                config_version = scoped_get(session, ConfigVersion, actor.project_id, run.config_version_id)
-                if config_deleted_contexts(session, actor.project_id, config_version):
-                    return _error(409, "a context of the config was deleted; fix the config first")
+            if not after_review:
+                # The first start pins the config version; a later config edit does not move the run.
+                if run.config_id is not None:
+                    config = get_live_config(session, actor.project_id, run.config_id)
+                    if config is None:
+                        return _error(409, "the config of this run was deleted")
+                    pinned = latest_config_version(session, actor.project_id, config)
+                    run.config_version_id = pinned.id if pinned else None
+                if run.config_version_id is not None:
+                    config_version = scoped_get(session, ConfigVersion, actor.project_id, run.config_version_id)
+                    if config_deleted_contexts(session, actor.project_id, config_version):
+                        return _error(409, "a context of the config was deleted; fix the config first")
             _capture_credential(self, actor, run)
-            run.status = lifecycle.QUEUED
+            if after_review:
+                # Both fields: the stage runner resumes at the stage named in run.stage, not at the status alone.
+                run.status = lifecycle.CHECKING_CONFIG
+                run.stage = lifecycle.CHECKING_CONFIG
+            else:
+                run.status = lifecycle.QUEUED
             run.queued_at = utcnow()
             run.started_by = actor.user_id
             run.pause_reason = None
             run.error = None
-            _event(session, actor, run, "run started")
+            _event(session, actor, run, "answering started after review" if after_review else "run started")
             session.commit()
             body = _body(session, actor, run)
         log.info("project %s: run %s started by user %s", actor.project_id, run_id, actor.user_id)
