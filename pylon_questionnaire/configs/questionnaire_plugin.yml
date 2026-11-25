@@ -2,6 +2,7 @@
 # Defaults for everything not listed here live in plugins/questionnaire_plugin/config.yml.
 service_location_url: ${APP_URL}
 platform_api_url: ${PLATFORM_API_URL}
+platform_tls_verify: ${QUESTIONNAIRE_PLATFORM_TLS_VERIFY}
 
 ai_run_platform_url: ${AI_RUN_PLATFORM_URL}
 ai_run_platform_token: ${AI_RUN_PLATFORM_TOKEN}
@@ -9,3 +10,8 @@ ai_run_platform_token: ${AI_RUN_PLATFORM_TOKEN}
 database_url: ${QUESTIONNAIRE_DATABASE_URL}
 ui_host_shared_secret: ${UI_HOST_SHARED_SECRET}
 credential_key: ${QUESTIONNAIRE_CREDENTIAL_KEY}
+
+roles_cache_seconds: ${QUESTIONNAIRE_ROLES_CACHE_SECONDS}
+installation_max_runs: ${QUESTIONNAIRE_INSTALLATION_MAX_RUNS}
+lease_seconds: ${QUESTIONNAIRE_LEASE_SECONDS}
+heartbeat_seconds: ${QUESTIONNAIRE_HEARTBEAT_SECONDS}
