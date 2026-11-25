@@ -89,15 +89,17 @@ def _format_number(value: int, fmt: str) -> str:
 
 
 class _Numbering:
-    """The list labels of one document, computed in document order with counters per ``numId``.
+    """The list labels of one document, computed in document order with counters per abstract list.
 
-    A list that Word restarts through a second ``numId`` with a start override restarts here too;
-    two ``numId`` values on one abstract list do not share a counter (to confirm on real files)."""
+    Word shares one counter between every ``numId`` that points to the same ``abstractNum``. A
+    ``startOverride`` on a ``numId`` restarts its level (and clears the deeper levels) at the first
+    paragraph that uses that level of that ``numId``."""
 
     def __init__(self, document) -> None:
         self._abstract: dict[str, dict[int, _Level]] = {}
         self._nums: dict[str, tuple[str, dict[int, int]]] = {}
-        self._counters: dict[str, dict[int, int]] = {}
+        self._counters: dict[str, dict[int, int]] = {}      # abstractNumId -> level -> count
+        self._used: set[tuple[str, int]] = set()            # (numId, level) that a paragraph used already
         try:
             part = document.part.part_related_by(RT.NUMBERING)
         except KeyError:
@@ -142,8 +144,15 @@ class _Numbering:
         level = levels.get(ilvl)
         if level is None:
             return ""
-        counters = self._counters.setdefault(num_id, {})
-        counters[ilvl] = counters[ilvl] + 1 if ilvl in counters else overrides.get(ilvl, level.start)
+        counters = self._counters.setdefault(abstract_id, {})
+        first_use = (num_id, ilvl) not in self._used
+        self._used.add((num_id, ilvl))
+        if first_use and ilvl in overrides:
+            counters[ilvl] = overrides[ilvl]
+        elif ilvl in counters:
+            counters[ilvl] += 1
+        else:
+            counters[ilvl] = level.start
         for deeper in [k for k in counters if k > ilvl]:
             del counters[deeper]
         if level.fmt in ("bullet", "none") or not level.text:
@@ -206,6 +215,7 @@ def _cell_text(cell, numbering: _Numbering) -> str:
 def _table_part(table: Table, number: int, headings: tuple[str, ...], heading_rows: tuple[int, ...],
                 numbering: _Numbering) -> SheetBlocks:
     part = SheetBlocks(sheet=f"Table {number}", kind="document")
+    texts: dict[Any, str] = {}                      # one text per cell element: building it again would advance the list counters
     for row_no, row in enumerate(table.rows, 1):
         if row_no > MAX_ROWS_PER_SHEET:
             break
@@ -215,7 +225,9 @@ def _table_part(table: Table, number: int, headings: tuple[str, ...], heading_ro
             if cell._tc in seen:                    # python-docx repeats a merged cell for each grid column
                 continue
             seen.add(cell._tc)
-            text = _cell_text(cell, numbering)
+            if cell._tc not in texts:               # a vertical merge repeats the top cell in each continuation row
+                texts[cell._tc] = _cell_text(cell, numbering)
+            text = texts[cell._tc]
             if text:
                 cells[get_column_letter(index + 1)] = text
         if row_no == 1:
@@ -262,7 +274,6 @@ def load_document_blocks(data: bytes) -> list[SheetBlocks]:
             headings = [h for h in headings if h[0] < level] + [(level, text, ordinal)]
         if level is not None and not number:
             text_part.skipped.append(skipped_entry(ordinal, text, "heading"))
-            text_part.skipped_rows += 1
             continue
         text_part.blocks.append(RowBlock(
             sheet=TEXT_PART, row=ordinal, cells={"A": number, "B": body} if number else {"B": body},

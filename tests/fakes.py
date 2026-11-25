@@ -44,25 +44,35 @@ def sample_questionnaire_workbook(rows_per_sheet: int = 5, sheets=("Vendor", "Si
     return buf.getvalue()
 
 
-def add_numbering(document, num_id: int, levels: tuple[tuple[str, str], ...], style_id: str | None = None) -> None:
-    """Add one list definition (``numId`` = abstract list id) to the numbering part of a Word document.
+def add_numbering(document, num_id: int, levels: tuple[tuple[str, str], ...], style_id: str | None = None,
+                  abstract_id: int | None = None, start_overrides: dict[int, int] | None = None) -> None:
+    """Add one list definition to the numbering part of a Word document.
 
-    ``levels`` holds (numFmt, lvlText) per level; ``style_id`` ties level 0 to a paragraph style."""
+    ``numId`` and the abstract list id are both ``num_id`` unless ``abstract_id`` points the ``numId`` at
+    another abstract list; an abstract list that exists already is reused, so two ``numId`` values can
+    share one. ``levels`` holds (numFmt, lvlText) per level and ``style_id`` ties level 0 to a paragraph
+    style (both ignored for an abstract list that exists). ``start_overrides`` maps a level to its
+    ``startOverride`` on this ``numId``."""
     root = document.part.numbering_part.element
-    lvls = "".join(
-        f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
-        + (f'<w:pStyle w:val="{style_id}"/>' if style_id and i == 0 else "")
-        + f'<w:lvlText w:val="{text}"/></w:lvl>'
-        for i, (fmt, text) in enumerate(levels))
-    abstract = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{num_id}">'
-                         f'<w:multiLevelType w:val="multilevel"/>{lvls}</w:abstractNum>')
-    num = parse_xml(f'<w:num {nsdecls("w")} w:numId="{num_id}"><w:abstractNumId w:val="{num_id}"/></w:num>')
-    first_num = root.find(qn("w:num"))
-    if first_num is None:
-        root.append(abstract)
-    else:
-        first_num.addprevious(abstract)              # the schema lists every abstractNum before the first num
-    root.append(num)
+    abstract_id = num_id if abstract_id is None else abstract_id
+    known = {a.get(qn("w:abstractNumId")) for a in root.findall(qn("w:abstractNum"))}
+    if str(abstract_id) not in known:
+        lvls = "".join(
+            f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+            + (f'<w:pStyle w:val="{style_id}"/>' if style_id and i == 0 else "")
+            + f'<w:lvlText w:val="{text}"/></w:lvl>'
+            for i, (fmt, text) in enumerate(levels))
+        abstract = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{abstract_id}">'
+                             f'<w:multiLevelType w:val="multilevel"/>{lvls}</w:abstractNum>')
+        first_num = root.find(qn("w:num"))
+        if first_num is None:
+            root.append(abstract)
+        else:
+            first_num.addprevious(abstract)          # the schema lists every abstractNum before the first num
+    overrides = "".join(f'<w:lvlOverride w:ilvl="{ilvl}"><w:startOverride w:val="{value}"/></w:lvlOverride>'
+                        for ilvl, value in (start_overrides or {}).items())
+    root.append(parse_xml(f'<w:num {nsdecls("w")} w:numId="{num_id}"><w:abstractNumId w:val="{abstract_id}"/>'
+                          f'{overrides}</w:num>'))
 
 
 def number_paragraph(paragraph, num_id: int, ilvl: int = 0):

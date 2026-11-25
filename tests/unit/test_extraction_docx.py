@@ -134,7 +134,7 @@ def test_title_and_headings_are_headings_in_force_and_skipped_not_blocks():
     assert [(e["row"], e["text"], e["reason"]) for e in text.skipped] == [
         (1, "Questionnaire", "heading"), (2, "Governance", "heading"), (4, "Reviews", "heading"), (7, "Risk", "heading"),
     ]
-    assert text.skipped_rows == 4
+    assert len(text.skipped) == 4
     assert [(b.row, b.heading) for b in text.blocks] == [
         (3, "Questionnaire > Governance"), (5, "Questionnaire > Governance > Reviews"),
         (6, "Questionnaire > Governance > Reviews"), (8, "Questionnaire > Risk"),
@@ -213,7 +213,7 @@ def test_workbook_loader_lists_heading_rows_as_skipped():
     assert sheet.kind == "sheet"
     assert [(e["row"], e["reason"]) for e in sheet.skipped] == [(2, "heading"), (3, "heading")]
     assert sheet.skipped[0]["text"] == "1. Vendor section"
-    assert sheet.skipped_rows == len(sheet.skipped)
+    assert len(sheet.skipped) == 2
 
 
 def test_numbered_heading_is_a_block_and_the_heading_in_force_for_the_lines_below():
@@ -231,7 +231,7 @@ def test_numbered_heading_is_a_block_and_the_heading_in_force_for_the_lines_belo
         (1, {"A": "1.", "B": "Security"}, ""), (2, {"B": "Is data encrypted?"}, "Security"),
         (3, {"A": "2.", "B": "Backup"}, "Security"), (4, {"B": "Is data backed up?"}, "Backup"),
     ]
-    assert text.skipped_rows == 0
+    assert len(text.skipped) == 0
     assert _part(parts, "Table 1").blocks[0].heading == "Backup"
 
 
@@ -252,11 +252,48 @@ def test_typed_number_of_a_list_item_is_kept(typed, number):
 
 
 @pytest.mark.parametrize("value, expected", [
-    ("4", True), ("4.1", True), ("1.", True), ("T-2", True), ("Q12)", True), ("(a)", True), ("a)", True), ("[12]", True),
+    ("4", True), ("2024", True), ("4.1", True), ("1.", True), ("T-2", True), ("Q12)", True), ("(a)", True), ("a)", True), ("[12]", True),
     ("Security", False), ("Yes", False), ("No", False), ("N/A", False), ("Do you have a policy?", False), ("", False),
 ])
 def test_is_number_label_accepts_numbers_and_labels_only(value, expected):
     assert is_number_label(value) is expected
+
+
+def test_vertically_merged_numbered_cell_does_not_advance_the_list_counter():
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."),))
+    table = doc.add_table(rows=3, cols=2)
+    merged = table.cell(0, 0).merge(table.cell(2, 0))
+    merged.text = "Policy"
+    number_paragraph(merged.paragraphs[0], 90)
+    for row, text in enumerate(("one", "two", "three")):
+        table.cell(row, 1).text = text
+    number_paragraph(doc.add_paragraph("After the table"), 90)
+    parts = load_document_blocks(_bytes(doc))
+    assert _cells(_part(parts, "Table 1")) == [
+        (1, {"A": "1. Policy", "B": "one"}), (2, {"A": "1. Policy", "B": "two"}), (3, {"A": "1. Policy", "B": "three"}),
+    ]
+    assert _part(parts, "Text").blocks[0].cells == {"A": "2.", "B": "After the table"}
+
+
+def test_two_num_ids_on_one_abstract_list_continue_the_count():
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."),))
+    add_numbering(doc, 92, (("decimal", "%1."),), abstract_id=90)
+    for text, num_id in (("a", 90), ("b", 90), ("c", 92), ("d", 90)):
+        number_paragraph(doc.add_paragraph(text), num_id)
+    text = _part(load_document_blocks(_bytes(doc)), "Text")
+    assert [b.cells["A"] for b in text.blocks] == ["1.", "2.", "3.", "4."]
+
+
+def test_start_override_on_a_second_num_id_restarts_the_count():
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."), ("decimal", "%1.%2.")))
+    add_numbering(doc, 92, (("decimal", "%1."), ("decimal", "%1.%2.")), abstract_id=90, start_overrides={0: 1})
+    for text, num_id, ilvl in (("a", 90, 0), ("b", 90, 0), ("b1", 90, 1), ("c", 92, 0), ("c1", 92, 1), ("d", 90, 0)):
+        number_paragraph(doc.add_paragraph(text), num_id, ilvl)
+    text = _part(load_document_blocks(_bytes(doc)), "Text")
+    assert [b.cells["A"] for b in text.blocks] == ["1.", "2.", "2.1.", "1.", "1.1.", "2."]
 
 
 def test_wide_row_with_merged_cells_keeps_each_cell_once():
