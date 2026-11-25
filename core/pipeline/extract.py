@@ -1,15 +1,18 @@
-"""Extraction stage (PLAN.md §5.2, M1: Excel). Per file: download from the run bucket,
+"""Extraction stage (PLAN.md §5.2: Excel and Word). Per file: download from the run bucket,
 load row blocks, extract questions window by window, insert ``run_question`` rows in one
 transaction and record the file as done, so a resumed run never extracts a file twice."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import PurePath
 
 from ..db.models import Run, RunQuestion
 from ..db.scoped import new_scoped, scoped_query
+from ..extraction.docx import load_document_blocks
 from ..extraction.questions import (
-    ExtractionStats, assign_numbers, detect_language, extract_sheet, harmonise_number_column, mark_exact_duplicates,
+    MAX_SKIPPED, ExtractionStats, add_skipped, assign_numbers, detect_language, extract_sheet, harmonise_number_column,
+    mark_exact_duplicates,
 )
 from ..extraction.xlsx import load_sheet_blocks
 from ..files import UnsafeWorkbook
@@ -18,7 +21,8 @@ from ..runs.leasing import fenced_update
 from .runtime import runs_bucket
 from .stages import RunContext
 
-SUPPORTED_EXTENSIONS = (".xlsx",)
+LOADERS = {".xlsx": load_sheet_blocks, ".docx": load_document_blocks}
+SUPPORTED_EXTENSIONS = tuple(LOADERS)
 
 
 class ExtractionFailed(RuntimeError):
@@ -54,13 +58,14 @@ class ExtractStage:
                     continue
                 ctx.check()
                 if not name.lower().endswith(SUPPORTED_EXTENSIONS):
-                    raise ExtractionFailed(f"{name}: only Excel files are supported in this milestone")
+                    raise ExtractionFailed(f"{name}: only Excel (.xlsx) and Word (.docx) files are supported")
                 data = clients.platform.download_artifact(ctx.project_id, bucket, file.get("key") or f"runs/{ctx.run_id}/input/{name}")
                 stats = ExtractionStats()
                 questions = []
                 harmonised = 0
-                for sheet in load_sheet_blocks(data):
+                for sheet in LOADERS[PurePath(name.lower()).suffix](data):
                     if not sheet.blocks:
+                        add_skipped(stats, name, sheet, sheet.skipped)       # a part of headings only still reports them
                         continue
                     sheet_questions = extract_sheet(
                         clients.llm, prompt, name, sheet, model=model,
@@ -76,8 +81,8 @@ class ExtractStage:
                 assign_numbers(questions)
                 duplicates = mark_exact_duplicates(questions)
                 self._persist(ctx, name, questions, stats, duplicates, state, done)
-                ctx.event(f"{name}: {len(questions)} questions extracted ({stats.rows_skipped} header rows skipped, "
-                          f"{duplicates} exact duplicates, {harmonised} numbers taken from the sheet's id column)",
+                ctx.event(f"{name}: {len(questions)} questions extracted ({stats.skipped_total} rows skipped as headings "
+                          f"or non-questions, {duplicates} exact duplicates, {harmonised} numbers taken from the sheet's id column)",
                           model_calls=stats.model_calls,
                           tokens_in=stats.tokens_in, tokens_out=stats.tokens_out)
             self._finish(ctx, clients, model, state)
@@ -104,6 +109,8 @@ class ExtractStage:
                         row.duplicate_of_id = first.id
             done.append(name)
             state["files_done"] = done
+            state["skipped"] = [*(state.get("skipped") or []), *stats.skipped][:MAX_SKIPPED]
+            state["skipped_total"] = int(state.get("skipped_total", 0)) + stats.skipped_total
             state["questions"] = start + len(questions)
             state["windows"] = int(state.get("windows", 0)) + stats.windows
             state["model_calls"] = int(state.get("model_calls", 0)) + stats.model_calls
