@@ -9,11 +9,15 @@ from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, stage_set_by_name,
 )
 from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformUnavailable
+from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
+from plugins.questionnaire_plugin.core.settings import Settings
+from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
 from plugins.questionnaire_plugin.tests.fakes import (
     SAMPLE_DOCUMENT_QUESTIONS, sample_questionnaire_document, sample_questionnaire_workbook, services,
 )
+from plugins.questionnaire_plugin.tests.unit.test_api_authz import EDITOR, P1, SECRET, hdr
 
 P = 1
 
@@ -524,3 +528,48 @@ def test_table_cell_that_does_not_look_like_a_number_is_left_to_the_model():
 def test_language_code_pattern_is_public_and_matches_detection_codes():
     from plugins.questionnaire_plugin.core.extraction.questions import LANG_CODE_RE
     assert [bool(LANG_CODE_RE.match(code)) for code in ("en", "fil", "e", "english", "e1")] == [True, True, False, False, False]
+
+
+def _clone_of_finished_run(session_factory, sqlite_url, srv):
+    """Run 1 is a finished run; the clone route makes run 2 from it and the test queues that clone for the worker."""
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2)
+    run_id, _ = _run(session_factory, srv, xlsx)
+    with session_factory() as s:
+        original = s.get(Run, run_id)
+        original.status, original.worker_credential, original.queued_at = lifecycle.FINISHED, None, original.created_at
+        s.commit()
+    roles = StaticRoleResolver({(P1, EDITOR): ["editor"]})
+    settings = Settings(database_url=sqlite_url, ui_host_shared_secret=SECRET, platform_api_url="http://platform")
+    app, _module = make_plugin_app(session_factory, settings, roles, platform=srv.platform)
+    created = app.test_client().post(f"/backend/runs/{run_id}/clone", headers=hdr(EDITOR))
+    assert created.status_code == 201, created.get_json()
+    clone_id = created.get_json()["id"]
+    with session_factory() as s:
+        clone = s.get(Run, clone_id)
+        clone.status, clone.worker_credential = lifecycle.QUEUED, b"fake"
+        s.commit()
+    return run_id, clone_id
+
+
+def test_clone_extracts_the_input_files_of_the_original(session_factory, sqlite_url):
+    srv = services(xlsx=sample_questionnaire_workbook(rows_per_sheet=2))     # stored under runs/1/input/
+    run_id, clone_id = _clone_of_finished_run(session_factory, sqlite_url, srv)
+    assert clone_id != run_id
+    assert _drive(session_factory, clone_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        clone = s.get(Run, clone_id)
+        assert clone.progress["total"] == 4 and clone.progress["answered"] == 4
+        assert clone.files[0]["key"] == f"runs/{run_id}/input/questionnaire.xlsx"
+        assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 0
+
+
+@pytest.mark.parametrize("relation,expected", [("clone", "model-a"), (None, "live-model")], ids=["clone", "plain_run"])
+def test_answering_uses_the_copied_model_settings_only_for_a_clone(session_factory, relation, expected):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2)
+    srv = services(xlsx=xlsx)
+    srv.overrides["model.answering"] = "live-model"
+    run_id, _ = _run(session_factory, srv, xlsx, relation=relation, settings_snapshot={"model.answering": "model-a"})
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        assert s.get(Run, run_id).settings_snapshot["model.answering"] == expected
+        assert {a.model for a in s.query(RunAnswer).filter_by(run_id=run_id)} == {expected}

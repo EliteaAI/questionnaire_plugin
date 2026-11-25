@@ -248,6 +248,28 @@ def test_m1_lists_are_scoped_for_the_foreign_admin(m1):
     assert client.get("/backend/evaluations", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []
 
 
+def test_clone_route_follows_the_role_rules(app, session_factory):
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.db.models import Source
+    with session_factory() as s:
+        s.add(Source(project_id=P1, name="Lib", type="uploaded_files", scope={}, status="ok"))
+        s.flush()
+        run = Run(project_id=P1, name="done", status="finished", source_ids=[1], queued_at=utcnow(),
+                  files=[{"name": "a.xlsx", "size": 1, "key": "runs/1/input/a.xlsx"}])
+        s.add(run)
+        s.commit()
+        run_id = run.id
+    c = app.test_client()
+    path = f"/backend/runs/{run_id}/clone"
+    assert c.post(path).status_code == 403
+    assert c.post(path, headers=hdr(STRANGER)).status_code == 403
+    assert c.post(path, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(path, headers=hdr(ADMIN, project=P2)).status_code == 404
+    editor = c.post(path, headers=hdr(EDITOR))
+    assert editor.status_code == 201 and editor.get_json()["relation"] == "clone"
+    assert c.post(path, headers=hdr(ADMIN)).status_code == 201
+
+
 def test_context_routes_follow_the_role_rules(app):
     c = app.test_client()
     body = {"name": "Glossary", "text": "Acme means Acme Corp."}

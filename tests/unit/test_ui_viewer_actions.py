@@ -55,6 +55,28 @@ def test_start_answering_after_review_is_for_editors_only_and_polling_stops_ther
     assert "'review_pending'" not in ui_source("lib/runs.js").split("LIVE_STATUSES")[1].splitlines()[0]
 
 
+def test_clone_button_is_for_editors_on_settled_runs_and_shows_the_source_run():
+    source = ui_source("pages/RunPage.jsx")
+    runs = ui_source("lib/runs.js")
+    assert "export const CLONABLE_STATUSES = ['finished', 'failed', 'cancelled', 'review_pending']" in runs
+    button = re.search(r"\{me\.can_edit && CLONABLE_STATUSES\.includes\(run\.status\) && \((.*?)\)\}", source, re.DOTALL)
+    assert button, "the clone button is not behind can_edit and the settled statuses"
+    assert "onClick={cloneRun}" in button.group(1) and ">Clone run<" in button.group(1)
+    assert source.count("Clone run") == 1
+    assert "apiPost(`/runs/${id}/clone`)" in source and "window.location.hash = `runs/${copy.id}`" in source
+    link = re.search(r"\{run\.relation === 'clone' && run\.parent_run_id && \((.*?)\)\}", source, re.DOTALL)
+    assert link and "href={`#runs/${run.parent_run_id}`}" in link.group(1) and "Cloned from #{run.parent_run_id}" in link.group(1)
+
+
+def test_a_draft_with_files_has_a_start_run_button_for_editors_only():
+    source = ui_source("pages/RunPage.jsx")
+    draft = re.search(r"\{run\.status === 'draft' && \((.*?)\n        \)\}", source, re.DOTALL)
+    assert draft, "no notice for a draft run"
+    assert re.search(r"action=\{me\.can_edit && run\.files_count > 0 \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start run</Button> : null\}",
+                     draft.group(1))
+    assert "Files are still being added." in draft.group(1) and source.count("Start run") == 1
+
+
 def test_new_run_review_checkbox_is_off_by_default_and_sent_only_when_ticked():
     source = ui_source("pages/NewRunPage.jsx")
     assert "const [review, setReview] = useState(false)" in source

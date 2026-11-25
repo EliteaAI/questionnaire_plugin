@@ -1,6 +1,8 @@
 // Run statuses the UI groups on (see core/runs/lifecycle.py).
 export const LIVE_STATUSES = ['created', 'queued', 'syncing', 'extracting', 'checking_config', 'answering', 'checking', 'translating', 'exporting']
 export const SETTLED_STATUSES = ['finished', 'failed', 'cancelled', 'paused', 'review_pending']
+// The server clones a run only in these states (CLONABLE in core/runs/lifecycle.py).
+export const CLONABLE_STATUSES = ['finished', 'failed', 'cancelled', 'review_pending']
 
 // Statuses in which the run has no detected language yet or the detection may still overwrite the choice
 // (LANGUAGE_LOCKED_STATUSES in routes/runs.py). The server answers 409 there.

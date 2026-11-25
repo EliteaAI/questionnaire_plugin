@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Alert, Box, Button, CircularProgress, Paper, Typography } from '@mui/material'
+import { Alert, Box, Button, CircularProgress, Link, Paper, Typography } from '@mui/material'
+import ContentCopyOutlined from '@mui/icons-material/ContentCopyOutlined'
 import FileDownloadOutlined from '@mui/icons-material/FileDownloadOutlined'
 import PageHeader from '../components/PageHeader.jsx'
 import StatusChip from '../components/StatusChip.jsx'
@@ -12,7 +13,9 @@ import SkippedRows from '../components/SkippedRows.jsx'
 import LanguagePicker from '../components/LanguagePicker.jsx'
 import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatDuration, formatLanguage } from '../lib/format.js'
-import { LIVE_STATUSES, SETTLED_STATUSES, canChangeLanguage, latestExport, runStep, startDownload } from '../lib/runs.js'
+import {
+  CLONABLE_STATUSES, LIVE_STATUSES, SETTLED_STATUSES, canChangeLanguage, latestExport, runStep, startDownload,
+} from '../lib/runs.js'
 
 const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
@@ -60,6 +63,18 @@ export default function RunPage({ id, me }) {
       setActionError(error.message)
     }
     setBusy(false)
+  }
+
+  async function cloneRun() {
+    setBusy(true)
+    setActionError(null)
+    try {
+      const copy = await apiPost(`/runs/${id}/clone`)
+      window.location.hash = `runs/${copy.id}`
+    } catch (error) {
+      setActionError(error.message)
+      setBusy(false)
+    }
   }
 
   async function exportExcel() {
@@ -123,7 +138,24 @@ export default function RunPage({ id, me }) {
       <Stepper active={runStep(run)} />
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
         {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)}>{actionError}</Alert>}
-        {run.status === 'draft' && <Alert severity="info" variant="outlined">This run has not started yet. Files are still being added.</Alert>}
+        {run.relation === 'clone' && run.parent_run_id && (
+          <Typography color="text.secondary">
+            <Link href={`#runs/${run.parent_run_id}`}>Cloned from #{run.parent_run_id}</Link>
+          </Typography>
+        )}
+        {me.can_edit && CLONABLE_STATUSES.includes(run.status) && (
+          <Box>
+            <Button variant="outlined" size="small" startIcon={<ContentCopyOutlined />} disabled={busy} onClick={cloneRun}>Clone run</Button>
+          </Box>
+        )}
+        {run.status === 'draft' && (
+          <Alert
+            severity="info" variant="outlined"
+            action={me.can_edit && run.files_count > 0 ? <Button color="inherit" size="small" disabled={busy} onClick={() => act('start')}>Start run</Button> : null}
+          >
+            {run.files_count > 0 ? 'This run has not started yet. Check it, then start it.' : 'This run has not started yet. Files are still being added.'}
+          </Alert>
+        )}
         {run.status === 'review_pending' && (
           <Alert
             severity="info" variant="outlined"

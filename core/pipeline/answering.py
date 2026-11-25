@@ -52,7 +52,7 @@ class AnsweringStage:
     def execute(self, ctx: RunContext) -> None:
         with ctx.session_factory() as session:
             run = session.get(Run, ctx.run_id)
-            settings = ctx.services.settings(session, ctx.project_id)
+            settings = self._settings_of(run, ctx.services.settings(session, ctx.project_id))
             sources = dict(run.sources_snapshot or {})
             language = run.language or "en"
             pending_ids = [row.id for row in self._pending(session, ctx)]
@@ -91,6 +91,15 @@ class AnsweringStage:
             clients.close()
 
     # ------------------------------------------------------------- helpers
+
+    @staticmethod
+    def _settings_of(run: Run, live: dict[str, Any]) -> dict[str, Any]:
+        """The live settings; a clone lays the model settings of its original over them (a resume of any other run reads live)."""
+        if run.relation != lifecycle.CLONE_RELATION:
+            return live
+        copied = {key: value for key, value in (run.settings_snapshot or {}).items()
+                  if key in lifecycle.CLONED_SETTING_KEYS and value is not None}
+        return {**live, **copied}
 
     @staticmethod
     def _context_snapshot(ctx: RunContext, limit: int) -> dict[str, Any]:
