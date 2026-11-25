@@ -52,7 +52,7 @@ No service publishes a host port. The platform reaches the app through its `ui_h
    has special characters, URL-encode it in the URL.
 4. Give the Pylon user (`33:33`) write access to the data folder:
    ```
-   chown -R 33:33 pylon_questionnaire
+   sudo chown -R 33:33 pylon_questionnaire
    ```
 5. Build the UI bundle. The plugin repository has no pipeline that builds it, so do this on the host:
    ```
@@ -137,7 +137,8 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 
 ### Update
 
-1. `git -C pylon_questionnaire/plugins/questionnaire_plugin pull`
+1. `sudo -u '#33' git -C pylon_questionnaire/plugins/questionnaire_plugin pull`
+   The folder belongs to uid 33 (step 4), and Git refuses to work in a folder of another user.
 2. Build the UI bundle again (step 5) and start with `docker compose up -d --build`.
 3. `docker compose restart pylon_questionnaire`. The API does not reload the plugin code by itself.
 
