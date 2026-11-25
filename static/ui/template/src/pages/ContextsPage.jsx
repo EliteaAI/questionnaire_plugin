@@ -28,7 +28,7 @@ function ContextForm({ context, onSaved, onCancel }) {
     event.preventDefault()
     setBusy(true)
     setError(null)
-    const body = { name: name.trim(), description: description.trim() || undefined, tags: toTags(tags), text }
+    const body = { name: name.trim(), description: description.trim() || null, tags: toTags(tags), text }
     try {
       const saved = context ? await apiPut(`/contexts/${context.id}`, body) : await apiPost('/contexts', body)
       onSaved(saved)
