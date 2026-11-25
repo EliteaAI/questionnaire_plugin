@@ -6,6 +6,7 @@ import zipfile
 import pytest
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
+from docx.oxml.ns import qn
 
 from plugins.questionnaire_plugin.core.extraction.docx import is_number_label, load_document_blocks, split_typed_number
 from plugins.questionnaire_plugin.core.extraction.xlsx import load_sheet_blocks
@@ -216,23 +217,24 @@ def test_workbook_loader_lists_heading_rows_as_skipped():
     assert len(sheet.skipped) == 2
 
 
-def test_numbered_heading_is_a_block_and_the_heading_in_force_for_the_lines_below():
+def test_numbered_heading_is_a_block_and_not_the_heading_for_the_lines_below():
     doc = Document()
     add_numbering(doc, 90, (("decimal", "%1."),))
-    number_paragraph(doc.add_paragraph("Security", style="Heading 1"), 90)
-    doc.add_paragraph("Is data encrypted?")
-    number_paragraph(doc.add_paragraph("Backup", style="Heading 1"), 90)
+    doc.add_paragraph("Governance", style="Heading 1")
+    doc.add_paragraph("3. Is data encrypted?", style="Heading 2")
     doc.add_paragraph("Is data backed up?")
+    number_paragraph(doc.add_paragraph("Is data tested?", style="Heading 1"), 90)
+    doc.add_paragraph("Is data deleted?")
     table = doc.add_table(rows=1, cols=2)
     table.cell(0, 0).text, table.cell(0, 1).text = "T-1", "Is it tested?"
     parts = load_document_blocks(_bytes(doc))
     text = _part(parts, "Text")
     assert [(b.row, b.cells, b.heading) for b in text.blocks] == [
-        (1, {"A": "1.", "B": "Security"}, ""), (2, {"B": "Is data encrypted?"}, "Security"),
-        (3, {"A": "2.", "B": "Backup"}, "Security"), (4, {"B": "Is data backed up?"}, "Backup"),
+        (2, {"A": "3.", "B": "Is data encrypted?"}, "Governance"), (3, {"B": "Is data backed up?"}, "Governance"),
+        (4, {"A": "1.", "B": "Is data tested?"}, "Governance"), (5, {"B": "Is data deleted?"}, "Governance"),
     ]
-    assert len(text.skipped) == 0
-    assert _part(parts, "Table 1").blocks[0].heading == "Backup"
+    assert [e["text"] for e in text.skipped] == ["Governance"]
+    assert _part(parts, "Table 1").blocks[0].heading == "Governance"
 
 
 @pytest.mark.parametrize("typed", [
@@ -303,3 +305,101 @@ def test_wide_row_with_merged_cells_keeps_each_cell_once():
         table.cell(0, index).merge(table.cell(0, index + 1)).text = f"cell {index}"
     part = _part(load_document_blocks(_bytes(doc)), "Table 1")
     assert len(part.blocks[0].cells) == 20 and part.blocks[0].cells["A"] == "cell 0"
+
+
+def _set_level_value(doc, tag: str, value: int) -> None:
+    """Set the value of every ``w:start`` (or ``w:lvlText``) element of the numbering part."""
+    for element in doc.part.numbering_part.element.iter(qn(tag)):
+        element.set(qn("w:val"), str(value))
+
+
+@pytest.mark.parametrize("start", [5_000_000, 999_999_999_999_999], ids=["large", "extreme"])
+@pytest.mark.parametrize("fmt", ["lowerRoman", "upperRoman", "lowerLetter", "upperLetter"])
+def test_huge_list_start_gives_a_bounded_label(fmt, start):
+    doc = Document()
+    add_numbering(doc, 90, ((fmt, "%1."),))
+    _set_level_value(doc, "w:start", start)
+    for text in ("one", "two"):
+        number_paragraph(doc.add_paragraph(text), 90)
+    labels = [b.cells["A"] for b in _part(load_document_blocks(_bytes(doc)), "Text").blocks]
+    assert len(labels) == 2 and all(0 < len(label) <= 64 for label in labels)
+
+
+@pytest.mark.parametrize("fmt", ["lowerRoman", "lowerLetter"])
+def test_huge_start_override_gives_a_bounded_label(fmt):
+    doc = Document()
+    add_numbering(doc, 90, ((fmt, "%1."),))
+    add_numbering(doc, 92, ((fmt, "%1."),), abstract_id=90, start_overrides={0: 5_000_000})
+    number_paragraph(doc.add_paragraph("one"), 92)
+    label = _part(load_document_blocks(_bytes(doc)), "Text").blocks[0].cells["A"]
+    assert 0 < len(label) <= 64
+
+
+def test_negative_list_start_is_clamped_to_zero():
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."),))
+    _set_level_value(doc, "w:start", -7)
+    number_paragraph(doc.add_paragraph("one"), 90)
+    assert _part(load_document_blocks(_bytes(doc)), "Text").blocks[0].cells["A"] == "0."
+
+
+@pytest.mark.parametrize("template", ["x" * 500 + "%1", "%1" * 500], ids=["long-text", "repeated-placeholder"])
+def test_long_level_text_is_cut(template):
+    doc = Document()
+    add_numbering(doc, 90, (("lowerLetter", "%1."),))
+    _set_level_value(doc, "w:start", 5_000)
+    for lvl_text in doc.part.numbering_part.element.iter(qn("w:lvlText")):
+        lvl_text.set(qn("w:val"), template)
+    number_paragraph(doc.add_paragraph("one"), 90)
+    label = _part(load_document_blocks(_bytes(doc)), "Text").blocks[0].cells["A"]
+    assert 0 < len(label) <= 64
+
+
+def _table_doc_with_span(span: int):
+    doc = Document()
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text, table.cell(0, 1).text = "T-1", "Is data encrypted?"
+    table.cell(0, 0)._tc.get_or_add_tcPr().get_or_add_gridSpan().val = span      # set last: reading cells would expand it
+    return doc
+
+
+@pytest.mark.parametrize("span", [65, 2_000_000_000], ids=["above-limit", "extreme"])
+def test_wide_grid_span_is_refused_with_the_zip_guard_error(span):
+    with pytest.raises(UnsafeWorkbook, match="Word document has a table cell that spans too many columns"):
+        load_document_blocks(_bytes(_table_doc_with_span(span)))
+
+
+@pytest.mark.parametrize("span", [2, 3, 64])
+def test_normal_grid_span_still_loads(span):
+    part = _part(load_document_blocks(_bytes(_table_doc_with_span(span))), "Table 1")
+    assert part.blocks[0].cells["A"] == "T-1"
+
+
+def test_table_cell_joins_several_numbered_paragraphs_with_a_new_line():
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."),))
+    table = doc.add_table(rows=1, cols=2)
+    first = table.cell(0, 0)
+    first.paragraphs[0].text = "a"
+    first.add_paragraph("b")
+    for paragraph in first.paragraphs:
+        number_paragraph(paragraph, 90)
+    table.cell(0, 1).text = "Is data encrypted?"
+    part = _part(load_document_blocks(_bytes(doc)), "Table 1")
+    assert part.blocks[0].cells == {"A": "1. a\n2. b", "B": "Is data encrypted?"}
+
+
+def test_sheet_and_row_limits_cut_the_document(monkeypatch):
+    monkeypatch.setattr("plugins.questionnaire_plugin.core.extraction.docx.MAX_SHEETS", 2)
+    monkeypatch.setattr("plugins.questionnaire_plugin.core.extraction.docx.MAX_ROWS_PER_SHEET", 3)
+    doc = Document()
+    for index in range(5):
+        doc.add_paragraph(f"line {index}")
+    for _ in range(3):
+        table = doc.add_table(rows=5, cols=1)
+        for row in table.rows:
+            row.cells[0].text = "cell"
+    parts = load_document_blocks(_bytes(doc))
+    assert [p.sheet for p in parts] == ["Text", "Table 1", "Table 2"]
+    assert [b.row for b in _part(parts, "Text").blocks] == [1, 2, 3]
+    assert [b.row for b in _part(parts, "Table 1").blocks] == [1, 2, 3]

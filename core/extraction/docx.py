@@ -4,8 +4,9 @@ The body paragraphs are one part named ``Text`` (row = ordinal of the non-empty 
 every body table is a part named ``Table <n>`` (row = table row). A paragraph is one block with
 the number in column A and the text in column B. The number is the label Word shows for an
 automatic list (computed from ``numbering.xml``, which python-docx does not expose) or a number
-typed at the start of the paragraph. ``Title`` and ``Heading <n>`` paragraphs become the headings
-in force for the blocks that follow. Pure; no model calls.
+typed at the start of the paragraph. ``Title`` and ``Heading <n>`` paragraphs without a number become
+the headings in force for the blocks that follow; a numbered heading is a question, so it is a block
+and changes no heading. Pure; no model calls.
 
 lean: body paragraphs and body tables only; headers, footers, text boxes, footnotes, content
 controls and tables inside cells are not read; read them when a real questionnaire needs them.
@@ -31,6 +32,10 @@ from ..files import UnsafeWorkbook, check_xlsx_archive
 from .xlsx import MAX_ROWS_PER_SHEET, MAX_SHEETS, RowBlock, SheetBlocks, clean_text, skipped_entry
 
 TEXT_PART = "Text"
+MAX_LIST_NUMBER = 100_000
+MAX_LABEL_CHARS = 64
+# python-docx builds one entry per grid column of a cell: a span from the file must stay small
+MAX_GRID_SPAN = 64
 _HEADING_STYLE = re.compile(r"^heading\s+(\d+)$", re.I)
 _PLACEHOLDER = re.compile(r"%([1-9])")
 # a number typed at the start of a paragraph: 1.  1)  1.2  1.2.3.  A-04  Q12)
@@ -58,8 +63,10 @@ def _val(element, tag: str, default: str | None = None) -> str | None:
 
 
 def _int(value: str | None, default: int) -> int:
+    """An integer of the file, kept between 0 and ``MAX_LIST_NUMBER``: a counter that the file sets
+    to a huge value would make the roman and letter formats loop for good."""
     try:
-        return int(value)  # type: ignore[arg-type]
+        return max(0, min(int(value), MAX_LIST_NUMBER))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
 
@@ -165,7 +172,7 @@ class _Numbering:
                 return ""
             return _format_number(counters.get(k, overrides.get(k, upper.start)), upper.fmt)
 
-        return _PLACEHOLDER.sub(shown, level.text).strip()
+        return _PLACEHOLDER.sub(shown, level.text[:MAX_LABEL_CHARS]).strip()[:MAX_LABEL_CHARS]
 
 
 def _num_props(ppr) -> tuple[str | None, str | None]:
@@ -248,6 +255,8 @@ def load_document_blocks(data: bytes) -> list[SheetBlocks]:
         document = Document(io.BytesIO(data))
     except (PackageNotFoundError, KeyError, ValueError, OSError, etree.XMLSyntaxError) as exc:
         raise UnsafeWorkbook("not a readable .docx Word document") from exc
+    if any(_int(span.get(qn("w:val")), 1) > MAX_GRID_SPAN for span in document.element.iter(qn("w:gridSpan"))):
+        raise UnsafeWorkbook("Word document has a table cell that spans too many columns")
     numbering = _Numbering(document)
     text_part = SheetBlocks(sheet=TEXT_PART, kind="document")
     tables: list[SheetBlocks] = []
@@ -269,13 +278,11 @@ def load_document_blocks(data: bytes) -> list[SheetBlocks]:
         ordinal += 1
         number, body = (label, text) if label else split_typed_number(text)
         level = _heading_level(item)
-        above = headings                            # a numbered heading is a block under the headings in force before it
-        if level is not None:
-            headings = [h for h in headings if h[0] < level] + [(level, text, ordinal)]
         if level is not None and not number:
+            headings = [h for h in headings if h[0] < level] + [(level, text, ordinal)]
             text_part.skipped.append(skipped_entry(ordinal, text, "heading"))
             continue
         text_part.blocks.append(RowBlock(
             sheet=TEXT_PART, row=ordinal, cells={"A": number, "B": body} if number else {"B": body},
-            headings=tuple(h[1] for h in above), heading_rows=tuple(h[2] for h in above)))
+            headings=tuple(h[1] for h in headings), heading_rows=tuple(h[2] for h in headings)))
     return ([text_part] if text_part.blocks or text_part.skipped else []) + tables
