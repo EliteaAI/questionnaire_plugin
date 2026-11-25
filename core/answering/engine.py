@@ -246,8 +246,12 @@ def answer_messages(prompt: str, questions: Sequence[QuestionInput], evidence: S
         "\"context_only\": <true only when the answer rests on the background text and no evidence supports it>, "
         f"\"not_found_reason\": \"<short reason, or null>\"}}]}}. Cite at most {max_references} evidence numbers per question, "
         "only numbers from the evidence list, never from memory. Use \"suggested\" when the evidence is related but does not "
-        "state the fact directly. Use \"not_found\" when nothing in the evidence answers the question; then answer_en is null. "
+        "state the fact directly. Use \"not_found\" only when neither the evidence nor the background text answers the question; "
+        "then answer_en is null. "
         "Background text under a question is context for reading the question, not evidence: never cite it as evidence. "
+        "This is an exception to any rule above that allows only evidence: when no evidence states a fact but the background "
+        "text states it directly, return status \"suggested\", \"evidence\": [] and \"context_only\": true, and answer from "
+        "that text. "
         "When the background text and the evidence disagree, the evidence wins; when the question has its own background, "
         "that is more specific than the group or overall background."
     )

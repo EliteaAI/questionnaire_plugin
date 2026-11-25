@@ -47,6 +47,15 @@ def test_context_reaches_both_prompts_as_background_not_evidence():
     assert result.status == "answered" and result.flags == []
 
 
+def test_answer_rules_let_a_background_fact_become_a_context_only_suggestion():
+    _, llm = run_engine([UNDERSTANDING, answer([1])], hits=HIT, context="Acme is the company name.")
+    system = llm.calls[1][0]["content"]
+    assert "exception to any rule above that allows only evidence" in system
+    assert '"suggested", "evidence": [] and "context_only": true' in system
+    assert "Use \"not_found\" only when neither the evidence nor the background text answers" in system
+    assert "not evidence" in system and "never cite" in system
+
+
 @pytest.mark.parametrize("hits,context,evidence,context_only,status,flag", [
     (HIT, "background", [], True, "suggested", CONTEXT_ONLY_FLAG),
     (HIT, "background", [], False, "not_found", "no_reference"),
