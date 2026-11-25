@@ -82,6 +82,17 @@ def number_paragraph(paragraph, num_id: int, ilvl: int = 0):
     return paragraph
 
 
+def set_vertical_merge(table, column: int, first_row: int, last_row: int) -> None:
+    """Merge the cells of one table column over the rows ``first_row``..``last_row`` by writing ``w:vMerge``.
+
+    Writes the marks directly: ``Table.cell().merge()`` resolves every cell by walking up the rows, which is too
+    slow to build a table of thousands of rows. ``column`` is the index of the ``w:tc`` in each row, so it equals
+    the grid column while no cell has a ``gridSpan``."""
+    rows = table._tbl.tr_lst
+    for row in range(first_row, last_row + 1):
+        rows[row].tc_lst[column].get_or_add_tcPr().vMerge_val = "restart" if row == first_row else "continue"
+
+
 # (number, text) of every question of sample_questionnaire_document(), in the order the loader returns them
 SAMPLE_DOCUMENT_QUESTIONS = [
     ("1.", "Is there an information security policy?"),

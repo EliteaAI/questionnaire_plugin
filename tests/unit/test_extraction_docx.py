@@ -1,18 +1,21 @@
 """The Word loader: list labels, typed numbers, headings, tables and document order, with no model."""
 
 import io
+import time
 import zipfile
 
 import pytest
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
-from docx.oxml.ns import qn
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls, qn
 
 from plugins.questionnaire_plugin.core.extraction.docx import is_number_label, load_document_blocks, split_typed_number
 from plugins.questionnaire_plugin.core.extraction.xlsx import load_sheet_blocks
 from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
 from plugins.questionnaire_plugin.tests.fakes import (
     SAMPLE_DOCUMENT_QUESTIONS, add_numbering, number_paragraph, sample_questionnaire_document, sample_questionnaire_workbook,
+    set_vertical_merge,
 )
 
 
@@ -296,6 +299,94 @@ def test_start_override_on_a_second_num_id_restarts_the_count():
         number_paragraph(doc.add_paragraph(text), num_id, ilvl)
     text = _part(load_document_blocks(_bytes(doc)), "Text")
     assert [b.cells["A"] for b in text.blocks] == ["1.", "2.", "2.1.", "1.", "1.1.", "2."]
+
+
+@pytest.mark.parametrize("rows", [300, 2000])
+def test_long_vertical_merge_repeats_the_top_cell_in_bounded_time(rows):
+    doc = Document()
+    table = doc.add_table(rows=rows, cols=1)
+    table.cell(0, 0).text = "Policy"
+    set_vertical_merge(table, 0, 0, rows - 1)
+    data = _bytes(doc)
+    started = time.perf_counter()
+    part = _part(load_document_blocks(data), "Table 1")
+    assert time.perf_counter() - started < 5
+    assert len(part.blocks) == rows
+    assert all(block.cells == {"A": "Policy"} for block in part.blocks)
+    assert [block.row for block in part.blocks] == list(range(1, rows + 1))
+
+
+def test_vertical_merge_keeps_each_column_apart():
+    doc = Document()
+    table = doc.add_table(rows=4, cols=3)
+    for row in range(4):
+        table.cell(row, 1).text = f"middle {row}"
+    table.cell(0, 0).text = "left"
+    table.cell(0, 2).text = "right"
+    table.cell(1, 2).text = "right below"
+    set_vertical_merge(table, 0, 0, 3)
+    set_vertical_merge(table, 2, 1, 3)
+    part = _part(load_document_blocks(_bytes(doc)), "Table 1")
+    assert _cells(part) == [
+        (1, {"A": "left", "B": "middle 0", "C": "right"}),
+        (2, {"A": "left", "B": "middle 1", "C": "right below"}),
+        (3, {"A": "left", "B": "middle 2", "C": "right below"}),
+        (4, {"A": "left", "B": "middle 3", "C": "right below"}),
+    ]
+
+
+def test_vertical_merge_of_spanned_cells_repeats_the_top_cell():
+    doc = Document()
+    table = doc.add_table(rows=3, cols=3)
+    for tr in table._tbl.tr_lst:
+        tr.remove(tr.tc_lst[1])                                          # the first cell now spans two grid columns
+        tr.tc_lst[0].get_or_add_tcPr().get_or_add_gridSpan().val = 2
+    table.rows[0].cells[0].text = "wide"
+    table.rows[0].cells[2].text = "r1"
+    table.rows[1].cells[2].text = "r2"
+    table.rows[2].cells[2].text = "r3"
+    set_vertical_merge(table, 0, 0, 2)
+    part = _part(load_document_blocks(_bytes(doc)), "Table 1")
+    assert _cells(part) == [
+        (1, {"A": "wide", "C": "r1"}), (2, {"A": "wide", "C": "r2"}), (3, {"A": "wide", "C": "r3"}),
+    ]
+
+
+def test_continuation_cell_in_the_first_row_is_an_empty_cell():
+    doc = Document()
+    table = doc.add_table(rows=3, cols=2)
+    for row in range(3):
+        table.cell(row, 1).text = f"answer {row}"
+    set_vertical_merge(table, 0, 0, 2)
+    table._tbl.tr_lst[0].tc_lst[0].get_or_add_tcPr().vMerge_val = "continue"      # no top cell above it
+    part = _part(load_document_blocks(_bytes(doc)), "Table 1")
+    assert _cells(part)[0] == (1, {"B": "answer 0"})
+    assert [block.row for block in part.blocks] == [1, 2, 3]
+
+
+def test_continuation_cell_after_a_plain_cell_is_an_empty_cell():
+    doc = Document()
+    table = doc.add_table(rows=3, cols=2)
+    table.cell(0, 0).text = "Policy"
+    table.cell(1, 0).text = "plain"
+    for row in range(3):
+        table.cell(row, 1).text = f"answer {row}"
+    table._tbl.tr_lst[0].tc_lst[0].get_or_add_tcPr().vMerge_val = "restart"
+    table._tbl.tr_lst[2].tc_lst[0].get_or_add_tcPr().vMerge_val = "continue"      # the plain cell of row 2 closed the merge
+    part = _part(load_document_blocks(_bytes(doc)), "Table 1")
+    assert _cells(part) == [
+        (1, {"A": "Policy", "B": "answer 0"}), (2, {"A": "plain", "B": "answer 1"}), (3, {"B": "answer 2"}),
+    ]
+
+
+def test_unreadable_table_markup_is_refused_with_the_zip_guard_error():
+    doc = Document()
+    table = doc.add_table(rows=1, cols=1)
+    table.cell(0, 0).text = "x"
+    tc_pr = table._tbl.tr_lst[0].tc_lst[0].get_or_add_tcPr()
+    tc_pr.append(parse_xml(f'<w:gridSpan {nsdecls("w")} w:val="many"/>'))
+    with pytest.raises(UnsafeWorkbook, match="Word document has a table that cannot be read"):
+        load_document_blocks(_bytes(doc))
 
 
 def test_wide_row_with_merged_cells_keeps_each_cell_once():

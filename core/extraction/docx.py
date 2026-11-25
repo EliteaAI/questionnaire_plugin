@@ -23,7 +23,7 @@ from docx import Document
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.exceptions import PackageNotFoundError
 from docx.oxml.ns import qn
-from docx.table import Table
+from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 from lxml import etree
 from openpyxl.utils import get_column_letter
@@ -219,16 +219,45 @@ def _cell_text(cell, numbering: _Numbering) -> str:
     return clean_text("\n".join(lines))
 
 
+def _row_cells(row, open_merges: dict[int, Any]) -> list[tuple[int, _Cell]]:
+    """(column index, cell) for each cell element of the row, one pass over the row.
+
+    ``row.cells`` of python-docx finds the top cell of a vertical merge by climbing one row at a time
+    (a generator and an XPath call per level), so a long merge costs far more than linear time and ends
+    in ``RecursionError``. ``open_merges`` keeps, per grid offset, the cell that started the merge in
+    force, so a continuation cell finds its top cell at once. It is shared by the rows of one table. A
+    continuation cell with no merge open above it is an empty cell and is left out."""
+    cells: list[tuple[int, _Cell]] = []
+    index = 0
+    for tc in row._tr.tc_lst:
+        span = max(1, tc.grid_span)
+        merge = tc.vMerge
+        if merge == "continue":
+            top = open_merges.get(index)
+            if top is not None:
+                cells.append((index, _Cell(top, row.table)))
+        else:
+            cells.append((index, _Cell(tc, row.table)))
+            for offset in range(index, index + span):
+                if merge == "restart":
+                    open_merges[offset] = tc
+                else:
+                    open_merges.pop(offset, None)
+        index += span
+    return cells
+
+
 def _table_part(table: Table, number: int, headings: tuple[str, ...], heading_rows: tuple[int, ...],
                 numbering: _Numbering) -> SheetBlocks:
     part = SheetBlocks(sheet=f"Table {number}", kind="document")
     texts: dict[Any, str] = {}                      # one text per cell element: building it again would advance the list counters
+    open_merges: dict[int, Any] = {}
     for row_no, row in enumerate(table.rows, 1):
         if row_no > MAX_ROWS_PER_SHEET:
             break
         cells: dict[str, str] = {}
         seen: set[Any] = set()
-        for index, cell in enumerate(row.cells):
+        for index, cell in _row_cells(row, open_merges):
             if cell._tc in seen:                    # python-docx repeats a merged cell for each grid column
                 continue
             seen.add(cell._tc)
@@ -249,7 +278,7 @@ def load_document_blocks(data: bytes) -> list[SheetBlocks]:
     """Read a .docx into row blocks: the part ``Text`` first, then one part per table.
 
     Raises ``UnsafeWorkbook`` before parsing when the archive is unreadable or too large unpacked
-    (``core/files.py``), and when the archive is no Word document."""
+    (``core/files.py``), when the archive is no Word document and when a table cannot be read."""
     check_xlsx_archive(bytes(data), kind="docx")
     try:
         document = Document(io.BytesIO(data))
@@ -266,8 +295,11 @@ def load_document_blocks(data: bytes) -> list[SheetBlocks]:
         if isinstance(item, Table):
             table_count += 1
             if table_count <= MAX_SHEETS:
-                part = _table_part(item, table_count, tuple(h[1] for h in headings),
-                                   tuple(h[2] for h in headings), numbering)
+                try:
+                    part = _table_part(item, table_count, tuple(h[1] for h in headings),
+                                       tuple(h[2] for h in headings), numbering)
+                except (ValueError, RecursionError) as exc:      # table markup that python-docx cannot resolve
+                    raise UnsafeWorkbook("Word document has a table that cannot be read") from exc
                 if part.blocks:
                     tables.append(part)
             continue
