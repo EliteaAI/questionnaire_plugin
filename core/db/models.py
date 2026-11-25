@@ -200,9 +200,9 @@ class ConfigVersion(ProjectScoped, Base):
     sources: Mapped[list[Any]] = _json(nullable=False, default=list)
     exclusions: Mapped[list[Any]] = _json(nullable=False, default=list)
     guidance: Mapped[str | None] = mapped_column(Text)
-    overall_context_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("context_version.id", ondelete="SET NULL")
-    )
+    # Context version ids in list order; each level of a config holds a list of contexts.
+    overall_context_version_ids: Mapped[list[Any]] = _json(nullable=False, default=list)
+    # [{"group": "<name>", "context_version_ids": [<id>]}]
     group_contexts: Mapped[list[Any]] = _json(nullable=False, default=list)
     answer_settings: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
     created_by: Mapped[int | None] = mapped_column(Integer)
@@ -277,6 +277,8 @@ class Run(ProjectScoped, Timestamped, Base):
     stage: Mapped[str | None] = mapped_column(String(32))
     language: Mapped[str | None] = mapped_column(String(16))
     extra_context: Mapped[str | None] = mapped_column(Text)
+    # The context texts and the limit the answering stage used. Empty until that stage starts; see core/contexts/join.py.
+    context_snapshot: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
     files: Mapped[list[Any]] = _json(nullable=False, default=list)
     # Sources chosen for this run (M1: no config yet). Ordered list of source ids.
     source_ids: Mapped[list[Any]] = _json(nullable=False, default=list)
