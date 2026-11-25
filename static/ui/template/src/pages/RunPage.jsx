@@ -8,9 +8,11 @@ import ResultsSection from '../components/ResultsSection.jsx'
 import RunNotice from '../components/RunNotice.jsx'
 import Stepper from '../components/Stepper.jsx'
 import SourcesUsed from '../components/SourcesUsed.jsx'
+import SkippedRows from '../components/SkippedRows.jsx'
+import LanguagePicker from '../components/LanguagePicker.jsx'
 import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatDuration, formatLanguage } from '../lib/format.js'
-import { LIVE_STATUSES, SETTLED_STATUSES, latestExport, runStep, startDownload } from '../lib/runs.js'
+import { LIVE_STATUSES, SETTLED_STATUSES, canChangeLanguage, latestExport, runStep, startDownload } from '../lib/runs.js'
 
 const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
@@ -94,7 +96,8 @@ export default function RunPage({ id, me }) {
   // A viewer cannot store an export (the platform refuses file writes for that role). The
   // viewer downloads the newest stored export, or else an Excel file that the server builds
   // on the fly from the current answers and does not save.
-  const stored = latestExport(run.exports)
+  // A file built before the last language change is left out, so every download below builds a new one.
+  const stored = latestExport(run.exports, run.language_changed_at)
   const storedHref = stored ? apiDownloadUrl(`/runs/${id}/exports/${stored.id}/download`) : null
   const viewerHref = storedHref || (hasQuestions ? apiDownloadUrl(`/runs/${id}/workbook`) : null)
   const newest = run.status === 'finished' ? stored : null
@@ -128,12 +131,16 @@ export default function RunPage({ id, me }) {
           <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} />
         )}
         {live && <SourcesUsed sources={run.sources} />}
+        {me.can_edit && canChangeLanguage(run) && (
+          <LanguagePicker runId={id} language={run.language} onChanged={updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))} />
+        )}
         {hasQuestions && <ResultsSection run={run} />}
         {!hasQuestions && ['finished', 'cancelled'].includes(run.status) && (
           <Paper variant="outlined" sx={{ px: 4, py: 6 }}>
             <Typography component="h2" variant="h2">No questions in this run.</Typography>
           </Paper>
         )}
+        <SkippedRows skipped={run.progress?.extraction?.skipped} total={run.progress?.extraction?.skipped_total} />
       </Box>
     </Box>
   )

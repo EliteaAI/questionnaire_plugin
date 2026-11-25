@@ -12,7 +12,11 @@ import io
 import json
 import re
 import time
+from typing import Callable
 
+from docx import Document
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls, qn
 from openpyxl import Workbook
 
 from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices
@@ -40,12 +44,95 @@ def sample_questionnaire_workbook(rows_per_sheet: int = 5, sheets=("Vendor", "Si
     return buf.getvalue()
 
 
-def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0) -> FakeLlmClient:
+def add_numbering(document, num_id: int, levels: tuple[tuple[str, str], ...], style_id: str | None = None) -> None:
+    """Add one list definition (``numId`` = abstract list id) to the numbering part of a Word document.
+
+    ``levels`` holds (numFmt, lvlText) per level; ``style_id`` ties level 0 to a paragraph style."""
+    root = document.part.numbering_part.element
+    lvls = "".join(
+        f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+        + (f'<w:pStyle w:val="{style_id}"/>' if style_id and i == 0 else "")
+        + f'<w:lvlText w:val="{text}"/></w:lvl>'
+        for i, (fmt, text) in enumerate(levels))
+    abstract = parse_xml(f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{num_id}">'
+                         f'<w:multiLevelType w:val="multilevel"/>{lvls}</w:abstractNum>')
+    num = parse_xml(f'<w:num {nsdecls("w")} w:numId="{num_id}"><w:abstractNumId w:val="{num_id}"/></w:num>')
+    first_num = root.find(qn("w:num"))
+    if first_num is None:
+        root.append(abstract)
+    else:
+        first_num.addprevious(abstract)              # the schema lists every abstractNum before the first num
+    root.append(num)
+
+
+def number_paragraph(paragraph, num_id: int, ilvl: int = 0):
+    num_pr = paragraph._p.get_or_add_pPr().get_or_add_numPr()
+    num_pr.get_or_add_ilvl().val = ilvl
+    num_pr.get_or_add_numId().val = num_id
+    return paragraph
+
+
+# (number, text) of every question of sample_questionnaire_document(), in the order the loader returns them
+SAMPLE_DOCUMENT_QUESTIONS = [
+    ("1.", "Is there an information security policy?"),
+    ("2.", "Who approves the policy?"),
+    ("2.1.", "Is the approval recorded?"),
+    ("A-04", "Is access reviewed every quarter?"),
+    ("Q12)", "Are leavers removed within a day?"),
+    ("1.2", "Is multi-factor authentication used?"),
+    ("T-1", "Is data encrypted at rest?"),
+    ("T-2", "Is data encrypted in transit?"),
+]
+
+
+def sample_questionnaire_document() -> bytes:
+    """A .docx with a title, headings, an instruction paragraph, an automatic two-level list, three
+    typed numbers, a bullet and one table with a number column (the rules of the Word loader, not the
+    layout of a real client file)."""
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."), ("decimal", "%1.%2.")))
+    add_numbering(doc, 91, (("bullet", "-"),))
+    doc.add_paragraph("Supplier security questionnaire", style="Title")
+    doc.add_paragraph("Instructions", style="Heading 1")
+    doc.add_paragraph("Answer every question and name the evidence you used.")
+    doc.add_paragraph("Governance", style="Heading 1")
+    for text, ilvl in ((SAMPLE_DOCUMENT_QUESTIONS[0][1], 0), (SAMPLE_DOCUMENT_QUESTIONS[1][1], 0),
+                       (SAMPLE_DOCUMENT_QUESTIONS[2][1], 1)):
+        number_paragraph(doc.add_paragraph(text), 90, ilvl)
+    doc.add_paragraph("Access control", style="Heading 1")
+    for number, text in SAMPLE_DOCUMENT_QUESTIONS[3:6]:
+        doc.add_paragraph(f"{number} {text}")
+    number_paragraph(doc.add_paragraph("Keep the evidence in one folder."), 91)
+    table = doc.add_table(rows=1, cols=2)
+    table.rows[0].cells[0].text, table.rows[0].cells[1].text = "No.", "Question"
+    for number, text in SAMPLE_DOCUMENT_QUESTIONS[6:]:
+        cells = table.add_row().cells
+        cells[0].text, cells[1].text = number, text
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0,
+                 word_number_reply: Callable[[str], str] | None = None) -> FakeLlmClient:
+    """``word_number_reply`` maps the number of a Word row (column A) to the ``client_number`` the model
+    answers; the default echoes it."""
     calls = {"answer": 0}
 
     def respond(messages):
         system = messages[0]["content"]
         user = messages[-1]["content"]
+        if "Word document" in system:                        # extraction window over a Word document
+            items = []
+            for m in _ROW_RE.finditer(user):
+                cells = dict(part.split("=", 1) for part in m.group("cells").split(" | ") if "=" in part)
+                if "A" in cells and "B" in cells:
+                    header = m.group("sheet").startswith("Table") and int(m.group("row")) == 1
+                    number = word_number_reply(cells["A"]) if word_number_reply else cells["A"]
+                    items.append({"row": int(m.group("row")), "client_number": number, "text": cells["B"],
+                                  "group": m.group("sheet"), "file_context": "section",
+                                  "is_question": not header, "confidence": 0.9})
+            return json.dumps({"questions": items})
         if "spreadsheet row" in system:                      # extraction window
             items = []
             for m in _ROW_RE.finditer(user):
@@ -80,20 +167,24 @@ def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0) -> FakeLlm
     return FakeLlmClient(respond)
 
 
-def fake_platform(xlsx: bytes | None = None, run_id: int = 1, project_id: int = 1) -> FakePlatformClient:
+def fake_platform(xlsx: bytes | None = None, run_id: int = 1, project_id: int = 1,
+                  docx: bytes | None = None) -> FakePlatformClient:
     hits = [SearchHit("The staff handbook is reviewed annually by the operations lead.",
                       {"name": "Handbook.pdf", "page": 2, "chunk_id": "c1", "id": "h1"}, 0.81),
             SearchHit("Supplier reviews happen quarterly.", {"name": "Operations.pdf", "page": 6, "chunk_id": "c7"}, 0.55)]
     platform = FakePlatformClient(search_results=hits,
                                   index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=9)]})
-    if xlsx is not None:
-        platform.ensure_bucket(project_id, f"questionnaire-{project_id}-runs")
-        platform.upload_artifact(project_id, f"questionnaire-{project_id}-runs", f"runs/{run_id}/input/questionnaire.xlsx", xlsx)
+    for data, extension in ((xlsx, "xlsx"), (docx, "docx")):
+        if data is not None:
+            platform.ensure_bucket(project_id, f"questionnaire-{project_id}-runs")
+            platform.upload_artifact(project_id, f"questionnaire-{project_id}-runs",
+                                     f"runs/{run_id}/input/questionnaire.{extension}", data)
     return platform
 
 
-def services(answer_delay: float = 0.0, xlsx: bytes | None = None, **kw) -> FakeRunServices:
-    return FakeRunServices(platform=fake_platform(xlsx, **kw), llm=scripted_llm(answer_delay))
+def services(answer_delay: float = 0.0, xlsx: bytes | None = None,
+             word_number_reply: Callable[[str], str] | None = None, **kw) -> FakeRunServices:
+    return FakeRunServices(platform=fake_platform(xlsx, **kw), llm=scripted_llm(answer_delay, word_number_reply=word_number_reply))
 
 
 def services_from_env() -> FakeRunServices:
