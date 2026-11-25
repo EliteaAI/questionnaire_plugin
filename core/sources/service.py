@@ -267,9 +267,9 @@ class SourceService:
     def _check_settings(self, project_id: int, source_type: str, settings: dict[str, Any], source: Source | None) -> None:
         """Checks that need the platform: the credential and the toolkit must be ones the picker offers."""
         title = settings.get("credential")
-        if title is not None and (source is None or title != source.credential_ref):
-            if title not in {c["elitea_title"] for c in self.offered_credentials(project_id)}:
-                raise SourceError(NOT_OFFERED_CREDENTIAL)
+        changed = title is not None and (source is None or title != source.credential_ref)
+        if changed and title not in {c["elitea_title"] for c in self.offered_credentials(project_id)}:
+            raise SourceError(NOT_OFFERED_CREDENTIAL)
         if source_type == SOURCE_TYPE_OTHER_TOOLKIT and ({"toolkit_id", "index_name"} & set(settings)):
             toolkit_id = settings.get("toolkit_id", source.toolkit_id if source else None)
             index = settings.get("index_name", source.index_name if source else None)
