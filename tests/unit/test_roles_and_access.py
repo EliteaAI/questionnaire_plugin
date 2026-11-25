@@ -7,10 +7,41 @@ from plugins.questionnaire_plugin.core.platform.roles import (
 
 
 def test_roleset_rules():
-    assert RoleSet.of(["admin"]).is_admin and RoleSet.of(["Project Admin"]).is_admin
-    assert RoleSet.of(["viewer"]).is_viewer_only and not RoleSet.of(["viewer"]).can_edit
-    assert RoleSet.of(["editor"]).can_edit and not RoleSet.of(["editor"]).is_admin
+    assert not RoleSet.of(["viewer"]).can_edit
+    assert RoleSet.of(["editor"]).can_edit
     assert not RoleSet.of([]).is_member
+
+
+@pytest.mark.parametrize("names,can_edit", [
+    (["admin"], True),
+    (["super_admin"], True),
+    (["editor"], True),
+    (["EDITOR"], True),
+    (["viewer", "editor"], True),
+    (["viewer"], False),
+    (["Viewer"], False),
+    (["reviewer"], False),
+    (["not-editor"], False),
+    (["Project Editor"], False),
+    (["viewer", "my-custom-tag"], False),
+    (["system"], False),
+    ([], False),
+])
+def test_edit_needs_an_allowlisted_role_name(names, can_edit):
+    assert RoleSet.of(names).can_edit is can_edit
+
+
+@pytest.mark.parametrize("names,is_admin", [
+    (["admin"], True),
+    (["ADMIN"], True),
+    (["super_admin"], True),
+    (["Super_Admin"], True),
+    (["not-admin"], False),
+    (["Project Admin"], False),
+    (["editor"], False),
+])
+def test_admin_needs_the_exact_role_name(names, is_admin):
+    assert RoleSet.of(names).is_admin is is_admin
 
 
 def test_rpc_resolver_reads_role_names():
@@ -49,6 +80,24 @@ def test_cache_ttl_and_failure_not_cached():
     ("PUT", "/backend/settings/x", ["editor"], False),
     ("GET", "/ui/", ["viewer"], True),
     ("GET", "/backend/runs", [], False),
+    ("POST", "/backend/runs/1/exports", ["viewer"], False),
+    ("POST", "/backend/runs/1/exports", ["editor"], True),
+    ("POST", "/backend/runs/1/exports", ["admin"], True),
+    ("GET", "/backend/runs/1/exports/2/download", ["viewer"], True),
+    ("POST", "/backend/runs/1/exports/2", ["viewer"], False),
+    ("POST", "/backend/runs/1/start", ["viewer"], False),
+    ("POST", "/backend/runs/1/exports", [], False),
+    ("GET", "/backend/settings", ["not-admin"], False),
+    ("POST", "/backend/runs", ["custom-role"], False),
+    ("POST", "/backend/runs", ["viewer", "custom-tag"], False),
+    ("GET", "/backend/runs", ["custom-role"], True),
+    ("GET", "/backend/chat", ["viewer"], False),
+    ("GET", "/backend/chat/sessions", ["viewer"], False),
+    ("POST", "/backend/chat/sessions", ["viewer"], False),
+    ("GET", "/backend/chat", ["custom-role"], False),
+    ("GET", "/backend/chat/sessions", ["editor"], True),
+    ("GET", "/backend/chat", ["admin"], True),
+    ("GET", "/backend/chatter", ["viewer"], True),
 ])
 def test_policy_matrix(method, path, roles, allowed):
     assert decide(method, path, RoleSet.of(roles)).allowed is allowed

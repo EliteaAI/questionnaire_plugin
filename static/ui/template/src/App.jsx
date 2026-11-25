@@ -37,14 +37,15 @@ function Page({ route, me }) {
     return <RunsPage me={me} />
   }
   if (route.name === 'sources') return <SourcesPage me={me} />
-  return <PlaceholderPage page={route.name} restricted={route.name === 'settings' && !me.is_admin} />
+  const restricted = (route.name === 'settings' && !me.is_admin) || (route.name === 'chat' && !me.can_edit)
+  return <PlaceholderPage page={route.name} restricted={restricted} />
 }
 
 function Shell({ me }) {
   const route = useHashRoute()
   return (
-    <Box sx={{ display: 'grid', gridTemplateColumns: '240px minmax(0, 1fr)', minHeight: '100vh' }}>
-      <Rail projectLabel={`Project ${me.project_id ?? getConfig().project_id ?? ''}`.trim()} current={route.name} isAdmin={me.is_admin} />
+    <Box sx={{ display: 'grid', gridTemplateColumns: '280px minmax(0, 1fr)', minHeight: '100vh' }}>
+      <Rail projectLabel={`Project ${me.project_id ?? getConfig().project_id ?? ''}`.trim()} current={route.name} isAdmin={me.is_admin} canEdit={me.can_edit} />
       <Box component="main" sx={{ px: { xs: 3, lg: 4 }, pt: 3, pb: 12, minWidth: 0 }}>
         <Page route={route} me={me} />
       </Box>

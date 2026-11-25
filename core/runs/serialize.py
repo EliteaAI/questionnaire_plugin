@@ -17,7 +17,7 @@ def _iso(value: dt.datetime | None) -> str | None:
 
 
 def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int | None = None,
-                exports: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                exports: list[dict[str, Any]] | None = None, queue_position: int | None = None) -> dict[str, Any]:
     progress = dict(run.progress or {})
     progress.setdefault("total", 0)
     for key in ("answered", "suggested", "not_found", "errors", "done"):
@@ -30,6 +30,7 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
         "id": run.id,
         "name": run.name,
         "status": run.status,
+        "queue_position": queue_position,
         "stage": run.stage,
         "language": run.language,
         "config_id": run.config_id,

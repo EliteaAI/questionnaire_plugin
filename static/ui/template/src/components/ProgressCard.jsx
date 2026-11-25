@@ -17,7 +17,7 @@ function Stat({ label, value }) {
   )
 }
 
-export default function ProgressCard({ run, canEdit, busy, notice, onAction, onExport }) {
+export default function ProgressCard({ run, canEdit, busy, notice, onAction, onExport, partialHref }) {
   const active = ACTIVE_STAGE[run.status] ?? -1
   const { total = 0, done = 0 } = run.progress || {}
   const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0
@@ -32,6 +32,16 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
             done={index < active} spin={index === active}
           />
         ))}
+      </Box>
+      {/* The live region stays mounted: many screen readers skip a region that appears already filled. */}
+      <Box role="status" aria-live="polite">
+        {run.status === 'queued' && (
+          <Typography component="h2" variant="h2" sx={{ mt: 3 }}>
+            {run.queue_position
+              ? `Queued: position ${run.queue_position}. The run starts by itself when a slot is free.`
+              : 'Queued. The run starts by itself.'}
+          </Typography>
+        )}
       </Box>
       {run.status === 'answering' && total > 0 && (
         <Box sx={{ mt: 3 }}>
@@ -59,8 +69,11 @@ export default function ProgressCard({ run, canEdit, busy, notice, onAction, onE
       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mt: 2 }}>
         {canEdit && <Button variant="outlined" disabled={busy} onClick={() => onAction('pause')}>Pause</Button>}
         {canEdit && <Button variant="outlined" disabled={busy} onClick={() => onAction('cancel')}>Cancel (keeps finished answers)</Button>}
-        {total > 0 && (
+        {canEdit && total > 0 && (
           <Button variant="outlined" startIcon={<FileDownloadOutlined />} disabled={busy} onClick={onExport}>Download partial Excel</Button>
+        )}
+        {!canEdit && partialHref && (
+          <Button variant="outlined" component="a" href={partialHref} startIcon={<FileDownloadOutlined />}>Download partial Excel</Button>
         )}
       </Box>
     </Paper>

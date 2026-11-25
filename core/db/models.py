@@ -13,9 +13,17 @@ from typing import Any
 from sqlalchemy import (
     Boolean, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint,
 )
+from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from ..runs.lifecycle import CLAIMABLE
 from .base import Base, JSONType, PkType, ProjectScoped, Timestamped
+
+# Rows the claim and the queue position read: claimable status and no cancel request.
+# Migration 0004 spells the same text out; a test keeps the two equal.
+WAITING_INDEX_PREDICATE = "cancel_requested = false AND status IN ({})".format(
+    ", ".join(f"'{status}'" for status in sorted(CLAIMABLE))
+)
 
 
 def _pk() -> Mapped[int]:
@@ -252,6 +260,11 @@ class Run(ProjectScoped, Timestamped, Base):
     __tablename__ = "run"
     __table_args__ = (
         Index("ix_run_claimable", "status", "lease_until"),
+        # The claim and the queue position walk the runs that wait for a worker, in claim
+        # order. Finished and cancelled runs stay out of the index, so it grows with the
+        # line and not with the run history. The statuses are the CLAIMABLE set.
+        Index("ix_run_waiting", sa_text("coalesce(queued_at, created_at)"), "id", "lease_until",
+              postgresql_where=sa_text(WAITING_INDEX_PREDICATE)),
     )
 
     id: Mapped[int] = _pk()
@@ -277,6 +290,8 @@ class Run(ProjectScoped, Timestamped, Base):
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     lease_owner: Mapped[str | None] = mapped_column(String(128))
     lease_until: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the run last became queued; null for rows from before the column (they use created_at).
+    queued_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     pause_reason: Mapped[str | None] = mapped_column(String(64))

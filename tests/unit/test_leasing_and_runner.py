@@ -3,14 +3,18 @@ import threading
 import time
 
 import pytest
+from sqlalchemy import event
 
-from plugins.questionnaire_plugin.core.db.base import utcnow
+from plugins.questionnaire_plugin.core.db.base import as_utc, utcnow
 from plugins.questionnaire_plugin.core.db.models import Run, RunEvent
 from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, noop_stage_set, stage_set_by_name,
 )
 from plugins.questionnaire_plugin.core.runs import lifecycle
-from plugins.questionnaire_plugin.core.runs.leasing import LeaseLost, claim_run, fenced_update, heartbeat
+from plugins.questionnaire_plugin.core.runs.leasing import (
+    LeaseLost, cancel_if_unleased, claim_run, count_leased, fenced_update, finalise_orphaned_cancels, heartbeat,
+    queue_position, queue_positions,
+)
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.worker.main import Worker
 
@@ -31,6 +35,112 @@ def test_claim_is_exclusive_and_respects_installation_cap(session_factory):
         c = claim_run(s, "w3", lease_seconds=60, installation_max_runs=2)
     assert a.id != b.id and c is None            # third run waits: installation ceiling
     assert a.status == lifecycle.QUEUED and a.lease_owner == "w1" and a.attempt == 1
+
+
+def test_queue_position_counts_waiting_runs_ahead(session_factory):
+    t0 = utcnow()
+    ids = [_add_run(session_factory, project_id=p, status=lifecycle.QUEUED, created_at=t0 + dt.timedelta(seconds=i))
+           for i, p in enumerate((1, 2, 1))]
+    with session_factory() as s:
+        first = claim_run(s, "w1", lease_seconds=60, installation_max_runs=1, clock=lambda: t0)
+        assert first.id == ids[0]
+        # the limit is reached: the other two wait, in claim order, whatever their project
+        assert queue_position(s, s.get(Run, ids[1]), t0) == 1
+        assert queue_position(s, s.get(Run, ids[2]), t0) == 2
+
+
+def test_queue_position_is_null_when_leased_cancelled_or_not_queued(session_factory):
+    t0 = utcnow()
+    leased = _add_run(session_factory, status=lifecycle.QUEUED, lease_owner="w1", lease_until=t0 + dt.timedelta(seconds=30))
+    cancelled = _add_run(session_factory, status=lifecycle.QUEUED, cancel_requested=True)
+    draft = _add_run(session_factory, status=lifecycle.DRAFT)
+    answering = _add_run(session_factory, status=lifecycle.ANSWERING, stage="answering")
+    expired = _add_run(session_factory, status=lifecycle.QUEUED, lease_owner="w1", lease_until=t0 - dt.timedelta(seconds=1))
+    with session_factory() as s:
+        assert [queue_position(s, s.get(Run, i), t0) for i in (leased, cancelled, draft)] == [None] * 3
+        # a run that resumed into a worker stage waits in the same line as a queued run
+        assert queue_position(s, s.get(Run, answering), t0) == 1
+        assert queue_position(s, s.get(Run, expired), t0) == 2
+
+
+def test_a_lease_that_ends_exactly_now_counts_as_free_everywhere(session_factory):
+    """One instant splits the runs the same way in the claim, the queue position, the
+    leased count and the orphan cancel: ``lease_until > now`` is live, anything else is free."""
+    t0 = utcnow()
+    edge = _add_run(session_factory, status=lifecycle.QUEUED, lease_owner="w1", lease_until=t0)
+    orphan = _add_run(session_factory, status=lifecycle.ANSWERING, stage="answering", lease_owner="w1",
+                      lease_until=t0, cancel_requested=True)
+    with session_factory() as s:
+        assert count_leased(s, t0) == 0
+        assert queue_position(s, s.get(Run, edge), t0) == 1
+        assert finalise_orphaned_cancels(s, t0) == 1 and s.get(Run, orphan).status == lifecycle.CANCELLED
+        s.commit()
+        assert claim_run(s, "w2", lease_seconds=60, installation_max_runs=4, clock=lambda: t0).id == edge
+
+
+def test_queue_position_accepts_a_naive_now(session_factory):
+    run_id = _add_run(session_factory, status=lifecycle.QUEUED)
+    with session_factory() as s:
+        assert queue_position(s, s.get(Run, run_id), utcnow().replace(tzinfo=None)) == 1
+
+
+def test_waiting_runs_are_ordered_by_when_they_joined_the_line(session_factory):
+    """A run that is queued again after a pause stands behind runs that queued before it,
+    however old its row is."""
+    t0 = utcnow()
+    old = _add_run(session_factory, status=lifecycle.QUEUED, created_at=t0 - dt.timedelta(days=2),
+                   queued_at=t0 + dt.timedelta(seconds=5))
+    newer = _add_run(session_factory, status=lifecycle.QUEUED, created_at=t0 - dt.timedelta(days=1),
+                     queued_at=t0 + dt.timedelta(seconds=1))
+    legacy = _add_run(session_factory, status=lifecycle.QUEUED, created_at=t0 - dt.timedelta(days=3))
+    with session_factory() as s:
+        assert queue_positions(s, [s.get(Run, i) for i in (legacy, newer, old)], t0) == {legacy: 1, newer: 2, old: 3}
+        assert claim_run(s, "w1", lease_seconds=60, installation_max_runs=1, clock=lambda: t0).id == legacy
+
+
+def test_claim_stamps_queued_at_when_it_queues_a_created_run(session_factory):
+    run_id = _add_run(session_factory)
+    t0 = utcnow()
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4, clock=lambda: t0)
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.QUEUED and as_utc(run.queued_at) == t0
+
+
+def test_queue_positions_for_a_list_run_in_one_query(session_factory):
+    t0 = utcnow()
+    ids = [_add_run(session_factory, status=lifecycle.QUEUED, created_at=t0 + dt.timedelta(seconds=i)) for i in range(4)]
+    done = _add_run(session_factory, status=lifecycle.FINISHED)
+    with session_factory() as s:
+        runs = [s.get(Run, i) for i in (*ids, done)]
+        statements = []
+
+        def listener(conn, cursor, statement, *rest):
+            statements.append(statement)
+
+        event.listen(s.get_bind(), "before_cursor_execute", listener)
+        try:
+            positions = queue_positions(s, runs, t0)
+        finally:
+            event.remove(s.get_bind(), "before_cursor_execute", listener)
+    assert positions == {ids[0]: 1, ids[1]: 2, ids[2]: 3, ids[3]: 4}
+    assert len(statements) == 1
+
+
+def test_cancel_if_unleased_ends_only_a_queued_run_nobody_holds(session_factory):
+    t0 = utcnow()
+    free = _add_run(session_factory, status=lifecycle.QUEUED, worker_credential=b"x")
+    held = _add_run(session_factory, status=lifecycle.QUEUED, lease_owner="w1", lease_until=t0 + dt.timedelta(seconds=30))
+    stage = _add_run(session_factory, status=lifecycle.ANSWERING, stage="answering")
+    with session_factory() as s:
+        assert cancel_if_unleased(s, free, t0) is True
+        assert cancel_if_unleased(s, held, t0) is False
+        assert cancel_if_unleased(s, stage, t0) is False
+        s.commit()
+        s.expire_all()
+        run = s.get(Run, free)
+        assert run.status == lifecycle.CANCELLED and run.worker_credential is None and as_utc(run.finished_at) == t0
+        assert s.get(Run, held).status == lifecycle.QUEUED and s.get(Run, stage).status == lifecycle.ANSWERING
 
 
 def test_expired_lease_is_reclaimed_and_heartbeat_fences(session_factory):

@@ -1,0 +1,64 @@
+"""The run pages keep their create and build actions behind the editor check.
+
+The UI has no JavaScript test runner, so this reads the source of the pages."""
+
+import re
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
+
+
+def ui_source(relative):
+    path = SRC / relative
+    if not path.exists():
+        pytest.skip("UI source is not part of this deployment")
+    return path.read_text(encoding="utf-8")
+
+
+def empty_state_source():
+    source = ui_source("pages/RunsPage.jsx")
+    start = source.index("function EmptyState(")
+    return source[start:source.index("\nexport default function RunsPage", start)]
+
+
+def test_excel_build_button_is_for_editors_only():
+    source = ui_source("pages/RunPage.jsx")
+    branch = re.search(r"\} else if \(me\.can_edit\) \{(.*?)\n  \} else", source, re.DOTALL)
+    assert branch, "the build button is not behind can_edit"
+    assert "onClick={exportExcel}" in branch.group(1)
+    assert source.count("onClick={exportExcel}") == 1
+
+
+def test_viewer_downloads_a_stored_export_or_the_workbook_built_on_the_fly():
+    source = ui_source("pages/RunPage.jsx")
+    assert "const viewerHref = storedHref || (hasQuestions ? apiDownloadUrl(`/runs/${id}/workbook`) : null)" in source
+    viewer = re.search(r"else if \(viewerHref\) \{(.*?)\n  \} else", source, re.DOTALL)
+    assert viewer and "href={viewerHref}" in viewer.group(1) and "onClick" not in viewer.group(1)
+    assert "partialHref={viewerHref}" in source
+
+
+def test_partial_excel_is_a_button_for_editors_and_a_link_for_viewers():
+    source = ui_source("components/ProgressCard.jsx")
+    assert re.search(r"\{canEdit && total > 0 && \(\s*<Button.*?onClick=\{onExport\}", source, re.DOTALL)
+    assert re.search(r"\{!canEdit && partialHref && \(\s*<Button[^>]*href=\{partialHref\}", source, re.DOTALL)
+
+
+def test_runs_list_shows_the_queue_position():
+    assert "run.queue_position" in ui_source("pages/RunsPage.jsx")
+
+
+def test_placeholder_page_has_a_fallback_for_an_unknown_page():
+    source = ui_source("pages/PlaceholderPage.jsx")
+    assert "PAGES[page] ??" in source and "RESTRICTED[page] ??" in source
+    assert "RESTRICTED[page]." not in source and "PAGES[page];" not in source
+
+
+@pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])
+def test_empty_runs_page_shows_create_actions_to_editors_only(action):
+    body = empty_state_source()
+    guarded = re.search(r"\{canEdit && \(.*?\n\s*\)\}", body, re.DOTALL)
+    assert guarded, "the create actions are not behind canEdit"
+    assert action in guarded.group(0)
+    assert action not in body.replace(guarded.group(0), "")

@@ -14,10 +14,10 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any, Callable
 
-from sqlalchemy import func, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, select, text, update
+from sqlalchemy.orm import Session, aliased
 
-from ..db.base import utcnow
+from ..db.base import as_utc, utcnow
 from ..db.models import Run
 from . import lifecycle
 
@@ -44,6 +44,74 @@ def count_leased(session: Session, now: dt.datetime) -> int:
     ).scalar_one())
 
 
+def _waiting(now: dt.datetime, run: Any = Run) -> tuple[Any, ...]:
+    """Filter of a run that a worker may claim now; shared by the claim and the queue
+    position so the two cannot drift. A lease is live while ``lease_until > now`` (the
+    same test as ``count_leased`` and ``heartbeat``), so a lease that ends exactly at
+    ``now`` is free: every query splits the runs at the same instant."""
+    return (
+        run.status.in_(lifecycle.CLAIMABLE),
+        run.cancel_requested.is_(False),
+        (run.lease_until.is_(None)) | (run.lease_until <= now),
+    )
+
+
+def _claim_order(run: Any = Run) -> Any:
+    """Moment a run joined the line. ``queued_at`` is set when the run becomes queued;
+    runs that never were queued (and rows from before the column) use ``created_at``."""
+    return func.coalesce(run.queued_at, run.created_at)
+
+
+def _is_waiting(run: Run, now: dt.datetime) -> bool:
+    """Python twin of ``_waiting`` for one loaded row."""
+    if run.status not in lifecycle.CLAIMABLE or run.cancel_requested:
+        return False
+    return run.lease_until is None or as_utc(run.lease_until) <= now
+
+
+def queue_positions(session: Session, runs: list[Run], now: dt.datetime) -> dict[int, int]:
+    """Place in the claim order (1 = next) of each run in ``runs`` that is waiting for a
+    worker, in one query for the whole list. A run that is not waiting has no entry.
+
+    The count has no project filter on purpose: ``installation_max_runs`` is a limit of the
+    whole installation, so runs of every project stand in the same line."""
+    now = as_utc(now)
+    ids = [run.id for run in runs if _is_waiting(run, now)]
+    if not ids:
+        return {}
+    ahead = aliased(Run)
+    stmt = (
+        select(Run.id, func.count(ahead.id))
+        .select_from(Run)
+        .outerjoin(ahead, and_(
+            *_waiting(now, ahead),
+            (_claim_order(ahead) < _claim_order())
+            | ((_claim_order(ahead) == _claim_order()) & (ahead.id < Run.id)),
+        ))
+        .where(Run.id.in_(ids))
+        .group_by(Run.id)
+    )
+    return {int(run_id): int(count) + 1 for run_id, count in session.execute(stmt)}
+
+
+def queue_position(session: Session, run: Run, now: dt.datetime) -> int | None:
+    """Place of ``run`` in the claim order, or ``None`` when it is not waiting for a worker.
+    A resumed run in a worker stage waits in the same line as a queued one."""
+    return queue_positions(session, [run], now).get(run.id)
+
+
+def cancel_if_unleased(session: Session, run_id: int, now: dt.datetime) -> bool:
+    """Cancel a queued run that no worker has leased, at once. The test and the write are one
+    UPDATE, so a worker that claims the run first wins and the caller falls back to a cancel
+    request. Does not commit."""
+    result = session.execute(
+        update(Run)
+        .where(Run.id == run_id, Run.status == lifecycle.QUEUED, Run.lease_until.is_(None))
+        .values(status=lifecycle.CANCELLED, finished_at=now, worker_credential=None, updated_at=now)
+    )
+    return bool(result.rowcount)
+
+
 def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installation_max_runs: int,
               clock: Clock = utcnow) -> Run | None:
     """Lease one run for ``worker_id`` and commit; ``None`` when nothing is claimable or
@@ -56,12 +124,8 @@ def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installat
         return None
     stmt = (
         select(Run)
-        .where(
-            Run.status.in_(lifecycle.CLAIMABLE),
-            Run.cancel_requested.is_(False),
-            (Run.lease_until.is_(None)) | (Run.lease_until < now),
-        )
-        .order_by(Run.created_at, Run.id)
+        .where(*_waiting(now))
+        .order_by(_claim_order(), Run.id)
         .limit(1)
         .with_for_update(skip_locked=True)
     )
@@ -74,6 +138,7 @@ def claim_run(session: Session, worker_id: str, *, lease_seconds: int, installat
     run.attempt = (run.attempt or 0) + 1
     if run.status == lifecycle.CREATED:
         run.status = lifecycle.QUEUED
+        run.queued_at = run.queued_at or now
     session.commit()
     return run
 
@@ -86,7 +151,7 @@ def finalise_orphaned_cancels(session: Session, now: dt.datetime) -> int:
     result = session.execute(
         update(Run)
         .where(Run.cancel_requested.is_(True), Run.status.in_(lifecycle.CLAIMABLE),
-               (Run.lease_until.is_(None)) | (Run.lease_until < now))
+               (Run.lease_until.is_(None)) | (Run.lease_until <= now))
         .values(status=lifecycle.CANCELLED, finished_at=now, lease_owner=None, lease_until=None,
                 worker_credential=None, updated_at=now)
     )

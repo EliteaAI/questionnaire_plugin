@@ -9,8 +9,15 @@ export const PAGES = {
   settings: { title: 'Settings', description: 'For project admins. Prompts, models and run limits.' },
 }
 
+const RESTRICTED = {
+  settings: { heading: 'Admins only', text: 'Settings are available to project admins.' },
+  chat: { heading: 'Editors only', text: 'Chat is available to project editors and admins. Viewers can read runs and download Excel.' },
+}
+
 export default function PlaceholderPage({ page, restricted = false }) {
-  const { title, description } = PAGES[page]
+  // An unknown page name still renders a page instead of crashing the whole app.
+  const { title, description } = PAGES[page] ?? { title: 'Page', description: 'This page is not available.' }
+  const notice = RESTRICTED[page] ?? { heading: 'Not available', text: 'You do not have access to this page.' }
   return (
     <Box component="section" aria-labelledby={`${page}-h`}>
       <PageHeader id={`${page}-h`} title={title} description={description} />
@@ -26,10 +33,10 @@ export default function PlaceholderPage({ page, restricted = false }) {
         </Box>
       )}
       <Paper variant="outlined" sx={{ p: 4 }}>
-        <Typography component="h2" variant="h2">{restricted ? 'Admins only' : 'Coming in a later milestone'}</Typography>
+        <Typography component="h2" variant="h2">{restricted ? notice.heading : 'Coming in a later milestone'}</Typography>
         <Typography color="text.secondary" sx={{ mt: 1 }}>
           {restricted
-            ? 'Settings are available to project admins.'
+            ? notice.text
             : `The ${title} area is not available yet. It arrives in a later milestone.`}
         </Typography>
       </Paper>

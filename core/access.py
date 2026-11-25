@@ -13,6 +13,8 @@ from .platform.roles import RoleSet
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # Server-side admin-only areas (hidden in the UI as well, but enforced here).
 ADMIN_PREFIXES = ("/backend/settings", "/backend/gold-sets", "/backend/evaluations")
+# Editor-only areas: a viewer is refused even to read them (the UI hides Chat from viewers too).
+EDITOR_PREFIXES = ("/backend/chat",)
 API_PREFIX = "/backend/"
 
 
@@ -28,9 +30,13 @@ def decide(method: str, path: str, roles: RoleSet) -> Decision:
         return Decision(False, "not_member")
     if any(path == prefix or path.startswith(prefix + "/") for prefix in ADMIN_PREFIXES):
         return Decision(roles.is_admin, "admin_only")
+    if any(path == prefix or path.startswith(prefix + "/") for prefix in EDITOR_PREFIXES):
+        return Decision(roles.can_edit, "editor_only")
     if method == "DELETE":
         return Decision(roles.is_admin, "admin_only")
     if method in READ_METHODS:
         return Decision(True)
-    # POST / PUT / PATCH: editors and admins; viewers are read-only (decision 2026-11-05).
+    # POST / PUT / PATCH: editors and admins. A viewer reads and downloads; the export build
+    # stays with editors because it writes a file to the project storage, which the platform
+    # refuses for the viewer role.
     return Decision(roles.can_edit, "read_only")

@@ -17,10 +17,11 @@ from ..core.crypto import CredentialError
 from ..core.db.base import as_utc, utcnow
 from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
-from ..core.export.service import create_export, export_to_dict
+from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
+from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import clamp_page, run_to_dict
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
@@ -62,7 +63,8 @@ def _capture_credential(module, actor, run):
 def _body(session, actor, run):
     exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                               .order_by(RunExport.id.desc())).scalars().all()
-    return run_to_dict(run, exports=[export_to_dict(e) for e in exports])
+    return run_to_dict(run, exports=[export_to_dict(e) for e in exports],
+                       queue_position=queue_position(session, run, utcnow()))
 
 
 class Route:
@@ -127,6 +129,7 @@ class Route:
                 return _error(400, "one of the sources no longer exists")
             _capture_credential(self, actor, run)
             run.status = lifecycle.QUEUED
+            run.queued_at = utcnow()
             run.started_by = actor.user_id
             run.pause_reason = None
             run.error = None
@@ -156,6 +159,7 @@ class Route:
             _capture_credential(self, actor, run)
             target = run.stage if run.stage in lifecycle.WORKER_STAGES else lifecycle.QUEUED
             run.status = target
+            run.queued_at = utcnow()        # a resumed run takes its place at the end of the line
             run.pause_reason = None
             run.error = None
             _event(session, actor, run, f"run resumed at {run.stage or 'start'}")
@@ -189,6 +193,9 @@ class Route:
                 run.status = lifecycle.CANCELLED
                 run.finished_at = utcnow()
                 run.worker_credential = None
+            elif run.status == lifecycle.QUEUED and cancel_if_unleased(session, run.id, utcnow()):
+                # No worker holds the run, so nobody is left to honour a cancel request: it ends now.
+                session.refresh(run)
             else:
                 run.cancel_requested = True      # the worker cancels at the next checkpoint
             _event(session, actor, run, "cancel requested")
@@ -288,13 +295,30 @@ class Route:
             return _error(404, "export file is gone")
         except PlatformError as exc:
             return _platform_error(exc)
-        filename = key.rsplit("/", 1)[-1]
-        response = flask.make_response(data, 200)
-        response.headers["Content-Type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        return _xlsx_response(data, key.rsplit("/", 1)[-1])
+
+    @web.route("/backend/runs/<int:run_id>/workbook", methods=["GET"])
+    def api_run_workbook(self, run_id):
+        """Excel file of the run as it stands now, built in memory and never stored. A viewer
+        uses it when no export exists: the platform refuses a file write to that role."""
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status == lifecycle.DRAFT:
+                return _error(409, "the run has not started")
+            built = build_workbook(session, actor.project_id, run)
+        if not built.row_count:
+            return _error(409, "the run has no questions yet")
+        return _xlsx_response(built.data, built.filename)
+
+
+def _xlsx_response(data: bytes, filename: str):
+    response = flask.make_response(data, 200)
+    response.headers["Content-Type"] = EXPORT_CONTENT_TYPE
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _question_dict(q: RunQuestion) -> dict:

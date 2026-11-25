@@ -13,6 +13,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Protocol
 
+ADMIN_ROLES = frozenset({"admin", "super_admin"})
+EDITOR_ROLES = frozenset({*ADMIN_ROLES, "editor"})
+
 
 @dataclass(frozen=True)
 class RoleSet:
@@ -26,17 +29,17 @@ class RoleSet:
 
     @property
     def is_admin(self) -> bool:
-        # Same rule as pylon_main ``admin_check_user_is_admin``: any role whose name
-        # contains "admin".
-        return any("admin" in name.lower() for name in self.names)
-
-    @property
-    def is_viewer_only(self) -> bool:
-        return self.is_member and all(name.lower() == "viewer" for name in self.names)
+        # Stricter than pylon_main ``admin_check_user_is_admin`` (any name that contains
+        # "admin"): a role such as "not-admin" must not open Settings, so the name must be
+        # exactly "admin". "super_admin" is a platform role that the auth_core migration
+        # 202604161400 adds as a project role, and its members administer the app too.
+        return any(name.lower() in ADMIN_ROLES for name in self.names)
 
     @property
     def can_edit(self) -> bool:
-        return self.is_member and not self.is_viewer_only
+        # An allowlist, not "anything but viewer": the platform lets a project define its own
+        # role names, and an unknown role must fail closed to read-only.
+        return any(name.lower() in EDITOR_ROLES for name in self.names)
 
     @classmethod
     def of(cls, names: Iterable[str]) -> "RoleSet":
