@@ -401,3 +401,83 @@ def test_resume_honours_a_pending_cancel(env):
     with sf() as s:
         run = s.get(Run, rid)
         assert run.status == lifecycle.CANCELLED and run.cancel_requested is True and run.worker_credential is None
+
+
+# What a user receives for a Word questionnaire: the run goes through sync and extraction on the fake platform and the
+# scripted model, then every check reads the routes of the app, never the database rows.
+APPROVED_WORD_QUESTIONS = [
+    ("1.", "Is there an information security policy?"),
+    ("2.", "Who approves the policy?"),
+    ("2.1.", "Is the approval recorded?"),
+    ("A-04", "Is access reviewed every quarter?"),
+    ("Q12)", "Are leavers removed within a day?"),
+    ("1.2", "Is multi-factor authentication used?"),
+    ("T-1", "Is data encrypted at rest?"),
+    ("T-2", "Is data encrypted in transit?"),
+]
+
+
+@pytest.fixture
+def word_run(env):
+    from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunContext, StageRunner, stage_set_by_name
+    from plugins.questionnaire_plugin.core.runs.leasing import claim_run
+    from plugins.questionnaire_plugin.tests.fakes import sample_questionnaire_document, services
+
+    c, _fake, sf = env
+    document = sample_questionnaire_document()
+    srv = services(docx=document)
+    srv.platform.upload_artifact(P1, "questionnaire-1-src-1", "Handbook.pdf", b"%PDF")      # the source needs one file to sync
+    with sf() as s:
+        run = Run(project_id=P1, name="Word", status=lifecycle.QUEUED, source_ids=[1], worker_credential=b"fake",
+                  files=[{"name": "questionnaire.docx", "size": len(document), "key": "runs/1/input/questionnaire.docx"}])
+        s.add(run); s.commit()
+        rid = run.id
+    with sf() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=rid, project_id=P1, session_factory=sf, lease=LeaseHandle("w1"), services=srv)
+    assert StageRunner(stage_set_by_name("m1")[:2], sf).run(ctx) == lifecycle.FINISHED
+    return c, rid
+
+
+def _listed_questions(c, rid):
+    page = c.get(f"/backend/runs/{rid}/answers?limit=100", headers=hdr(VIEWER))
+    assert page.status_code == 200, page.get_data(as_text=True)
+    return [(i["question"]["client_number"], i["question"]["text_original"]) for i in page.get_json()["items"]]
+
+
+def test_word_questionnaire_lists_the_approved_numbers_and_texts_in_order(word_run):
+    c, rid = word_run
+    assert _listed_questions(c, rid) == APPROVED_WORD_QUESTIONS
+    assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["progress"]["total"] == len(APPROVED_WORD_QUESTIONS)
+
+
+def test_word_questionnaire_skipped_report_lists_header_and_instruction_rows_not_the_questions(word_run):
+    c, rid = word_run
+    extraction = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["progress"]["extraction"]
+    skipped = {e["text"]: e["reason"] for e in extraction["skipped"]}
+    assert skipped["Instructions"] == "heading"
+    assert skipped["Answer every question and name the evidence you used."] == "not_a_question"
+    assert skipped["No. | Question"] == "not_a_question"
+    assert extraction["skipped_total"] == len(extraction["skipped"]) == 7
+    counted = {text for _number, text in _listed_questions(c, rid)}
+    assert counted.isdisjoint(skipped), counted & set(skipped)
+    assert len(counted) == len(APPROVED_WORD_QUESTIONS)
+
+
+def test_word_questionnaire_shows_the_detected_language_and_an_editor_changes_it_without_new_extraction(word_run):
+    c, rid = word_run
+    detail = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()
+    assert detail["language"] == "en"
+    before = (_listed_questions(c, rid), detail["progress"]["extraction"])
+    changed = c.post(f"/backend/runs/{rid}/language", json={"language": "de"}, headers=hdr(EDITOR))
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    after_detail = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()
+    assert after_detail["language"] == "de"
+    assert (_listed_questions(c, rid), after_detail["progress"]["extraction"]) == before
+
+
+def test_word_questionnaire_language_change_is_refused_for_a_viewer_and_keeps_the_detected_language(word_run):
+    c, rid = word_run
+    refused = c.post(f"/backend/runs/{rid}/language", json={"language": "de"}, headers=hdr(VIEWER))
+    assert refused.status_code == 403, refused.get_data(as_text=True)
+    assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["language"] == "en"
