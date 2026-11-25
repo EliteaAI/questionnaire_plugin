@@ -45,6 +45,24 @@ def test_partial_excel_is_a_button_for_editors_and_a_link_for_viewers():
     assert re.search(r"\{!canEdit && partialHref && \(\s*<Button[^>]*href=\{partialHref\}", source, re.DOTALL)
 
 
+def test_start_answering_after_review_is_for_editors_only_and_polling_stops_there():
+    source = ui_source("pages/RunPage.jsx")
+    alert = re.search(r"\{run\.status === 'review_pending' && \((.*?)\n        \)\}", source, re.DOTALL)
+    assert alert, "no notice for a run that waits for the review"
+    assert re.search(r"action=\{me\.can_edit \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start answering</Button> : null\}", alert.group(1))
+    assert source.count("Start answering") == 1
+    assert "'review_pending'" in ui_source("lib/runs.js").split("SETTLED_STATUSES")[1].splitlines()[0]
+    assert "'review_pending'" not in ui_source("lib/runs.js").split("LIVE_STATUSES")[1].splitlines()[0]
+
+
+def test_new_run_review_checkbox_is_off_by_default_and_sent_only_when_ticked():
+    source = ui_source("pages/NewRunPage.jsx")
+    assert "const [review, setReview] = useState(false)" in source
+    assert "Review questions before answering" in source and "checked={review}" in source
+    assert "disabled={locked}" in re.search(r"<Checkbox checked=\{review\}.*?/>", source).group(0)
+    assert "review_questions: review || undefined" in source
+
+
 def test_runs_list_shows_the_queue_position():
     assert "run.queue_position" in ui_source("pages/RunsPage.jsx")
 

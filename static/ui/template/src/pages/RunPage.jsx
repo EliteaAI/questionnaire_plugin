@@ -124,6 +124,14 @@ export default function RunPage({ id, me }) {
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
         {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)}>{actionError}</Alert>}
         {run.status === 'draft' && <Alert severity="info" variant="outlined">This run has not started yet. Files are still being added.</Alert>}
+        {run.status === 'review_pending' && (
+          <Alert
+            severity="info" variant="outlined"
+            action={me.can_edit ? <Button color="inherit" size="small" disabled={busy} onClick={() => act('start')}>Start answering</Button> : null}
+          >
+            The questions are ready. Check them, then start answering.
+          </Alert>
+        )}
         {live && (
           <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} partialHref={viewerHref} />
         )}
