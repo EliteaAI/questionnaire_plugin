@@ -1,7 +1,7 @@
-"""Migration 0005 adds the two partial indexes that serve the catalog search of a large source.
+"""Migration 0006 adds the two partial indexes that serve the catalog search of a large source.
 
 The full chain cannot run on SQLite, so the test runs upgrade() and downgrade() of revision
-0005 in offline mode and compares the PostgreSQL SQL with what the model declares."""
+0006 in offline mode and compares the PostgreSQL SQL with what the model declares."""
 
 import importlib.util
 import io
@@ -18,7 +18,7 @@ INDEXES = ("ix_catalog_item_source_name", "ix_catalog_item_source_category")
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("migration_0005", VERSIONS / "0005_catalog_item_search.py")
+    spec = importlib.util.spec_from_file_location("migration_0006", VERSIONS / "0006_catalog_item_search.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -53,9 +53,9 @@ def test_downgrade_drops_catalog_search_indexes():
         assert f"DROP INDEX {name}" in sql
 
 
-def test_migration_follows_0004_and_matches_the_model():
+def test_migration_follows_0005_and_matches_the_model():
     module = _load()
-    assert module.down_revision == "0004_run_queued_at" and module.revision == "0005_catalog_item_search"
+    assert module.down_revision == "0005_context_snapshot" and module.revision == "0006_catalog_item_search"
     upgrade_sql = _sql_of("upgrade")
     for name in INDEXES:
         assert _model_ddl(name).rstrip(";") in upgrade_sql

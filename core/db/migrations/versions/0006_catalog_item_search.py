@@ -4,8 +4,8 @@ The catalog search of a source with thousands of items filters by a name fragmen
 exact category and pages the result. Both indexes cover only live rows (removed_at IS NULL),
 so rows that a sync removed do not grow them. No column changes and no backfill.
 
-Revision ID: 0005_catalog_item_search
-Revises: 0004_run_queued_at
+Revision ID: 0006_catalog_item_search
+Revises: 0005_context_snapshot
 
 """
 from collections.abc import Sequence
@@ -14,8 +14,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # Alembic reads these four names from the module by attribute; no code here uses them.
-revision: str = "0005_catalog_item_search"  # NOSONAR
-down_revision: str | None = "0004_run_queued_at"  # NOSONAR
+revision: str = "0006_catalog_item_search"  # NOSONAR
+down_revision: str | None = "0005_context_snapshot"  # NOSONAR
 branch_labels: str | Sequence[str] | None = None  # NOSONAR
 depends_on: str | Sequence[str] | None = None  # NOSONAR
 

@@ -101,7 +101,7 @@ class CatalogItem(ProjectScoped, Base):
 
 
 # The catalog search filters live rows of one source by a name fragment or an exact category.
-# Migration 0005 spells the same indexes out; a test keeps the two equal. The category index
+# Migration 0006 spells the same indexes out; a test keeps the two equal. The category index
 # is declared after the class because its expression reads the mapped JSON column.
 Index("ix_catalog_item_source_name", CatalogItem.source_id, sa_text("lower(name)"),
       postgresql_where=sa_text("removed_at IS NULL"))
