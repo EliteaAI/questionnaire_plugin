@@ -43,13 +43,23 @@ No service publishes a host port. The platform reaches the app through its `ui_h
    ```
    git clone -b main https://github.com/EliteaAI/questionnaire_plugin.git pylon_questionnaire/plugins/questionnaire_plugin
    ```
-3. Create the env files and fill every `<placeholder>` (see the variable table below):
+3. Create the env files, fill every empty secret and replace every `<placeholder>` (see the variable table below):
    ```
    cp envs/override.env.example envs/override.env
    cp envs/db.env.example envs/db.env
    ```
-   The password in `envs/db.env` and the password in `QUESTIONNAIRE_DATABASE_URL` must be the same. If the password
-   has special characters, URL-encode it in the URL.
+   The example files leave every secret empty on purpose, with a comment above it that says how to make the value.
+   A secret that you forget makes the app refuse to start (or the database refuse to initialise), and no public
+   placeholder can run by mistake. The URL `QUESTIONNAIRE_DATABASE_URL` holds the text `<db-password>`: replace it.
+   The password in `envs/db.env` (`POSTGRES_PASSWORD`) and the password in `QUESTIONNAIRE_DATABASE_URL` must be the same.
+   If the password has special characters, URL-encode it in the URL.
+
+   PostgreSQL applies `POSTGRES_PASSWORD` only when the volume `questionnaire_pgdata` is first created. To change the
+   password later, run `ALTER ROLE` in the database, or remove and create the volume again (this deletes the data).
+
+   The bundled database joins the platform network, so other containers on that network can reach its port 5432
+   (the password protects it). To avoid this, put `questionnaire_db` on a private network that only
+   `pylon_questionnaire` and `questionnaire_worker` also join.
 4. Give the Pylon user (`33:33`) write access to the data folder:
    ```
    sudo chown -R 33:33 pylon_questionnaire
@@ -58,6 +68,9 @@ No service publishes a host port. The platform reaches the app through its `ui_h
    ```
    docker compose --profile ui-build run --rm questionnaire_ui_build
    ```
+   The build job runs as user `33:33` too, so the folder must belong to `33:33` (step 4). Otherwise `npm ci` fails with
+   `EACCES`. The build in the update step runs as the same user.
+
    The result is `pylon_questionnaire/plugins/questionnaire_plugin/static/ui/dist`. Without it the UI page answers 404.
 6. Start the app:
    ```
@@ -101,7 +114,13 @@ A variable that `override.env` sets with an empty value replaces the default, so
 | `PYLON_IMAGE` (shell or `.env`) | no | `ghcr.io/eliteaai/pylon:1.2.31` | no |
 | `PLATFORM_NETWORK` (shell or `.env`) | no | `centry_centry` | no |
 
-Generate the secrets with:
+Two processes read these variables. The API (`pylon_questionnaire`) reads the keys that
+`pylon_questionnaire/configs/questionnaire_plugin.yml` maps from them. The worker (`questionnaire_worker`) reads
+the environment directly. These variables are read by the worker only; the API ignores them, so they are not mapped in the YAML:
+`QUESTIONNAIRE_WORKER_MAX_RUNS`, `QUESTIONNAIRE_POLL_SECONDS`, `QUESTIONNAIRE_STAGE_SET`, `QUESTIONNAIRE_LOG_LEVEL`,
+`QUESTIONNAIRE_SCHEMA_WAIT_SECONDS`, `QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS`. The API log level comes from `log.level` in `pylon.yml`.
+
+Generate the secrets with (the example files repeat these commands):
 
 ```
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"                                  # UI_HOST_SHARED_SECRET
@@ -122,7 +141,8 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 
 ### Check the deployment
 
-1. `docker compose ps` shows `questionnaire_db` and `pylon_questionnaire` as `healthy`.
+1. `docker compose ps` shows `questionnaire_db` and `pylon_questionnaire` as `healthy`. The health check of
+   `pylon_questionnaire` calls the same `/health` route as step 2 and passes only with `UP` and `at_head`.
 2. The health route answers `UP` and `at_head`. It needs no secret:
    ```
    docker compose exec pylon_questionnaire python3 -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8080/health', timeout=5).read().decode())"

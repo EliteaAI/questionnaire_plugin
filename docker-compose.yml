@@ -30,7 +30,9 @@ services:
     # The first start installs the plugin requirements, which takes about 20 minutes,
     # so the start period is long. A failed probe inside the period does not count.
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/readyz/', timeout=5)"]
+      # /health of the plugin (routes/health.py): 404 until the plugin is loaded, 503 while the database is
+      # unreachable, and the body says "migrating" until the schema is at head. Only UP and at_head pass.
+      test: ["CMD", "python3", "-c", "import json, urllib.request as u; d = json.load(u.urlopen('http://127.0.0.1:8080/health', timeout=5)); raise SystemExit(0 if d.get('status') == 'UP' and d.get('database') == 'at_head' else 1)"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -88,7 +90,8 @@ services:
     networks:
       - platform
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U questionnaire -d questionnaire"]
+      # $$ keeps Compose from expanding the variables: the shell in the container reads them from db.env.
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
       timeout: 5s
       retries: 10
