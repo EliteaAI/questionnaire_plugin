@@ -169,12 +169,14 @@ def m1(session_factory, sqlite_url):
 M1_OBJECT_READS = [
     ("GET", "/backend/sources/{sid}", None),
     ("GET", "/backend/sources/{sid}/syncs", None),
+    ("GET", "/backend/sources/{sid}/catalog", None),
     ("GET", "/backend/runs/{rid}/answers", None),
     ("GET", "/backend/runs/{rid}/exports", None),
     ("GET", "/backend/runs/{rid}/exports/{eid}/download", None),
 ]
 M1_OBJECT_WRITES = [
     ("POST", "/backend/sources/{sid}/files", {"files": [{"name": "a.pdf"}]}),
+    ("PATCH", "/backend/sources/{sid}", {"name": "renamed"}),
     ("POST", "/backend/sources/{sid}/sync", {}),
     ("POST", "/backend/runs/{rid}/files", {"files": [{"name": "a.xlsx"}]}),
     ("POST", "/backend/runs/{rid}/start", None),

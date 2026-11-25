@@ -436,6 +436,7 @@ class SourceService:
             session.rollback()
             raise SourceError("a sync is already running for this source")
         session.commit()
+        session.refresh(source)   # the UPDATE bypassed the object, so it still holds the old state
 
     def _release_failed(self, session: Session, project_id: int, source_id: int, message: str) -> None:
         """Store the error of a sync that never started and free the slot (own commit, see above)."""

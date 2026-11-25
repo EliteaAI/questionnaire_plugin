@@ -342,3 +342,107 @@ def test_stale_claim_is_taken_over_by_exactly_one_poller(session_factory):
         assert out is None or out.status in ("finished", "running")
     finally:
         first.close(); second.close()
+
+
+SP_BODY = {"name": "Team", "type": "sharepoint",
+           "settings": {"site_url": "https://example.sharepoint.com/sites/team", "credential": "sp-cred"}}
+
+
+def _sharepoint_client(app):
+    app.platform.configurations += [
+        {"type": "sharepoint", "elitea_title": "sp-cred", "label": "SP cred", "project_id": 1, "shared": False},
+        {"type": "sharepoint", "elitea_title": "shared-cred", "label": "Shared", "project_id": 7, "shared": True},
+        {"type": "sharepoint", "elitea_title": "personal", "label": "Mine", "project_id": 999, "shared": False}]
+    app.platform.tool_results["get_files_list"] = [{"Name": "A.docx", "Path": "/a/A.docx"}]
+    return app.test_client()
+
+
+def _catalog(sf, source_id, items):
+    with sf() as s:
+        s.add_all([CatalogItem(project_id=P, source_id=source_id, item_key=f"k{i}", kind="file", name=n,
+                               metadata_={"category": c} if c else {}) for i, (n, c) in enumerate(items)])
+        s.commit()
+
+
+def test_patch_is_refused_while_a_sync_runs_and_for_a_type_change(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR)).status_code == 202
+    running = c.patch(f"/backend/sources/{sid}", json={"settings": {"path": "Docs"}}, headers=hdr(EDITOR))
+    assert running.status_code == 409, running.data
+    assert c.patch(f"/backend/sources/{sid}", json={"type": "other_toolkit"}, headers=hdr(EDITOR)).status_code == 400
+    assert c.patch(f"/backend/sources/{sid}", json={"name": "x"}, headers=hdr(VIEWER)).status_code == 403
+
+
+def test_patch_stores_new_settings_and_asks_for_a_new_sync(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    response = c.patch(f"/backend/sources/{sid}", json={"name": "Renamed", "settings": {"path": "Docs"}}, headers=hdr(EDITOR))
+    assert response.status_code == 200, response.data
+    data = response.get_json()
+    assert data["name"] == "Renamed" and data["settings"]["path"] == "Docs" and data["status_line"] == "needs_sync"
+    assert "upload" not in data
+    plain = c.patch(f"/backend/sources/{sid}", json={"settings": {"site_url": "http://plain.example"}}, headers=hdr(EDITOR))
+    assert plain.status_code == 400
+
+
+def test_catalog_search_filters_by_name_and_category_and_pages(app, session_factory):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    _catalog(session_factory, sid, [(f"Doc {i:04d}", "Legal" if i % 2 else "HR") for i in range(2000)])
+    url = f"/backend/sources/{sid}/catalog"
+    page = c.get(url + "?limit=50&offset=1950", headers=hdr(VIEWER)).get_json()
+    assert page["total"] == 2000 and len(page["items"]) == 50 and page["categories"] == ["HR", "Legal"]
+    assert page["items"][0]["name"] == "Doc 1950"
+    found = c.get(url, query_string={"q": "DOC 0007"}, headers=hdr(VIEWER)).get_json()
+    assert [i["name"] for i in found["items"]] == ["Doc 0007"]
+    assert c.get(url + "?category=Legal", headers=hdr(VIEWER)).get_json()["total"] == 1000
+    assert c.get(url, query_string={"q": "x" * 201}, headers=hdr(VIEWER)).status_code == 400
+
+
+def test_catalog_search_treats_wildcards_as_text(app, session_factory):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    _catalog(session_factory, sid, [("100% done", None), ("under_score", None), ("plain", None), ("back\\slash", None)])
+
+    def names(q):
+        body = c.get(f"/backend/sources/{sid}/catalog", query_string={"q": q}, headers=hdr(VIEWER)).get_json()
+        return [i["name"] for i in body["items"]]
+
+    assert names("%") == ["100% done"] and names("_") == ["under_score"] and names("\\") == ["back\\slash"]
+
+
+def test_credential_picker_lists_project_and_shared_rows_without_secrets(app):
+    c = _sharepoint_client(app)
+    items = c.get("/backend/sources/credentials", headers=hdr(VIEWER)).get_json()["items"]
+    assert [i["elitea_title"] for i in items] == ["sp-cred", "shared-cred"]
+    assert all(set(i) == {"elitea_title", "label", "shared"} for i in items)
+    personal = {**SP_BODY, "settings": {**SP_BODY["settings"], "credential": "personal"}}
+    assert c.post("/backend/sources", json=personal, headers=hdr(EDITOR)).status_code == 400
+
+
+def test_sharepoint_source_made_by_one_editor_syncs_for_another(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    response = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(ADMIN))
+    assert response.status_code == 202, response.data
+    assert response.get_json()["status_line"] == "syncing"
+
+
+def test_toolkit_pickers_hide_app_toolkits_and_list_indexes(app):
+    c = _sharepoint_client(app)
+    c.post("/backend/sources", json={"name": "Lib"}, headers=hdr(EDITOR))      # the app makes its own toolkit
+    mine = app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    app.platform.index_states[mine["id"]] = [IndexMeta(state="completed", indexed=4, index_name="wiki")]
+    items = c.get("/backend/sources/toolkits", headers=hdr(VIEWER)).get_json()["items"]
+    assert [t["name"] for t in items] == ["Wiki"]
+    indexes = c.get(f"/backend/sources/toolkits/{mine['id']}/indexes", headers=hdr(VIEWER)).get_json()["items"]
+    assert indexes == [{"index_name": "wiki", "state": "completed", "indexed": 4}]
+    assert c.get("/backend/sources/toolkits/999/indexes", headers=hdr(VIEWER)).status_code == 404
+
+
+def test_files_cannot_be_registered_on_a_toolkit_source(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    response = c.post(f"/backend/sources/{sid}/files", json={"files": [{"name": "a.pdf"}]}, headers=hdr(EDITOR))
+    assert response.status_code == 400 and "Uploaded files" in response.get_json()["error"]
