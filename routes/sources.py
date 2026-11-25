@@ -95,7 +95,7 @@ class Route:
     def api_sources_create(self):
         actor = current_actor()
         try:
-            data = validate_new_source(_json_body())
+            data = validate_new_source(_json_body(), self.settings.sharepoint_extra_hosts)
         except SourceError as exc:
             return _error(400, str(exc))
         with self.session_factory() as session:
@@ -136,7 +136,7 @@ class Route:
             if source is None or source.is_deleted:
                 return _error(404, "not found")
             try:
-                data = validate_source_patch(payload, source.type)
+                data = validate_source_patch(payload, source.type, self.settings.sharepoint_extra_hosts)
                 _service(self, _platform(self)).patch_source(actor.project_id, source, data)
                 session.commit()
             except SourceError as exc:

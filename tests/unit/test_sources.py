@@ -384,6 +384,11 @@ def test_patch_stores_new_settings_and_asks_for_a_new_sync(app):
     assert "upload" not in data
     plain = c.patch(f"/backend/sources/{sid}", json={"settings": {"site_url": "http://plain.example"}}, headers=hdr(EDITOR))
     assert plain.status_code == 400
+    other_host = c.patch(f"/backend/sources/{sid}", json={"settings": {"site_url": "https://evil.example/sites/a"}}, headers=hdr(EDITOR))
+    assert other_host.status_code == 400 and "SharePoint" in other_host.get_json()["error"], other_host.data
+    other_create = c.post("/backend/sources", json={**SP_BODY, "settings": {**SP_BODY["settings"], "site_url": "https://evil.example/s"}},
+                          headers=hdr(EDITOR))
+    assert other_create.status_code == 400, other_create.data
 
 
 def test_catalog_search_filters_by_name_and_category_and_pages(app, session_factory):

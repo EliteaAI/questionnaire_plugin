@@ -13,10 +13,11 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0005_catalog_item_search"
-down_revision: str | None = "0004_run_queued_at"
-branch_labels: str | Sequence[str] | None = None
-depends_on: str | Sequence[str] | None = None
+# Alembic reads these four names from the module by attribute; no code here uses them.
+revision: str = "0005_catalog_item_search"  # NOSONAR
+down_revision: str | None = "0004_run_queued_at"  # NOSONAR
+branch_labels: str | Sequence[str] | None = None  # NOSONAR
+depends_on: str | Sequence[str] | None = None  # NOSONAR
 
 LIVE_ROWS = "removed_at IS NULL"
 

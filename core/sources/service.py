@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -55,6 +56,8 @@ MAX_TOOLKIT_PAGES = 20        # 2000 toolkits; a project with more shows the fir
 SHAREPOINT_LIMIT_FILES = 5000   # the SDK default is 1000; a source can hold more items
 LISTING_LOCK = dt.timedelta(minutes=15)
 SHAREPOINT_SETTINGS = ("site_url", "site_path", "path", "library")
+# Sovereign clouds and custom domains come from the setting ``sharepoint_extra_hosts``.
+SHAREPOINT_DOMAINS = ("sharepoint.com",)
 # Fields a client may send in ``settings`` per source type.
 SETTING_FIELDS = {
     SOURCE_TYPE_UPLOADED_FILES: frozenset(),
@@ -828,7 +831,7 @@ def apply_settings(source: Source, settings: dict[str, Any]) -> set[str]:
     return changed
 
 
-def validate_new_source(payload: Any) -> dict[str, Any]:
+def validate_new_source(payload: Any, extra_hosts: Sequence[str] = ()) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise SourceError("body must be a JSON object")
     unknown = set(payload) - {"name", "type", "role", "settings"}
@@ -839,10 +842,11 @@ def validate_new_source(payload: Any) -> dict[str, Any]:
         raise SourceError(f"type must be one of {sorted(SETTING_FIELDS)}")
     return {"name": _valid_name(payload.get("name")), "type": source_type,
             "role": _valid_role(payload.get("role", "primary")),
-            "settings": _valid_settings(source_type, payload.get("settings"), partial=False)}
+            "settings": _valid_settings(source_type, payload.get("settings"), partial=False,
+                                        extra_hosts=extra_hosts)}
 
 
-def validate_source_patch(payload: Any, source_type: str) -> dict[str, Any]:
+def validate_source_patch(payload: Any, source_type: str, extra_hosts: Sequence[str] = ()) -> dict[str, Any]:
     """Body of ``PATCH /sources/{id}``: name, role, enabled and the settings of the source's type."""
     if not isinstance(payload, dict):
         raise SourceError("body must be a JSON object")
@@ -861,7 +865,7 @@ def validate_source_patch(payload: Any, source_type: str) -> dict[str, Any]:
             raise SourceError("enabled must be true or false")
         data["enabled"] = payload["enabled"]
     if "settings" in payload:
-        data["settings"] = _valid_settings(source_type, payload["settings"], partial=True)
+        data["settings"] = _valid_settings(source_type, payload["settings"], partial=True, extra_hosts=extra_hosts)
     if not data:
         raise SourceError("nothing to change")
     return data
@@ -889,7 +893,17 @@ def _valid_text(field: str, value: Any, limit: int, *, required: bool) -> str:
     return value.strip()
 
 
-def _valid_settings(source_type: str, settings: Any, *, partial: bool) -> dict[str, Any]:
+def _is_sharepoint_host(host: str | None, extra_hosts: Sequence[str]) -> bool:
+    """A host is allowed when it is a listed domain or a subdomain of one. The platform calls this
+    address with a stored credential, so an arbitrary host would be a way to send it elsewhere."""
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in (*SHAREPOINT_DOMAINS, *extra_hosts))
+
+
+def _valid_settings(source_type: str, settings: Any, *, partial: bool,
+                    extra_hosts: Sequence[str] = ()) -> dict[str, Any]:
     """Settings of one source type. A new source needs its required fields; a PATCH only checks those it sends."""
     if settings is None:
         settings = {}
@@ -908,6 +922,8 @@ def _valid_settings(source_type: str, settings: Any, *, partial: bool) -> dict[s
             parsed = urlparse(out["site_url"])
             if parsed.scheme != "https" or not parsed.netloc:
                 raise SourceError("site_url must be an https:// address")
+            if not _is_sharepoint_host(parsed.hostname, extra_hosts):
+                raise SourceError("site_url must be a SharePoint address (for example https://company.sharepoint.com/sites/team)")
         if "credential" in settings or not partial:
             out["credential"] = _valid_text("credential", settings.get("credential"), MAX_CREDENTIAL_TITLE, required=True)
     elif source_type == SOURCE_TYPE_OTHER_TOOLKIT:

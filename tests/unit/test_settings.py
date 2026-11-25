@@ -53,3 +53,14 @@ def test_runtime_and_request_clients_honour_tls_setting(monkeypatch):
     from plugins.questionnaire_plugin.core.pipeline.runtime import RunServices
     import dataclasses
     assert {f.name: f.default for f in dataclasses.fields(RunServices)}["verify_tls"] is True
+
+
+def test_sharepoint_extra_hosts_parse_from_a_list_or_text_and_refuse_a_bad_name():
+    assert Settings(database_url="sqlite://").sharepoint_extra_hosts == ()
+    from_config = Settings.from_config({"database_url": "sqlite://", "sharepoint_extra_hosts": ["SharePoint.us", ".corp.example"]})
+    assert from_config.sharepoint_extra_hosts == ("sharepoint.us", "corp.example")
+    from_env = Settings.from_env({"QUESTIONNAIRE_DATABASE_URL": "sqlite://",
+                                  "QUESTIONNAIRE_SHAREPOINT_EXTRA_HOSTS": "sharepoint.cn, sharepoint.de,,sharepoint.cn"})
+    assert from_env.sharepoint_extra_hosts == ("sharepoint.cn", "sharepoint.de")
+    with pytest.raises(SettingsError, match="bad domain"):
+        Settings.from_config({"database_url": "sqlite://", "sharepoint_extra_hosts": ["https://x.example/a"]})

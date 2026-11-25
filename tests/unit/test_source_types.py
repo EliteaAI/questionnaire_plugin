@@ -81,6 +81,41 @@ def test_invalid_source_per_type_is_refused(payload):
         validate_new_source(payload)
 
 
+@pytest.mark.parametrize("site_url", [
+    "https://evil.example/sites/team",
+    "https://sharepoint.com.evil.example/sites/team",
+    "https://evilsharepoint.com/sites/team",
+    "https://x.sharepoint.com@evil.example/sites/team",
+    "https://127.0.0.1/sites/team",
+    "https://company.sharepoint.us/sites/team",
+])
+def test_sharepoint_site_on_another_host_is_refused_on_create_and_patch(site_url):
+    with pytest.raises(SourceError, match="SharePoint address"):
+        validate_new_source({"name": "a", "type": "sharepoint", "settings": {"site_url": site_url, "credential": "c"}})
+    with pytest.raises(SourceError, match="SharePoint address"):
+        validate_source_patch({"settings": {"site_url": site_url}}, "sharepoint")
+
+
+@pytest.mark.parametrize("site_url", [
+    "https://company.sharepoint.com/sites/team",
+    "https://COMPANY.SharePoint.com:443/sites/team",
+    "https://sharepoint.com/sites/team",
+])
+def test_sharepoint_host_names_are_accepted(site_url):
+    payload = {"name": "a", "type": "sharepoint", "settings": {"site_url": site_url, "credential": "c"}}
+    assert validate_new_source(payload)["settings"]["site_url"] == site_url
+
+
+def test_listed_extra_hosts_extend_the_allowed_domains():
+    hosts = ("sharepoint.us", "docs.corp.example")
+    for site_url in ("https://gov.sharepoint.us/sites/a", "https://docs.corp.example/sites/a", "https://x.docs.corp.example/s"):
+        data = validate_new_source({"name": "a", "type": "sharepoint", "settings": {"site_url": site_url, "credential": "c"}}, hosts)
+        assert data["settings"]["site_url"] == site_url
+        assert validate_source_patch({"settings": {"site_url": site_url}}, "sharepoint", hosts)
+    with pytest.raises(SourceError, match="SharePoint address"):
+        validate_new_source({"name": "a", "type": "sharepoint", "settings": {"site_url": "https://corp.example/s", "credential": "c"}}, hosts)
+
+
 def test_patch_refuses_a_type_change_and_an_empty_body():
     with pytest.raises(SourceError, match="cannot change"):
         validate_source_patch({"type": "sharepoint"}, "uploaded_files")
