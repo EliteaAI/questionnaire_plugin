@@ -142,6 +142,12 @@ def build_snapshot(session: Session, run: Run, *, limit: int) -> dict[str, Any]:
 
 
 def cut_questions(snapshot: dict[str, Any]) -> list[int]:
-    """Ids of the questions whose context was shortened."""
-    return [int(qid) for qid, entry in (snapshot.get("questions") or {}).items() if entry.get("cut")]
+    """Ids of the questions whose overall or group context was shortened."""
+    return [int(qid) for qid, entry in (snapshot.get("questions") or {}).items()
+            if set(entry.get("cut") or {}) - {UNCUT_KEY}]
+
+
+def over_limit_questions(snapshot: dict[str, Any]) -> list[int]:
+    """Ids of the questions whose text is sent whole although it passes the limit."""
+    return [int(qid) for qid, entry in (snapshot.get("questions") or {}).items() if UNCUT_KEY in (entry.get("cut") or {})]
 

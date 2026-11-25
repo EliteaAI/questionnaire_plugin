@@ -8,7 +8,9 @@ from plugins.questionnaire_plugin.core.answering.engine import (
     CONTEXT_ONLY_FLAG, CONTEXT_ONLY_REASON, QuestionInput, R0Engine,
 )
 from plugins.questionnaire_plugin.core.contexts import service
-from plugins.questionnaire_plugin.core.db.models import Context, ContextVersion, Run, RunAnswer, RunEvent, RunQuestion
+from plugins.questionnaire_plugin.core.db.models import (
+    Config, ConfigVersion, Context, ContextVersion, Run, RunAnswer, RunEvent, RunQuestion,
+)
 from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage
 from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunContext, stage_set_by_name
 from plugins.questionnaire_plugin.core.platform.client import SearchHit
@@ -73,6 +75,21 @@ def test_no_hits_with_context_makes_one_answer_call_on_the_last_try():
     assert result.status == "suggested" and CONTEXT_ONLY_FLAG in result.flags
 
 
+def test_no_hits_last_try_asks_the_model_only_about_questions_with_context():
+    understanding = json.dumps({"items": [{"question_id": 1, "queries": ["a"]}, {"question_id": 2, "queries": ["b"]}]})
+    responses = [understanding, understanding, answer([], status="suggested", context_only=True)]
+    llm = FakeLlmClient(responses)
+    engine = R0Engine(llm, lambda query: [], PROMPTS, {"search.rephrase_retries": 1})
+    out = engine.answer_batch([QuestionInput(1, "Q1", "Opening hours of support?", "Vendor", None, "background"),
+                               QuestionInput(2, "Q2", "Name of the data centre?", "Vendor", None, None)])
+    first, second = out.results
+    answer_prompts = [c[-1]["content"] for c in llm.calls if "Evidence: none" in c[-1]["content"]]
+    assert len(answer_prompts) == 1
+    assert "Opening hours of support?" in answer_prompts[0] and "Name of the data centre?" not in answer_prompts[0]
+    assert first.status == "suggested" and CONTEXT_ONLY_FLAG in first.flags
+    assert second.status == "not_found" and second.not_found_reason == "no evidence found after rephrasing the search queries"
+
+
 def test_no_hits_with_context_and_a_not_found_reply_stays_not_found():
     responses = [UNDERSTANDING, UNDERSTANDING, json.dumps({"answers": [{"question_id": 1, "status": "not_found"}]})]
     result, _ = run_engine(responses, hits=[], context="background", retries=1)
@@ -82,11 +99,11 @@ def test_no_hits_with_context_and_a_not_found_reply_stays_not_found():
 # ------------------------------------------------------------------ the stage
 
 
-def answering_run(session_factory, rows=2):
+def answering_run(session_factory, rows=2, extra_context="Run level text."):
     """A run whose questions are extracted and whose next stage is answering."""
     xlsx = sample_questionnaire_workbook(rows_per_sheet=rows, sheets=("Vendor",))
     srv = services(xlsx=xlsx)
-    run_id, _ = _run(session_factory, srv, xlsx, extra_context="Run level text.")
+    run_id, _ = _run(session_factory, srv, xlsx, extra_context=extra_context)
     assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
     with session_factory() as s:
         run = s.get(Run, run_id)
@@ -132,9 +149,25 @@ def test_resumed_run_keeps_the_texts_it_started_with(session_factory):
     assert again == first and "Edited later." not in json.dumps(again)
 
 
-def test_stage_warns_once_when_a_question_context_is_cut(session_factory):
+def attach_overall(session_factory, run_id, text):
+    """Name a new context in the overall level of the config version the run uses."""
+    with session_factory() as s:
+        context = service.create_context(s, 1, 7, {"name": "Overall", "text": text})
+        version_id = s.query(ContextVersion).filter_by(context_id=context.id).one().id
+        config = Config(project_id=1, name="Standard", current_version=1)
+        s.add(config)
+        s.flush()
+        config_version = ConfigVersion(project_id=1, config_id=config.id, version=1, overall_context_version_ids=[version_id],
+                                       group_contexts=[], created_at=service.utcnow())
+        s.add(config_version)
+        s.flush()
+        s.get(Run, run_id).config_version_id = config_version.id
+        s.commit()
+
+
+def test_stage_warns_once_when_an_overall_context_is_shortened(session_factory):
     run_id, srv = answering_run(session_factory, rows=1)
-    attach(session_factory, run_id, "w" * 5000)
+    attach_overall(session_factory, run_id, "w" * 5000)
     with session_factory() as s:
         set_setting(s, 1, "context.max_chars_per_question", 2000, 7)
         s.commit()
@@ -142,4 +175,17 @@ def test_stage_warns_once_when_a_question_context_is_cut(session_factory):
     with session_factory() as s:
         warnings = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id, level="warning")]
         assert s.get(Run, run_id).context_snapshot["limit"] == 2000
-    assert len(warnings) == 1 and "shortened" in warnings[0]
+    assert len(warnings) == 1 and warnings[0].startswith("the context of 1 question was shortened")
+    assert "sent whole" not in warnings[0]
+
+
+def test_stage_warns_when_a_question_context_is_sent_whole_over_the_limit(session_factory):
+    run_id, srv = answering_run(session_factory, rows=2, extra_context="r" * 2500)
+    with session_factory() as s:
+        set_setting(s, 1, "context.max_chars_per_question", 2000, 7)
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        warnings = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id, level="warning")]
+    assert len(warnings) == 1
+    assert "2 questions are sent whole although it passes the limit of 2000" in warnings[0] and "shortened" not in warnings[0]

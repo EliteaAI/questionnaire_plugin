@@ -154,6 +154,42 @@ def test_config_attach_writes_a_new_config_version(env):
         assert len(s.execute(select(ConfigVersion)).scalars().all()) == 2
 
 
+def test_config_attach_is_refused_when_a_competing_config_version_exists(env):
+    c, _, sf = env
+    created = new_context(c)
+    config_id, _ = new_config(sf)
+    with sf() as s:
+        s.add(ConfigVersion(project_id=P1, config_id=config_id, version=2, overall_context_version_ids=[], group_contexts=[],
+                            created_at=service.utcnow()))
+        s.commit()
+    response = c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": [created["id"]]}, headers=hdr(EDITOR))
+    assert response.status_code == 409, response.get_json()
+    with sf() as s:
+        assert s.get(Config, config_id).current_version == 1
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    {"overall_context_ids": list(range(1, service.MAX_CONTEXTS_PER_LEVEL + 2))},
+    {"group_contexts": [{"group": f"g{i}", "context_ids": [1]} for i in range(service.MAX_GROUPS + 1)]},
+], ids=["empty body", "too many contexts", "too many groups"])
+def test_config_attach_refuses_an_empty_body_and_oversized_lists(env, body):
+    c, _, sf = env
+    config_id, _ = new_config(sf)
+    response = c.put(f"/backend/configs/{config_id}/contexts", json=body, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.get_json()
+    with sf() as s:
+        assert s.get(Config, config_id).current_version == 1
+
+
+def test_context_list_clamps_limit_and_offset(env):
+    c, _, _ = env
+    new_context(c)
+    body = c.get("/backend/contexts?limit=100000&offset=-5", headers=hdr(VIEWER)).get_json()
+    assert (body["limit"], body["offset"]) == (200, 0)
+    assert c.get("/backend/contexts?limit=0", headers=hdr(VIEWER)).get_json()["limit"] == 1
+
+
 def test_config_attach_refuses_unknown_deleted_and_foreign_contexts(env):
     c, _, sf = env
     gone = new_context(c)

@@ -167,6 +167,13 @@ def test_join_reports_uncut_parts_that_pass_the_limit():
     assert joined.cut[join.UNCUT_KEY] == len(joined.text) > 2000 and "r" * 2500 in joined.text
 
 
+def test_cut_questions_and_over_limit_questions_are_counted_apart():
+    snapshot_ = {"questions": {"1": {"cut": {"overall": 10}}, "2": {"cut": {join.UNCUT_KEY: 2500}},
+                               "3": {"cut": {"group": 0, join.UNCUT_KEY: 2100}}, "4": {"ids": [7]}}}
+    assert join.cut_questions(snapshot_) == [1, 3]
+    assert join.over_limit_questions(snapshot_) == [2, 3]
+
+
 def test_clamp_limit_holds_the_range():
     assert [join.clamp_limit(v) for v in (30000, 10, 10**9, "x", True, 2500.0)] == [30000, 2000, 200000, 30000, 30000, 2500]
 

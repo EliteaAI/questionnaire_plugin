@@ -337,13 +337,18 @@ class R0Engine:
                 for query in queries_by_q.get(q.id) or [q.text[:300]]:
                     raw.extend(self.search(query))
             evidence = dedupe_hits(raw)
-            # Without hits the model is asked only on the last try and only when some question has a
-            # background text it could still answer from; earlier tries just rephrase the search.
-            if not evidence and not (retries >= retries_allowed and any(q.context for q in pending)):
+            # Without hits the model is asked only on the last try and only about the questions that have a
+            # background text it could still answer from; earlier tries just rephrase the search, and a question
+            # with no background keeps the default "no evidence found" result.
+            if evidence:
+                to_answer = pending
+            else:
+                to_answer = [q for q in pending if q.context] if retries >= retries_allowed else []
+            if not to_answer:
                 answers = []
             else:
                 payload, result = self.llm.complete_json(
-                    answer_messages(self.prompts["prompt.answering"], pending, evidence, max_references=max_refs),
+                    answer_messages(self.prompts["prompt.answering"], to_answer, evidence, max_references=max_refs),
                     model=self.model, max_tokens=MAX_ANSWER_OUTPUT_TOKENS)
                 tally(result)
                 answers = _parse(AnswerPayload, payload).answers

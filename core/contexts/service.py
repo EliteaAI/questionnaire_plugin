@@ -248,6 +248,8 @@ def validate_config_contexts(payload: Any) -> dict[str, Any]:
                 raise ContextError("a group appears once")
             seen[entry["group"]] = _id_list(entry["context_ids"])
         out["groups"] = seen
+    if not out:
+        raise ContextError("nothing to change")
     return out
 
 

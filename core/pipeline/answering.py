@@ -21,7 +21,7 @@ from typing import Any, Iterator
 from sqlalchemy import exists, select
 
 from ..answering.engine import QuestionInput, QuestionResult, R0Engine, STATUS_ERROR
-from ..contexts.join import build_snapshot, clamp_limit, cut_questions, join_question_context
+from ..contexts.join import build_snapshot, clamp_limit, cut_questions, join_question_context, over_limit_questions
 from ..db.base import utcnow
 from ..db.models import Run, RunAnswer, RunQuestion
 from ..db.scoped import new_scoped, scoped_query, scoped_select
@@ -105,10 +105,14 @@ class AnsweringStage:
             snapshot = build_snapshot(session, run, limit=limit)
             fenced_update(session, ctx.run_id, ctx.lease.worker_id, context_snapshot=snapshot)
             session.commit()
-        shortened = cut_questions(snapshot)
+        shortened = len(cut_questions(snapshot))
         if shortened:
-            ctx.event(f"the context of {len(shortened)} questions was shortened to the limit of {limit} characters",
-                      level="warning")
+            ctx.event(f"the context of {shortened} {'question was' if shortened == 1 else 'questions were'} "
+                      f"shortened to the limit of {limit} characters", level="warning")
+        over = len(over_limit_questions(snapshot))
+        if over:
+            ctx.event(f"the question, run and file context of {over} {'question is' if over == 1 else 'questions are'} "
+                      f"sent whole although it passes the limit of {limit} characters", level="warning")
         return snapshot
 
     @staticmethod
