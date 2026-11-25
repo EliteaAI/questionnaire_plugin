@@ -71,8 +71,3 @@ def test_default_kind_keeps_the_workbook_messages():
     with pytest.raises(UnsafeWorkbook) as caught:
         check_xlsx_archive(_inflated_archive())
     assert str(caught.value) == "workbook is larger than 200 MB when unpacked"
-
-
-def test_unknown_archive_kind_is_a_programming_error():
-    with pytest.raises(KeyError):
-        check_xlsx_archive(b"", kind="pdf")

@@ -13,7 +13,7 @@ import { formatDate, formatSize } from '../lib/format.js'
 
 const ACCEPTED_TYPES = ['.xlsx', '.docx']
 
-const syncable =source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
+const syncable = source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
 
 export default function NewRunPage({ me }) {
   const [sources, setSources] = useState({ status: 'loading', items: [], error: null })

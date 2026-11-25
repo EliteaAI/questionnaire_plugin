@@ -131,6 +131,21 @@ def test_editor_changes_the_language_without_touching_progress(env):
     assert detail["language"] == "fr" and detail["language_changed_at"] == body["language_changed_at"]
 
 
+def test_language_changed_at_helper_adds_the_key_only_after_a_language_event(env):
+    from plugins.questionnaire_plugin.routes.api import add_language_changed_at
+    c, _fake, sf = env
+    rid = _extracted_run(sf)
+    with sf() as s:
+        before = {}
+        add_language_changed_at(s, P1, rid, before)
+    assert before == {}
+    assert c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(EDITOR)).status_code == 200
+    with sf() as s:
+        after = {}
+        add_language_changed_at(s, P1, rid, after)
+    assert after["language_changed_at"] == _language_events(sf, rid)[0].ts.isoformat()
+
+
 def test_same_language_again_writes_no_event(env):
     c, _fake, sf = env
     rid = _extracted_run(sf, language="de")

@@ -18,7 +18,7 @@ from ..core.db.base import as_utc, utcnow
 from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
-from ..core.extraction.questions import _LANG_RE
+from ..core.extraction.questions import LANG_CODE_RE
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
@@ -26,7 +26,7 @@ from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import clamp_page, run_to_dict
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
-from .api import _error, _json_body, language_changed_at
+from .api import _error, _json_body, add_language_changed_at
 from .sources import _platform, _platform_error
 
 MAX_RUN_FILE_BYTES = 50 * 1024 * 1024
@@ -68,9 +68,7 @@ def _body(session, actor, run):
                               .order_by(RunExport.id.desc())).scalars().all()
     body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
                        queue_position=queue_position(session, run, utcnow()), with_skipped=True)
-    changed_at = language_changed_at(session, actor.project_id, run.id)
-    if changed_at:
-        body["language_changed_at"] = changed_at
+    add_language_changed_at(session, actor.project_id, run.id, body)
     return body
 
 
@@ -218,7 +216,7 @@ class Route:
         payload = _json_body()
         code = payload.get("language") if isinstance(payload, dict) and set(payload) == {"language"} else None
         code = code.strip().lower() if isinstance(code, str) else ""
-        if not _LANG_RE.match(code):
+        if not LANG_CODE_RE.match(code):
             return _error(400, 'body must be {"language": "<2 or 3 letter language code>"}')
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)

@@ -34,11 +34,20 @@ TEXT_PART = "Text"
 _HEADING_STYLE = re.compile(r"^heading\s+(\d+)$", re.I)
 _PLACEHOLDER = re.compile(r"%([1-9])")
 # a number typed at the start of a paragraph: 1.  1)  1.2  1.2.3.  A-04  Q12)
+# A numeric part has at most three digits, so a year ("2024. Was ...") is no number.
 _TYPED_NUMBER = re.compile(
-    r"^(?P<number>\d+(?:\.\d+)+\.?|\d+[.)]|[A-Za-z]{1,3}[-.]\d+(?:\.\d+)*[.)]?|[A-Za-z]{1,3}\d+(?:\.\d+)*[.)])"
+    r"^(?P<number>\d{1,3}(?:\.\d{1,3})+\.?|\d{1,3}[.)]|[A-Za-z]{1,3}[-.]\d+(?:\.\d+)*[.)]?|[A-Za-z]{1,3}\d+(?:\.\d+)*[.)])"
     r"\s+(?P<text>\S.*)$",
     re.S,
 )
+_DECIMAL = re.compile(r"\d+\.\d+")
+# "1.5 million users", "2.5 hours": a decimal followed by a unit is a quantity, not a number
+_UNIT_WORD = re.compile(
+    r"^(?:%|(?:percent|million|billion|trillion|thousand|hours?|days?|weeks?|months?|years?|minutes?|seconds?|[kmgt]b)\b)",
+    re.I)
+# a table cell that is nothing but a number or label: 4  4.1  A-04  Q12)  (a)  [12]
+_CELL_NUMBER = re.compile(
+    r"^(?:\d{1,4}(?:\.\d{1,3})*[.)]?|[A-Za-z]{1,3}[-.]?\d{1,4}(?:\.\d{1,3})*[.)]?|\(?[A-Za-z0-9]{1,4}\)|\[[A-Za-z0-9.]{1,6}\])$")
 _ROMAN = ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
           (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"))
 
@@ -171,7 +180,17 @@ def _heading_level(paragraph: Paragraph) -> int | None:
 def split_typed_number(text: str) -> tuple[str | None, str]:
     """(number, rest) for a paragraph that starts with a typed number, else (None, text)."""
     match = _TYPED_NUMBER.match(text)
-    return (match.group("number"), match.group("text").strip()) if match else (None, text)
+    if match is None:
+        return None, text
+    number, rest = match.group("number"), match.group("text").strip()
+    if _DECIMAL.fullmatch(number) and _UNIT_WORD.match(rest):
+        return None, text
+    return number, rest
+
+
+def is_number_label(value: str) -> bool:
+    """True when a table cell holds only a number or a label such as ``4.1``, ``T-2`` or ``(a)``."""
+    return bool(_CELL_NUMBER.match(value))
 
 
 def _cell_text(cell, numbering: _Numbering) -> str:
@@ -191,11 +210,11 @@ def _table_part(table: Table, number: int, headings: tuple[str, ...], heading_ro
         if row_no > MAX_ROWS_PER_SHEET:
             break
         cells: dict[str, str] = {}
-        seen: list[Any] = []
+        seen: set[Any] = set()
         for index, cell in enumerate(row.cells):
             if cell._tc in seen:                    # python-docx repeats a merged cell for each grid column
                 continue
-            seen.append(cell._tc)
+            seen.add(cell._tc)
             text = _cell_text(cell, numbering)
             if text:
                 cells[get_column_letter(index + 1)] = text
@@ -238,12 +257,14 @@ def load_document_blocks(data: bytes) -> list[SheetBlocks]:
         ordinal += 1
         number, body = (label, text) if label else split_typed_number(text)
         level = _heading_level(item)
-        if level is not None and not number:
+        above = headings                            # a numbered heading is a block under the headings in force before it
+        if level is not None:
             headings = [h for h in headings if h[0] < level] + [(level, text, ordinal)]
+        if level is not None and not number:
             text_part.skipped.append(skipped_entry(ordinal, text, "heading"))
             text_part.skipped_rows += 1
             continue
         text_part.blocks.append(RowBlock(
             sheet=TEXT_PART, row=ordinal, cells={"A": number, "B": body} if number else {"B": body},
-            headings=tuple(h[1] for h in headings), heading_rows=tuple(h[2] for h in headings)))
+            headings=tuple(h[1] for h in above), heading_rows=tuple(h[2] for h in above)))
     return ([text_part] if text_part.blocks or text_part.skipped else []) + tables

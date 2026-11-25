@@ -431,3 +431,18 @@ def test_table_cell_with_several_words_is_not_taken_as_a_number():
                                     RowBlock("Table 1", 3, {"A": "T-2", "B": "no"})], kind="document")
     out = Q.extract_sheet(_WindowLlm(lambda n, rows: None), "p", "f.docx", sheet, window_rows=60, overlap_rows=0)
     assert [q.client_number for q in out] == ["K002", "T-2"] and [q.group for q in out] == ["Table 1", "Table 1"]
+
+
+def test_table_cell_that_does_not_look_like_a_number_is_left_to_the_model():
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    cells = ["Security", "Yes", "4.1", "(a)", "T-2"]
+    sheet = SheetBlocks("Table 1", [RowBlock("Table 1", row, {"A": value, "B": "text"})
+                                    for row, value in enumerate(cells, 2)], kind="document")
+    out = Q.extract_sheet(_WindowLlm(lambda n, rows: None), "p", "f.docx", sheet, window_rows=60, overlap_rows=0)
+    assert [q.client_number for q in out] == ["K002", "K003", "4.1", "(a)", "T-2"]
+
+
+def test_language_code_pattern_is_public_and_matches_detection_codes():
+    from plugins.questionnaire_plugin.core.extraction.questions import LANG_CODE_RE
+    assert [bool(LANG_CODE_RE.match(code)) for code in ("en", "fil", "e", "english", "e1")] == [True, True, False, False, False]

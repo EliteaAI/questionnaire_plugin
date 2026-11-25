@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..platform.errors import PlatformError, PlatformTimeout
 from ..platform.llm import LlmJsonError, LlmResult
-from .docx import TEXT_PART
+from .docx import TEXT_PART, is_number_label
 from .xlsx import RowBlock, SheetBlocks, render_window, skipped_entry, windows
 
 MAX_SKIPPED = 200               # lean: entries kept in run.progress; move to a table when users need the full list
@@ -76,7 +76,6 @@ class ExtractionStats:
     tokens_in: int = 0
     tokens_out: int = 0
     rows_seen: int = 0
-    rows_skipped: int = 0
     non_questions: int = 0
     schema_failures: int = 0
     window_retries: int = 0
@@ -146,7 +145,6 @@ def extract_sheet(
     stats = stats if stats is not None else ExtractionStats()
     merged: dict[int, ExtractedRecord] = {}
     stats.rows_seen += len(sheet.blocks)
-    stats.rows_skipped += sheet.skipped_rows
     all_windows = list(windows(sheet.blocks, window_rows, overlap_rows))
     stats.windows += len(all_windows)
 
@@ -207,9 +205,10 @@ def add_skipped(stats: ExtractionStats, file_name: str, sheet: SheetBlocks, entr
 
 def _word_number(block: RowBlock, sheet: SheetBlocks) -> str | None:
     """The number the loader put in column A of a Word line, which wins over the model's value.
-    A table cell is a number only when it is one word; in the part ``Text`` column A is always a number."""
+    A table cell is a number only when it looks like one (``4.1``, ``T-2``, ``(a)``); any other text there is left
+    to the model and ``harmonise_number_column``. In the part ``Text`` column A is always a number."""
     value = block.cells.get("A", "")
-    if not value or (sheet.sheet != TEXT_PART and any(ch.isspace() for ch in value)):
+    if not value or (sheet.sheet != TEXT_PART and not is_number_label(value)):
         return None
     return value[:64]
 
@@ -365,7 +364,7 @@ def mark_exact_duplicates(questions: list[ExtractedQuestion]) -> int:
     return count
 
 
-_LANG_RE = re.compile(r"^[a-z]{2,3}$")
+LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 
 
 def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
@@ -387,7 +386,7 @@ def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
     votes = (payload or {}).get("votes") if isinstance(payload, dict) else None
     if stats is not None and isinstance(votes, dict):
         stats.language_votes = {str(k): int(v) for k, v in votes.items() if isinstance(v, (int, float))}
-    if not _LANG_RE.match(code):
+    if not LANG_CODE_RE.match(code):
         return None
     if stats is not None:
         stats.language = code

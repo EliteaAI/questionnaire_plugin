@@ -7,7 +7,7 @@ import pytest
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 
-from plugins.questionnaire_plugin.core.extraction.docx import load_document_blocks, split_typed_number
+from plugins.questionnaire_plugin.core.extraction.docx import is_number_label, load_document_blocks, split_typed_number
 from plugins.questionnaire_plugin.core.extraction.xlsx import load_sheet_blocks
 from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
 from plugins.questionnaire_plugin.tests.fakes import (
@@ -214,3 +214,55 @@ def test_workbook_loader_lists_heading_rows_as_skipped():
     assert [(e["row"], e["reason"]) for e in sheet.skipped] == [(2, "heading"), (3, "heading")]
     assert sheet.skipped[0]["text"] == "1. Vendor section"
     assert sheet.skipped_rows == len(sheet.skipped)
+
+
+def test_numbered_heading_is_a_block_and_the_heading_in_force_for_the_lines_below():
+    doc = Document()
+    add_numbering(doc, 90, (("decimal", "%1."),))
+    number_paragraph(doc.add_paragraph("Security", style="Heading 1"), 90)
+    doc.add_paragraph("Is data encrypted?")
+    number_paragraph(doc.add_paragraph("Backup", style="Heading 1"), 90)
+    doc.add_paragraph("Is data backed up?")
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text, table.cell(0, 1).text = "T-1", "Is it tested?"
+    parts = load_document_blocks(_bytes(doc))
+    text = _part(parts, "Text")
+    assert [(b.row, b.cells, b.heading) for b in text.blocks] == [
+        (1, {"A": "1.", "B": "Security"}, ""), (2, {"B": "Is data encrypted?"}, "Security"),
+        (3, {"A": "2.", "B": "Backup"}, "Security"), (4, {"B": "Is data backed up?"}, "Backup"),
+    ]
+    assert text.skipped_rows == 0
+    assert _part(parts, "Table 1").blocks[0].heading == "Backup"
+
+
+@pytest.mark.parametrize("typed", [
+    "2024. Was the audit done?", "1.5 million users are covered", "2.5 hours of downtime are allowed",
+    "99.9% availability is required", "1234) Is the policy reviewed?",
+])
+def test_typed_quantities_and_years_are_no_number(typed):
+    assert split_typed_number(typed) == (None, typed)
+
+
+@pytest.mark.parametrize("typed, number", [
+    ("1.5 Is the policy reviewed?", "1.5"), ("12.3.4. Is the policy reviewed?", "12.3.4."),
+    ("1.2. Hours of operation?", "1.2."), ("10) Is the policy reviewed?", "10)"),
+])
+def test_typed_number_of_a_list_item_is_kept(typed, number):
+    assert split_typed_number(typed)[0] == number
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("4", True), ("4.1", True), ("1.", True), ("T-2", True), ("Q12)", True), ("(a)", True), ("a)", True), ("[12]", True),
+    ("Security", False), ("Yes", False), ("No", False), ("N/A", False), ("Do you have a policy?", False), ("", False),
+])
+def test_is_number_label_accepts_numbers_and_labels_only(value, expected):
+    assert is_number_label(value) is expected
+
+
+def test_wide_row_with_merged_cells_keeps_each_cell_once():
+    doc = Document()
+    table = doc.add_table(rows=1, cols=40)
+    for index in range(0, 40, 2):
+        table.cell(0, index).merge(table.cell(0, index + 1)).text = f"cell {index}"
+    part = _part(load_document_blocks(_bytes(doc)), "Table 1")
+    assert len(part.blocks[0].cells) == 20 and part.blocks[0].cells["A"] == "cell 0"
