@@ -1,9 +1,11 @@
 # Questionnaire provider: API+UI container (Pylon), the run worker and its PostgreSQL.
 #
-# All services join the platform's compose network so pylon_main can reach the
-# provider and the provider can reach the platform. None publishes a port on the
-# host: the UI and API are reached only through the platform's ui_host proxy,
-# which injects the identity headers and the shared secret (see README).
+# The API and the worker join the platform's compose network, so pylon_main can reach
+# the provider and the provider can reach the platform. The database joins only the
+# private network questionnaire_internal, so no other container of the platform can
+# reach it. No service publishes a port on the host: the UI and API are reached only
+# through the platform's ui_host proxy, which injects the identity headers and the
+# shared secret (see README).
 # For debugging add a docker-compose.override.yml with a `ports:` entry.
 services:
   pylon_questionnaire:
@@ -42,6 +44,7 @@ services:
         condition: service_healthy
     networks:
       - platform
+      - questionnaire_internal
 
   questionnaire_worker:
     build:
@@ -60,6 +63,9 @@ services:
     environment:
       - WORKER_MODE=1
     command: ["python", "-m", "plugins.questionnaire_plugin.worker.main"]
+    # The worker waits for the database only. It does not wait for a healthy API: `up -d` would then
+    # block for the whole first start of the API (about 20 minutes). The worker waits for the
+    # migrations itself, up to QUESTIONNAIRE_SCHEMA_WAIT_SECONDS (envs/default.env).
     depends_on:
       questionnaire_db:
         condition: service_healthy
@@ -72,9 +78,10 @@ services:
           memory: 1g
     networks:
       - platform
+      - questionnaire_internal
 
   # The plugin needs its own PostgreSQL with pgvector. To use an existing server instead,
-  # set QUESTIONNAIRE_DATABASE_URL and start with `--no-deps` (see README).
+  # add docker-compose.external-db.yml to the command (see README).
   questionnaire_db:
     image: docker.io/pgvector/pgvector:0.8.1-pg18
     restart: unless-stopped
@@ -88,7 +95,7 @@ services:
     volumes:
       - questionnaire_pgdata:/var/lib/postgresql
     networks:
-      - platform
+      - questionnaire_internal
     healthcheck:
       # $$ keeps Compose from expanding the variables: the shell in the container reads them from db.env.
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
@@ -100,7 +107,7 @@ services:
   # into the plugin folder, where the API reads it. Run it by hand (see README).
   questionnaire_ui_build:
     profiles: ["ui-build"]
-    image: docker.io/library/node:20-bookworm-slim
+    image: docker.io/library/node:20.20.0-bookworm-slim
     user: "33:33"
     restart: "no"
     environment:
@@ -109,12 +116,24 @@ services:
     volumes:
       - ./pylon_questionnaire/plugins/questionnaire_plugin/static/ui:/ui
     working_dir: /ui/template
-    command: ["sh", "-c", "npm ci && npm run build"]
+    # Docker creates the mount folder as root when the plugin clone is missing, and npm then fails with
+    # a message that hides the cause. Check the clone first.
+    command:
+      - sh
+      - -c
+      - |
+        if [ ! -f /ui/template/package.json ]; then
+          echo "ERROR: /ui/template/package.json is missing. Clone the plugin code first (README, step 2)." >&2
+          exit 1
+        fi
+        npm ci && npm run build
 
 networks:
   platform:
     external: true
     name: ${PLATFORM_NETWORK:-centry_centry}
+  # Private to this stack: only the database, the API and the worker join it.
+  questionnaire_internal: {}
 
 volumes:
   questionnaire_pgdata: {}

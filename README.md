@@ -52,19 +52,21 @@ No service publishes a host port. The platform reaches the app through its `ui_h
    A secret that you forget makes the app refuse to start (or the database refuse to initialise), and no public
    placeholder can run by mistake. The URL `QUESTIONNAIRE_DATABASE_URL` holds the text `<db-password>`: replace it.
    The password in `envs/db.env` (`POSTGRES_PASSWORD`) and the password in `QUESTIONNAIRE_DATABASE_URL` must be the same.
-   If the password has special characters, URL-encode it in the URL.
+   Special characters in the URL must be URL-encoded, for example `@` becomes `%40` and `/` becomes `%2F`.
+   Example: the password `p@ss/word` is `p%40ss%2Fword` in the URL and stays `p@ss/word` in `envs/db.env`.
+   The easiest way is a password without special characters (`token_urlsafe` makes one).
 
    PostgreSQL applies `POSTGRES_PASSWORD` only when the volume `questionnaire_pgdata` is first created. To change the
    password later, run `ALTER ROLE` in the database, or remove and create the volume again (this deletes the data).
 
-   The bundled database joins the platform network, so other containers on that network can reach its port 5432
-   (the password protects it). To avoid this, put `questionnaire_db` on a private network that only
-   `pylon_questionnaire` and `questionnaire_worker` also join.
+   The bundled database is on the private network `questionnaire_internal`, which only `pylon_questionnaire` and
+   `questionnaire_worker` also join. Other containers of the platform cannot reach it.
 4. Give the Pylon user (`33:33`) write access to the data folder:
    ```
    sudo chown -R 33:33 pylon_questionnaire
    ```
-5. Build the UI bundle. The plugin repository has no pipeline that builds it, so do this on the host:
+5. Build the UI bundle. Run step 2 before this step: the job reads the plugin clone and stops with an error message if
+   `static/ui/template/package.json` is missing. The plugin repository has no pipeline that builds the bundle, so do this on the host:
    ```
    docker compose --profile ui-build run --rm questionnaire_ui_build
    ```
@@ -76,8 +78,11 @@ No service publishes a host port. The platform reaches the app through its `ui_h
    ```
    docker compose up -d --build
    ```
-   The first start of `pylon_questionnaire` installs the plugin requirements and takes about 20 minutes. The worker
-   waits for the database migrations during this time.
+   The command returns when the database is healthy, after a few seconds. The first start of `pylon_questionnaire` installs the plugin requirements and takes
+   about 20 minutes. The worker waits for the database migrations during this time, for up to
+   `QUESTIONNAIRE_SCHEMA_WAIT_SECONDS` (one hour). If the API is slower, the worker exits and Docker restarts it.
+   Such a restart during the first start is expected. Follow the start with `docker compose logs -f pylon_questionnaire`.
+   With your own database server, use the commands in "Use your own database server" instead.
 
 ### Variables
 
@@ -109,7 +114,7 @@ A variable that `override.env` sets with an empty value replaces the default, so
 | `QUESTIONNAIRE_ROLES_CACHE_SECONDS` | no | `300` | no |
 | `QUESTIONNAIRE_STAGE_SET` | no | `m1` | no |
 | `QUESTIONNAIRE_LOG_LEVEL` | no | `INFO` | no |
-| `QUESTIONNAIRE_SCHEMA_WAIT_SECONDS` | no | `1800` | no |
+| `QUESTIONNAIRE_SCHEMA_WAIT_SECONDS` | no | `3600` | no |
 | `QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS` | no | `30` | no |
 | `PYLON_IMAGE` (shell or `.env`) | no | `ghcr.io/eliteaai/pylon:1.2.31` | no |
 | `PLATFORM_NETWORK` (shell or `.env`) | no | `centry_centry` | no |
@@ -133,15 +138,23 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 
 1. Create an empty database and a role for the app. The server needs the `pgvector` extension available.
 2. Set `QUESTIONNAIRE_DATABASE_URL` in `envs/override.env` to its URL.
-3. Start without the bundled database:
+3. Add the file `docker-compose.external-db.yml` to every Compose command. It keeps `questionnaire_db` out of the
+   stack and removes the start order that waits for it (it needs Docker Compose 2.24 or newer). Start:
    ```
-   docker compose up -d --build --no-deps pylon_questionnaire questionnaire_worker
+   docker compose -f docker-compose.yml -f docker-compose.external-db.yml up -d --build
    ```
-   Still create `envs/db.env` as in step 3 of the deploy steps: Compose checks every env file, also of services that it does not start.
+   To avoid typing both files each time, put this line in the file `.env` next to `docker-compose.yml`:
+   ```
+   COMPOSE_FILE=docker-compose.yml:docker-compose.external-db.yml
+   ```
+   Then every command in this README works as written, and the update step is the same.
+   This path needs no `envs/db.env`. The UI build (step 5) works as written, with or without the second file.
+4. To move to the bundled database later, remove the extra `-f` (or the `COMPOSE_FILE` line), create `envs/db.env`,
+   set the host in `QUESTIONNAIRE_DATABASE_URL` to `questionnaire_db` and run the deploy command of step 6.
 
 ### Check the deployment
 
-1. `docker compose ps` shows `questionnaire_db` and `pylon_questionnaire` as `healthy`. The health check of
+1. `docker compose ps` shows `questionnaire_db` (bundled database only) and `pylon_questionnaire` as `healthy`. The health check of
    `pylon_questionnaire` calls the same `/health` route as step 2 and passes only with `UP` and `at_head`.
 2. The health route answers `UP` and `at_head`. It needs no secret:
    ```
@@ -160,6 +173,8 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 1. `sudo -u '#33' git -C pylon_questionnaire/plugins/questionnaire_plugin pull`
    The folder belongs to uid 33 (step 4), and Git refuses to work in a folder of another user.
 2. Build the UI bundle again (step 5) and start with `docker compose up -d --build`.
+   With your own database server, add the second file as in "Use your own database server":
+   `docker compose -f docker-compose.yml -f docker-compose.external-db.yml up -d --build` (not needed with the `COMPOSE_FILE` line).
 3. `docker compose restart pylon_questionnaire`. The API does not reload the plugin code by itself.
 
 ### Turn the app off and on
@@ -184,4 +199,5 @@ services:
       - "127.0.0.1:8080:8080"
 ```
 
+Compose reads this file only when you pass no `-f` option and set no `COMPOSE_FILE`. Otherwise add it to the list of files (`-f docker-compose.override.yml`).
 Remove the file after the check. Do not expose the port on a public interface: the app trusts the headers that `ui_host` sets.

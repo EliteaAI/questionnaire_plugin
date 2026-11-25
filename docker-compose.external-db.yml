@@ -1,0 +1,10 @@
+# Add this file to run without the bundled database (see README, "Use your own database server").
+# It keeps questionnaire_db out of the default set and drops the start order that waits for it.
+# `!reset` needs Docker Compose 2.24 or newer.
+services:
+  pylon_questionnaire:
+    depends_on: !reset {}
+  questionnaire_worker:
+    depends_on: !reset {}
+  questionnaire_db:
+    profiles: ["bundled-db"]
