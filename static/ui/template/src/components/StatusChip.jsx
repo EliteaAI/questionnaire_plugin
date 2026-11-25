@@ -24,6 +24,7 @@ const STATUSES = {
   // Source sync states.
   new: { label: 'New', tone: 'neutral' },
   files_pending_sync: { label: 'Files not indexed', tone: 'orange' },
+  settings_changed: { label: 'Settings changed', tone: 'orange' },
   indexing: { label: 'Indexing', tone: 'blue', spin: true },
   ok: { label: 'Synced', tone: 'green' },
   partial: { label: 'Partly indexed', tone: 'orange' },

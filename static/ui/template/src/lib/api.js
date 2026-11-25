@@ -70,21 +70,19 @@ async function request(path, options = {}) {
 
 export const apiGet = (path, options) => request(path, options)
 
-export const apiPost = (path, body, options) =>
+const sendJson = method => (path, body, options) =>
   request(path, {
     ...options,
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
   })
 
-export const apiPut = (path, body, options) =>
-  request(path, {
-    ...options,
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
-  })
+export const apiPost = sendJson('POST')
+
+export const apiPut = sendJson('PUT')
+
+export const apiPatch = sendJson('PATCH')
 
 export const apiDelete = (path, options) => request(path, { ...options, method: 'DELETE' })
 

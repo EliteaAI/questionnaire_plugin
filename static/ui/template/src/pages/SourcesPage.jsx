@@ -13,7 +13,7 @@ import { formatDate, formatLabel } from '../lib/format.js'
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
 const POLL_MS = 5000
 const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }
-const TYPES = { uploaded_files: 'Uploaded files' }
+const TYPES = { uploaded_files: 'Uploaded files', sharepoint: 'SharePoint', other_toolkit: 'Existing toolkit' }
 
 // A running sync wins over the stored status; a failed sync reads "Sync failed", not "Error".
 const chipStatus = source => (source.sync_state === 'indexing' ? 'indexing' : source.status === 'error' ? 'sync_failed' : source.status)
@@ -85,7 +85,7 @@ export default function SourcesPage({ me }) {
         <Paper variant="outlined" sx={{ px: 4, py: 6 }}>
           <Typography component="h2" variant="h2">No sources yet</Typography>
           <Typography color="text.secondary" sx={{ mt: 1 }}>
-            {me.can_edit ? 'Add a source and upload the documents that answers should come from.' : 'An editor needs to add a source first.'}
+            {me.can_edit ? 'Add a source: upload documents, connect SharePoint or use an existing toolkit.' : 'An editor needs to add a source first.'}
           </Typography>
         </Paper>
       )}
@@ -117,9 +117,11 @@ export default function SourcesPage({ me }) {
                       <TableCell><StatusChip status={chipStatus(source)} /></TableCell>
                       {me.can_edit && (
                         <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
-                          <Button size="small" variant="text" onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
-                            Upload files
-                          </Button>
+                          {source.type === 'uploaded_files' && (
+                            <Button size="small" variant="text" onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
+                              Upload files
+                            </Button>
+                          )}
                           <Button size="small" variant="text" disabled={source.sync_state === 'indexing'} onClick={event => { event.stopPropagation(); sync(source.id) }}>
                             Sync now
                           </Button>
