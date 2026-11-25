@@ -33,7 +33,8 @@ def test_names_and_validation():
     for bad in ("../x.pdf", "a/b.pdf", "x.exe", "", "evil\x00.pdf"):
         with pytest.raises(SourceError):
             validate_file_name(bad)
-    assert validate_new_source({"name": " Lib "}) == {"name": "Lib", "type": "uploaded_files", "role": "primary"}
+    assert validate_new_source({"name": " Lib "}) == {"name": "Lib", "type": "uploaded_files", "role": "primary",
+                                                      "settings": {}}
     for bad in ({"name": ""}, {"name": "x", "type": "sharepoint_site"}, {"name": "x", "bogus": 1}, {"name": "x", "role": "boss"}, []):
         with pytest.raises(SourceError):
             validate_new_source(bad)
