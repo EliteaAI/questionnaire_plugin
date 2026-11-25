@@ -17,7 +17,15 @@ function AnswerText({ answer }) {
   if (answer.status === 'not_found') {
     return <Typography variant="body2" color="text.secondary">{answer.not_found_reason || 'No source states this.'}</Typography>
   }
-  return <Typography variant="body2" sx={{ whiteSpace: 'pre-line' }}>{answer.answer_en || DASH}</Typography>
+  return (
+    <>
+      <Typography variant="body2" sx={{ whiteSpace: 'pre-line' }}>{answer.answer_en || DASH}</Typography>
+      {/* An answer that rests on a context text only is shown with that reason, so nobody reads it as sourced. */}
+      {answer.status === 'suggested' && (answer.flags || []).includes('context_only') && (
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>{answer.not_found_reason}</Typography>
+      )}
+    </>
+  )
 }
 
 function References({ references }) {

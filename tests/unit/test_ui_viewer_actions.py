@@ -55,6 +55,17 @@ def test_placeholder_page_has_a_fallback_for_an_unknown_page():
     assert "RESTRICTED[page]." not in source and "PAGES[page];" not in source
 
 
+def test_contexts_page_write_buttons_are_for_editors_only():
+    source = ui_source("pages/ContextsPage.jsx")
+    assert "action={me.can_edit && !editing ?" in source
+    actions = re.search(r"\{me\.can_edit && \(\s*<TableCell align=\"right\".*?</TableCell>\s*\)\}", source, re.DOTALL)
+    assert actions, "the row actions are not behind can_edit"
+    for button in ("edit(context.id)", "copy(context.id)"):
+        assert button in actions.group(0)
+    assert "{me.is_admin && <Button" in actions.group(0) and "remove(context, false)" in actions.group(0)
+    assert source.count("apiPut(") == 1 and source.count("apiDelete(") == 1
+
+
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])
 def test_empty_runs_page_shows_create_actions_to_editors_only(action):
     body = empty_state_source()
