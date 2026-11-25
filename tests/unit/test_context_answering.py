@@ -144,9 +144,13 @@ def test_resumed_run_keeps_the_texts_it_started_with(session_factory):
     first = AnsweringStage._context_snapshot(ctx, 30000)
     with session_factory() as s:
         service.update_context(s, 1, s.get(Context, context_id), {"text": "Edited later."})
+        # A rebuild would now find no attachment and a different limit, so only the stored snapshot can give the old values.
+        for question in s.query(RunQuestion).filter_by(run_id=run_id):
+            question.context_version_ids = []
         s.commit()
-    again = AnsweringStage._context_snapshot(ctx, 30000)
-    assert again == first and "Edited later." not in json.dumps(again)
+    again = AnsweringStage._context_snapshot(ctx, 5000)
+    assert first["limit"] == 30000 and [t["text"] for t in first["texts"].values()] == ["First text."]
+    assert again == first and again["limit"] == 30000 and "Edited later." not in json.dumps(again)
 
 
 def attach_overall(session_factory, run_id, text):
@@ -174,7 +178,9 @@ def test_stage_warns_once_when_an_overall_context_is_shortened(session_factory):
     assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
     with session_factory() as s:
         warnings = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id, level="warning")]
-        assert s.get(Run, run_id).context_snapshot["limit"] == 2000
+        snapshot = s.get(Run, run_id).context_snapshot
+        question_id = s.query(RunQuestion).filter_by(run_id=run_id).one().id
+    assert snapshot["limit"] == 2000 and "overall" in snapshot["questions"][str(question_id)]["cut"]
     assert len(warnings) == 1 and warnings[0].startswith("the context of 1 question was shortened")
     assert "sent whole" not in warnings[0]
 
