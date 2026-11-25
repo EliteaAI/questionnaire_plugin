@@ -33,7 +33,7 @@ function SourceSettings({ source, onSaved }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const sharepoint = source.type === 'sharepoint'
-  const running = source.sync_state === 'indexing'
+  const running = source.status_line === 'syncing'
 
   useEffect(() => {
     if (!sharepoint) return undefined
@@ -171,7 +171,7 @@ export default function SourceDetail({ source, canEdit, onSync, onChanged, onClo
   const [uploading, setUploading] = useState(null)
   const [uploadError, setUploadError] = useState(null)
   const [uploaded, setUploaded] = useState(false)
-  const indexing = source.sync_state === 'indexing'
+  const indexing = source.status_line === 'syncing'
   const uploadsFiles = source.type === 'uploaded_files'
   // Reload files and history whenever the polled list row changes.
   const refreshKey = `${source.status}|${source.sync_state}|${source.last_sync_at}|${source.item_count}`

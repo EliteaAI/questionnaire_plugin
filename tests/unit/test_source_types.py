@@ -158,7 +158,7 @@ def test_expired_listing_claim_does_not_block_patch_or_sync(session_factory):
     sid = _sharepoint(session_factory, fake)
     with session_factory() as s:
         src = s.get(Source, sid)
-        src.sync_state, src.sync_lock_until = "indexing", dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+        src.sync_state, src.sync_lock_until = "indexing", dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
         s.commit()
         assert status_line(src) == "needs_sync"
         SourceService(fake).patch_source(P, src, {"name": "Renamed"})
@@ -169,9 +169,8 @@ def test_expired_listing_claim_does_not_block_patch_or_sync(session_factory):
 def test_sharepoint_authorization_hint_when_the_credential_needs_sign_in(session_factory):
     fake = _fake(tool_results={"get_files_list": ToolInvocation(success=False, requires_authorization=True)})
     sid = _sharepoint(session_factory, fake)
-    with session_factory() as s:
-        with pytest.raises(SourceError, match="sign in"):
-            SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s, pytest.raises(SourceError, match="sign in"):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
     with session_factory() as s:
         assert s.get(Source, sid).status == "error" and "sign in" in s.get(Source, sid).error
     assert not fake.started_tasks
@@ -219,9 +218,8 @@ def test_other_toolkit_with_a_missing_index_stores_an_error(session_factory):
     tid = _own_toolkit(fake, IndexMeta(state="completed", index_name="idx"))
     sid = _other(session_factory, fake, tid)
     fake.index_states[tid] = [IndexMeta(state="completed", index_name="other")]
-    with session_factory() as s:
-        with pytest.raises(SourceError, match="not found"):
-            SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s, pytest.raises(SourceError, match="not found"):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
     with session_factory() as s:
         assert s.get(Source, sid).status == "error"
 
@@ -231,9 +229,8 @@ def test_other_toolkit_lost_on_the_platform_is_an_error_not_a_new_toolkit(sessio
     tid = _own_toolkit(fake, IndexMeta(state="completed", index_name="idx"))
     sid = _other(session_factory, fake, tid)
     del fake.toolkits[tid]
-    with session_factory() as s:
-        with pytest.raises(SourceError, match="removed"):
-            SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s, pytest.raises(SourceError, match="removed"):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
     with session_factory() as s:
         assert s.get(Source, sid).status == "error"
     assert sum(1 for c in fake.calls if c[0] == "create_toolkit") == 1     # only the test's own toolkit
@@ -257,7 +254,7 @@ def test_other_toolkit_stores_no_credential_and_picks_no_app_toolkit(session_fac
     ({"status": "new"}, "needs_sync"), ({"status": "settings_changed"}, "needs_sync"),
     ({"status": "files_pending_sync"}, "needs_sync"), ({"status": "ok"}, "ok"), ({"status": "partial"}, "ok"),
     ({"status": "error", "sync_state": "error"}, "error"),
-    ({"status": "ok", "sync_state": "indexing", "sync_lock_until": dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)}, "syncing"),
+    ({"status": "ok", "sync_state": "indexing", "sync_lock_until": dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)}, "syncing"),
 ])
 def test_status_line_maps_each_state(fields, line):
     assert status_line(Source(type="uploaded_files", **fields)) == line

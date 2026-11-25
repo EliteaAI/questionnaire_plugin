@@ -6,7 +6,6 @@ so rows that a sync removed do not grow them. No column changes and no backfill.
 
 Revision ID: 0005_catalog_item_search
 Revises: 0004_run_queued_at
-Create Date: 2026-11-25 12:00:00
 
 """
 from collections.abc import Sequence

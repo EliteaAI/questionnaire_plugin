@@ -46,6 +46,13 @@ def test_catalog_search_is_for_sharepoint_and_filters_only_when_categories_exist
     assert re.search(r"result\.categories\.length > 0 && \(\s*<TextField[^>]*label=\"Category\"", source)
 
 
+def test_running_sync_is_read_from_the_status_line_so_a_dead_sync_unlocks_the_page():
+    for relative in ("pages/SourcesPage.jsx", "components/SourceDetail.jsx"):
+        source = ui_source(relative)
+        assert "sync_state === 'indexing'" not in source
+        assert "status_line === 'syncing'" in source
+
+
 def test_file_upload_is_only_for_uploaded_files_sources():
     source = ui_source("components/SourceDetail.jsx")
     assert "const uploadsFiles = source.type === 'uploaded_files'" in source

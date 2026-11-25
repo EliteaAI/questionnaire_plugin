@@ -16,7 +16,9 @@ const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: '
 const TYPES = { uploaded_files: 'Uploaded files', sharepoint: 'SharePoint', other_toolkit: 'Existing toolkit' }
 
 // A running sync wins over the stored status; a failed sync reads "Sync failed", not "Error".
-const chipStatus = source => (source.sync_state === 'indexing' ? 'indexing' : source.status === 'error' ? 'sync_failed' : source.status)
+// The backend's status_line ignores an expired lock, so a dead sync does not read as running.
+const isSyncing = source => source.status_line === 'syncing'
+const chipStatus = source => (isSyncing(source) ? 'indexing' : source.status === 'error' ? 'sync_failed' : source.status)
 
 export default function SourcesPage({ me }) {
   const [state, setState] = useState({ status: 'loading', items: [], error: null })
@@ -41,7 +43,7 @@ export default function SourcesPage({ me }) {
     return () => controller.abort()
   }, [load])
 
-  const indexing = state.items.some(source => source.sync_state === 'indexing')
+  const indexing = state.items.some(isSyncing)
   useEffect(() => {
     if (!indexing) return undefined
     const controller = new AbortController()
@@ -122,7 +124,7 @@ export default function SourcesPage({ me }) {
                               Upload files
                             </Button>
                           )}
-                          <Button size="small" variant="text" disabled={source.sync_state === 'indexing'} onClick={event => { event.stopPropagation(); sync(source.id) }}>
+                          <Button size="small" variant="text" disabled={isSyncing(source)} onClick={event => { event.stopPropagation(); sync(source.id) }}>
                             Sync now
                           </Button>
                         </TableCell>
