@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Alert, Box, Button, CircularProgress, MenuItem, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography,
+  Alert, Box, Button, CircularProgress, FormControlLabel, MenuItem, Paper, Switch, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography,
 } from '@mui/material'
 import DropZone from './DropZone.jsx'
 import Field from './Field.jsx'
+import ToolkitIndexFields from './ToolkitIndexFields.jsx'
 import { apiGet, apiPatch, apiPost, uploadToPlatform } from '../lib/api.js'
 import { formatDate, formatLabel, formatSize } from '../lib/format.js'
 
@@ -27,13 +28,17 @@ function changes(sync) {
 function SourceSettings({ source, onSaved }) {
   const [name, setName] = useState(source.name)
   const [role, setRole] = useState(source.role)
+  const [enabled, setEnabled] = useState(source.enabled !== false)
   const [settings, setSettings] = useState(source.settings || {})
+  const [toolkit, setToolkit] = useState({ toolkitId: source.settings?.toolkit_id ?? '', indexName: source.settings?.index_name || '' })
   const [credential, setCredential] = useState(source.credential?.elitea_title || '')
   const [credentials, setCredentials] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const sharepoint = source.type === 'sharepoint'
+  const otherToolkit = source.type === 'other_toolkit'
   const running = source.status_line === 'syncing'
+  const toolkitChanged = otherToolkit && (toolkit.toolkitId !== source.settings?.toolkit_id || toolkit.indexName !== source.settings?.index_name)
 
   useEffect(() => {
     if (!sharepoint) return undefined
@@ -48,8 +53,10 @@ function SourceSettings({ source, onSaved }) {
     event.preventDefault()
     setBusy(true)
     setError(null)
-    const body = { name: name.trim(), role }
+    const body = { name: name.trim(), role, enabled }
     if (sharepoint) body.settings = { site_url: settings.site_url, path: settings.path, library: settings.library, credential }
+    // Sent only when changed, so a toolkit removed in ELITEA does not block a rename.
+    if (toolkitChanged) body.settings = { toolkit_id: Number(toolkit.toolkitId), index_name: toolkit.indexName }
     try {
       onSaved(await apiPatch(`/sources/${source.id}`, body))
     } catch (err) {
@@ -72,6 +79,8 @@ function SourceSettings({ source, onSaved }) {
           <MenuItem value="additional">Additional</MenuItem>
         </TextField>
       </Field>
+      <FormControlLabel label="Enabled" control={<Switch checked={enabled} onChange={event => setEnabled(event.target.checked)} />} />
+      {otherToolkit && <ToolkitIndexFields idPrefix="d" toolkitId={toolkit.toolkitId} indexName={toolkit.indexName} onChange={setToolkit} />}
       {sharepoint && (
         <>
           <Field id="d-site" label="Site address">
@@ -91,12 +100,12 @@ function SourceSettings({ source, onSaved }) {
         </>
       )}
       {running && <Typography color="text.secondary">Settings can change when the sync ends.</Typography>}
-      <Box><Button type="submit" variant="contained" disabled={busy || running || !name.trim()}>Save settings</Button></Box>
+      <Box><Button type="submit" variant="contained" disabled={busy || running || !name.trim() || (otherToolkit && !toolkit.indexName)}>Save settings</Button></Box>
     </Box>
   )
 }
 
-// Items a SharePoint source listed. The category filter shows only when the items carry categories.
+// Items a source listed (uploaded files and SharePoint). The category filter shows only when the items carry categories.
 function CatalogSearch({ source }) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
@@ -243,7 +252,12 @@ export default function SourceDetail({ source, canEdit, onSync, onChanged, onClo
           <SourceSettings source={source} onSaved={() => onChanged()} />
         </>
       )}
-      {source.type === 'sharepoint' && <CatalogSearch source={source} />}
+      {source.type === 'other_toolkit' ? (
+        <>
+          <Typography component="h3" variant="h3" sx={{ mt: 3, mb: 1 }}>Items</Typography>
+          <Typography color="text.secondary">This source reads an existing index and has no item list.</Typography>
+        </>
+      ) : <CatalogSearch source={source} />}
 
       {uploadsFiles && <Typography component="h3" variant="h3" sx={{ mt: 3, mb: 1 }}>Files</Typography>}
       {uploadsFiles && canEdit && (

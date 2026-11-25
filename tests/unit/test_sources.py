@@ -400,6 +400,16 @@ def test_catalog_search_filters_by_name_and_category_and_pages(app, session_fact
     assert c.get(url, query_string={"q": "x" * 201}, headers=hdr(VIEWER)).status_code == 400
 
 
+def test_catalog_search_names_the_field_that_is_too_long(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    url = f"/backend/sources/{sid}/catalog"
+    long_q = c.get(url, query_string={"q": "x" * 201}, headers=hdr(VIEWER))
+    long_category = c.get(url, query_string={"category": "x" * 256}, headers=hdr(VIEWER))
+    assert long_q.status_code == 400 and "q is at most 200" in long_q.get_json()["error"], long_q.data
+    assert long_category.status_code == 400 and "category is at most 255" in long_category.get_json()["error"], long_category.data
+
+
 def test_catalog_search_treats_wildcards_as_text(app, session_factory):
     c = _sharepoint_client(app)
     sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]

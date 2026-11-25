@@ -148,6 +148,7 @@ def test_sharepoint_listing_failure_stores_the_error_and_frees_the_claim(session
         assert src.status == "error" and src.sync_state == "error" and src.sync_lock_until is None
         assert s.query(CatalogItem).count() == 0 and s.query(SourceSync).count() == 0
         assert status_line(src) == "error"
+        assert "boom" not in src.error and "tool_failed" in src.error   # platform text stays in the log
     fake.tool_results["get_files_list"] = FILES
     with session_factory() as s:
         SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")   # the slot is free again

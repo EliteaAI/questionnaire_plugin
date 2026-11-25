@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ from ..db.models import CatalogItem, Source, SourceSync
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..platform.client import IndexMeta, normalize_bucket_name
 from ..platform.errors import NotFound, PlatformError
+
+log = logging.getLogger(__name__)
 
 SOURCE_TYPE_UPLOADED_FILES = "uploaded_files"
 SOURCE_TYPE_SHAREPOINT = "sharepoint"
@@ -734,11 +737,16 @@ def _settings_view(source: Source) -> dict[str, Any]:
 
 
 def _error_text(exc: Exception) -> str:
-    """What a failed sync stores on the source: user text for our errors, a kind for the rest."""
+    """What a failed sync stores on the source: user text for our errors, a kind for the rest.
+
+    The source row is shown to every project member, so platform text stays in the log.
+    """
     if isinstance(exc, SourceError):
         return str(exc)
     if isinstance(exc, PlatformError):
-        return f"{exc.kind}: {exc.detail}"
+        log.warning("sync could not start: %s: %s", exc.kind, exc.detail)
+        return f"the platform refused the sync ({exc.kind})"
+    log.warning("sync could not start: %s", type(exc).__name__)
     return "the sync failed unexpectedly"
 
 
@@ -773,8 +781,10 @@ def _like_pattern(q: str) -> str:
 
 def validate_catalog_query(args: Any) -> tuple[str, str]:
     q, category = (args.get("q") or "").strip(), (args.get("category") or "").strip()
-    if len(q) > MAX_CATALOG_QUERY or len(category) > MAX_SOURCE_NAME:
+    if len(q) > MAX_CATALOG_QUERY:
         raise SourceError(f"q is at most {MAX_CATALOG_QUERY} characters")
+    if len(category) > MAX_SOURCE_NAME:
+        raise SourceError(f"category is at most {MAX_SOURCE_NAME} characters")
     return q, category
 
 

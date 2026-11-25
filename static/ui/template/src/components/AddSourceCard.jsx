@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Alert, Box, Button, FormControl, FormControlLabel, FormLabel, MenuItem, Paper, Radio, RadioGroup, TextField, Typography } from '@mui/material'
 import Field from './Field.jsx'
+import ToolkitIndexFields from './ToolkitIndexFields.jsx'
 import { apiGet, apiPost } from '../lib/api.js'
 
 const TYPE_OPTIONS = [
@@ -17,38 +18,22 @@ export default function AddSourceCard({ onCreated, onCancel }) {
   const [sp, setSp] = useState({ site_url: '', path: '', library: '', credential: '' })
   const [toolkitId, setToolkitId] = useState('')
   const [indexName, setIndexName] = useState('')
-  const [choices, setChoices] = useState({ credentials: [], toolkits: [], indexes: [] })
+  const [credentials, setCredentials] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
 
   useEffect(() => {
-    if (type === 'uploaded_files') return undefined
+    if (type !== 'sharepoint') return undefined
     const controller = new AbortController()
-    const path = type === 'sharepoint' ? '/sources/credentials' : '/sources/toolkits'
-    apiGet(path, { signal: controller.signal })
-      .then(data => setChoices(prev => ({ ...prev, [type === 'sharepoint' ? 'credentials' : 'toolkits']: data.items || [] })))
+    apiGet('/sources/credentials', { signal: controller.signal })
+      .then(data => setCredentials(data.items || []))
       .catch(err => { if (err.name !== 'AbortError') setError(err.message) })
     return () => controller.abort()
   }, [type])
 
-  useEffect(() => {
-    if (type !== 'other_toolkit' || !toolkitId) return undefined
-    const controller = new AbortController()
-    apiGet(`/sources/toolkits/${toolkitId}/indexes`, { signal: controller.signal })
-      .then(data => setChoices(prev => ({ ...prev, indexes: data.items || [] })))
-      .catch(err => { if (err.name !== 'AbortError') setError(err.message) })
-    return () => controller.abort()
-  }, [type, toolkitId])
-
   function pickType(value) {
     setType(value)
     setError(null)
-  }
-
-  function pickToolkit(value) {
-    setToolkitId(value)
-    setIndexName('')
-    setChoices(prev => ({ ...prev, indexes: [] }))
   }
 
   function settings() {
@@ -97,8 +82,8 @@ export default function AddSourceCard({ onCreated, onCancel }) {
             </Field>
             <Field id="s-credential" label="SharePoint credential">
               <TextField id="s-credential" select size="small" fullWidth value={sp.credential} onChange={setSharepoint('credential')}
-                helperText={choices.credentials.length === 0 ? 'Add a project or shared SharePoint credential in ELITEA first.' : 'Project and shared credentials only.'}>
-                {choices.credentials.map(item => (
+                helperText={credentials.length === 0 ? 'Add a project or shared SharePoint credential in ELITEA first.' : 'Project and shared credentials only.'}>
+                {credentials.map(item => (
                   <MenuItem key={item.elitea_title} value={item.elitea_title}>{item.label}{item.shared ? ' (shared)' : ''}</MenuItem>
                 ))}
               </TextField>
@@ -112,19 +97,8 @@ export default function AddSourceCard({ onCreated, onCancel }) {
           </>
         )}
         {type === 'other_toolkit' && (
-          <>
-            <Field id="s-toolkit" label="Toolkit">
-              <TextField id="s-toolkit" select size="small" fullWidth value={toolkitId} onChange={event => pickToolkit(event.target.value)}>
-                {choices.toolkits.map(item => <MenuItem key={item.id} value={item.id}>{item.name} ({item.type})</MenuItem>)}
-              </TextField>
-            </Field>
-            <Field id="s-index" label="Index">
-              <TextField id="s-index" select size="small" fullWidth disabled={!toolkitId} value={indexName} onChange={event => setIndexName(event.target.value)}
-                helperText="The app reads this index. It does not index or change the toolkit.">
-                {choices.indexes.map(item => <MenuItem key={item.index_name} value={item.index_name}>{item.index_name} ({item.indexed ?? 0} items)</MenuItem>)}
-              </TextField>
-            </Field>
-          </>
+          <ToolkitIndexFields idPrefix="s" toolkitId={toolkitId} indexName={indexName}
+            onChange={next => { setToolkitId(next.toolkitId); setIndexName(next.indexName) }} />
         )}
         <FormControl>
           <FormLabel id="s-role-label" sx={{ fontSize: 12, fontWeight: 600, mb: 0.5 }}>Role</FormLabel>

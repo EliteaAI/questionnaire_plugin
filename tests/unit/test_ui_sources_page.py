@@ -21,8 +21,17 @@ def test_add_card_offers_every_source_type_and_sends_its_settings():
     source = ui_source("components/AddSourceCard.jsx")
     for value in ("uploaded_files", "sharepoint", "other_toolkit"):
         assert f"value: '{value}'" in source
-    assert "'/sources/credentials'" in source and "'/sources/toolkits'" in source
+    assert "'/sources/credentials'" in source and "<ToolkitIndexFields" in source
+    assert "'/sources/toolkits'" in ui_source("components/ToolkitIndexFields.jsx")
     assert re.search(r"apiPost\('/sources', \{[^}]*settings: settings\(\)", source)
+
+
+def test_edit_form_has_the_enabled_switch_and_the_toolkit_pickers():
+    source = ui_source("components/SourceDetail.jsx")
+    assert re.search(r"<Switch checked=\{enabled\}", source)
+    assert "const body = { name: name.trim(), role, enabled }" in source
+    assert re.search(r"otherToolkit && <ToolkitIndexFields", source)
+    assert "body.settings = { toolkit_id: Number(toolkit.toolkitId), index_name: toolkit.indexName }" in source
 
 
 def test_credential_field_holds_a_title_and_never_a_secret_input():
@@ -40,9 +49,14 @@ def test_settings_form_and_patch_are_for_editors_only():
     assert "export const apiPatch" in ui_source("lib/api.js")
 
 
-def test_catalog_search_is_for_sharepoint_and_filters_only_when_categories_exist():
+def test_catalog_search_serves_files_and_sharepoint_and_toolkit_sources_get_a_note():
     source = ui_source("components/SourceDetail.jsx")
-    assert "source.type === 'sharepoint' && <CatalogSearch" in source
+    assert re.search(r"source\.type === 'other_toolkit' \? \(.*has no item list.*\) : <CatalogSearch source=\{source\} />", source, re.DOTALL)
+    assert "source.type === 'sharepoint' && <CatalogSearch" not in source
+
+
+def test_catalog_search_filters_only_when_categories_exist():
+    source = ui_source("components/SourceDetail.jsx")
     assert re.search(r"result\.categories\.length > 0 && \(\s*<TextField[^>]*label=\"Category\"", source)
 
 
