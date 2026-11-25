@@ -246,3 +246,19 @@ def test_m1_lists_are_scoped_for_the_foreign_admin(m1):
     assert client.get("/backend/sources", headers=hdr(ADMIN, project=P2)).get_json()["total"] == 0
     assert client.get("/backend/gold-sets", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []
     assert client.get("/backend/evaluations", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []
+
+
+def test_context_routes_follow_the_role_rules(app):
+    c = app.test_client()
+    body = {"name": "Glossary", "text": "Acme means Acme Corp."}
+    assert c.get("/backend/contexts", headers=hdr(STRANGER)).status_code == 403
+    assert c.get("/backend/contexts", headers=hdr(VIEWER)).status_code == 200
+    assert c.post("/backend/contexts", json=body, headers=hdr(VIEWER)).status_code == 403
+    cid = c.post("/backend/contexts", json=body, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.put(f"/backend/contexts/{cid}", json={"name": "Terms"}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(f"/backend/contexts/{cid}/copy", headers=hdr(VIEWER)).status_code == 403
+    assert c.put("/backend/configs/1/contexts", json={}, headers=hdr(VIEWER)).status_code == 403
+    assert c.get("/backend/configs/1/contexts", headers=hdr(STRANGER)).status_code == 403
+    assert c.delete(f"/backend/contexts/{cid}", headers=hdr(EDITOR)).status_code == 403
+    assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN)).status_code == 200

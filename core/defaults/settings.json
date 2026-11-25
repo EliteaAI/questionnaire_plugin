@@ -36,6 +36,7 @@
   "extraction.window_rows": 60,
   "extraction.overlap_rows": 10,
   "search.rephrase_retries": 2,
+  "context.max_chars_per_question": 30000,
   "upload.max_file_mb": 50,
   "upload.max_files_per_run": 10
 }

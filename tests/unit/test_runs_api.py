@@ -51,6 +51,14 @@ def test_run_create_requires_known_sources(env):
     assert created["status"] == "draft" and created["source_ids"] == [1]
 
 
+def test_run_extra_context_accepts_20000_and_refuses_20001(env):
+    c, fake, sf = env
+    ok = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "extra_context": "x" * 20000}, headers=hdr(EDITOR))
+    assert ok.status_code == 201 and len(ok.get_json()["extra_context"]) == 20000
+    refused = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "extra_context": "x" * 20001}, headers=hdr(EDITOR))
+    assert refused.status_code == 400 and "20000" in refused.get_json()["error"]
+
+
 def test_files_start_and_credential_capture(env):
     c, fake, sf = env
     rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]

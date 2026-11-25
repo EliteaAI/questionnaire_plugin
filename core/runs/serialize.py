@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
+from ..contexts.service import MAX_CONTEXT_CHARS
 from ..db.models import Run
 
 MAX_PAGE_SIZE = 200
@@ -98,8 +99,8 @@ def validate_new_run(payload: Any) -> dict[str, Any]:
     if len(name) > MAX_NAME_LENGTH:
         raise ValidationFailure(f"name longer than {MAX_NAME_LENGTH} characters")
     extra = payload.get("extra_context")
-    if extra is not None and (not isinstance(extra, str) or len(extra) > 8192):
-        raise ValidationFailure("extra_context must be a string of at most 8192 characters")
+    if extra is not None and (not isinstance(extra, str) or len(extra) > MAX_CONTEXT_CHARS):
+        raise ValidationFailure(f"extra_context must be a string of at most {MAX_CONTEXT_CHARS} characters")
     source_ids = payload.get("source_ids", [])
     if (not isinstance(source_ids, list) or len(source_ids) > MAX_SOURCES_PER_RUN
             or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in source_ids)):

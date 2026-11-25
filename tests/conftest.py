@@ -99,7 +99,7 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
     from plugins.questionnaire_plugin.web.auth import install_guard
 
     route_modules = [importlib.import_module(f"plugins.questionnaire_plugin.routes.{name}")
-                     for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation")]
+                     for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation", "contexts")]
 
     class FakeModule(DescriptorMethod):
         pass
