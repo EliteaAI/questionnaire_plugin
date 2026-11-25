@@ -1,6 +1,7 @@
 /.venv/
 /.idea
 /envs/override.env
+/envs/db.env
 
 # OS files
 .DS_Store
