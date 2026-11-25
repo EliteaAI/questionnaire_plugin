@@ -58,12 +58,29 @@ def test_placeholder_page_has_a_fallback_for_an_unknown_page():
 def test_contexts_page_write_buttons_are_for_editors_only():
     source = ui_source("pages/ContextsPage.jsx")
     assert "action={me.can_edit && !editing ?" in source
-    actions = re.search(r"\{me\.can_edit && \(\s*<TableCell align=\"right\".*?</TableCell>\s*\)\}", source, re.DOTALL)
+    actions = re.search(r"\{me\.can_edit \? \(\s*<>(.*?)</>\s*\) : \(", source, re.DOTALL)
     assert actions, "the row actions are not behind can_edit"
     for button in ("edit(context.id)", "copy(context.id)"):
-        assert button in actions.group(0)
-    assert "{me.is_admin && <Button" in actions.group(0) and "remove(context, false)" in actions.group(0)
+        assert button in actions.group(1)
+    assert "{me.is_admin && <Button" in actions.group(1) and "remove(context, false)" in actions.group(1)
     assert source.count("apiPut(") == 1 and source.count("apiDelete(") == 1
+
+
+def test_contexts_page_viewer_reads_the_text_in_a_form_without_save():
+    source = ui_source("pages/ContextsPage.jsx")
+    assert "readOnly={!me.can_edit}" in source
+    assert re.search(r"\) : \(\s*<Button[^>]*onClick=\{\(\) => edit\(context\.id\)\}>View</Button>", source)
+    assert "{!readOnly && <Button type=\"submit\"" in source
+    assert "'Owner'" in source and "context.owner_user_id" in source
+
+
+def test_contexts_delete_warning_is_a_dialog_with_focus_on_keep():
+    source = ui_source("pages/ContextsPage.jsx")
+    notice = source[source.index("function DeleteNotice("):source.index("export default function ContextsPage")]
+    assert "<Dialog open" in notice and "Delete context?" in notice
+    assert re.search(r"<Button autoFocus onClick=\{onCancel\}>Keep</Button>", notice)
+    assert "autoFocus" not in notice.replace("<Button autoFocus onClick={onCancel}>Keep</Button>", "")
+    assert "onClick={onConfirm}>Delete anyway" in notice
 
 
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])
