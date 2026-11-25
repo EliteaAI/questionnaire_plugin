@@ -5,10 +5,15 @@ import json
 
 import pytest
 
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, Source, SourceSync
+from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync
+from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices
+from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunContext
+from plugins.questionnaire_plugin.core.pipeline.sync import SyncFailed, SyncStage
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
 from plugins.questionnaire_plugin.core.platform.errors import PlatformError
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
+from plugins.questionnaire_plugin.core.runs import lifecycle
+from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.sources.service import (
     SourceError, SourceService, source_to_dict, status_line, toolkit_config_for, validate_new_source,
     validate_source_patch,
@@ -318,3 +323,72 @@ def test_toolkit_picker_pages_past_one_hundred_and_hides_app_toolkits():
     fake.create_toolkit(P, toolkit_type="artifact", name="questionnaire-src-1", settings={})
     names = [t["name"] for t in SourceService(fake).list_toolkit_choices(P)]
     assert len(names) == 150 and "questionnaire-src-1" not in names
+
+
+def _sync_stage_for(sf, fake, source_id, started_by=77):
+    """Run the sync stage for a run that another user started than the one who made the source."""
+    with sf() as s:
+        run = Run(project_id=P, name="Run", status=lifecycle.QUEUED, source_ids=[source_id], files=[],
+                  started_by=started_by, worker_credential=b"fake")
+        s.add(run)
+        s.commit()
+        run_id = run.id
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=sf, lease=LeaseHandle("w1"),
+                     services=FakeRunServices(platform=fake, llm=None))
+    return run_id, lambda: SyncStage(poll_seconds=0, sleep=lambda _seconds: None).execute(ctx)
+
+
+def test_run_sync_stage_reuses_completed_other_toolkit_index(session_factory):
+    fake = _fake()
+    tid = _own_toolkit(fake, IndexMeta(state="completed", indexed=7, total=7, index_name="idx"))
+    sid = _other(session_factory, fake, tid)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    execute()
+    with session_factory() as s:
+        entry = s.get(Run, run_id).sources_snapshot[str(sid)]
+        assert entry["index_name"] == "idx" and entry["toolkit_id"] == tid and entry["item_count"] == 7
+        assert entry["decision"] == "up_to_date"
+        assert s.get(Source, sid).status == "ok"
+    assert not fake.started_tasks and not [c for c in fake.calls if c[0] == "test_toolkit_tool"]
+
+
+def test_run_sync_stage_sends_the_stored_credential_reference_for_the_run_user(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2, index_name=f"qsrc{sid}")]
+    with session_factory() as s:
+        stored = s.get(Source, sid).credential_ref
+    run_id, execute = _sync_stage_for(session_factory, fake, sid, started_by=77)
+    execute()
+    sent = [c[1] for c in fake.calls if c[0] == "test_toolkit_tool"]
+    assert [c["tool_name"] for c in sent] == ["get_files_list", "index_data"]
+    for call in sent:
+        assert call["toolkit_config"]["settings"]["sharepoint_configuration"] == {"elitea_title": stored, "private": False}
+    assert stored == "sp-cred"
+    with session_factory() as s:
+        assert s.get(Run, run_id).started_by == 77 and s.get(Run, run_id).sources_snapshot[str(sid)]["item_count"] == 2
+
+
+@pytest.mark.parametrize("status, has_index", [("ok", True), ("new", False)], ids=["good-index-is-reused", "no-index-fails-readably"])
+def test_run_sync_stage_during_listing_claim_reuses_good_index_or_fails_readably(session_factory, status, has_index):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    now = dt.datetime.now(dt.UTC)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        src.sync_state, src.status = "indexing", status
+        src.sync_lock_until = now + dt.timedelta(minutes=10)
+        src.last_sync_at = now if has_index else None
+        s.commit()
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    if has_index:
+        execute()
+        with session_factory() as s:
+            assert s.get(Run, run_id).sources_snapshot[str(sid)]["decision"] == "up_to_date"
+    else:
+        with pytest.raises(SyncFailed, match="a sync is already running for this source"):
+            execute()
+        with session_factory() as s:
+            assert s.get(Run, run_id).sources_snapshot == {}
+    assert not [c for c in fake.calls if c[0] in ("test_toolkit_tool", "index_meta")]

@@ -124,7 +124,7 @@ export default function SourcesPage({ me }) {
                               Upload files
                             </Button>
                           )}
-                          <Button size="small" variant="text" disabled={isSyncing(source)} onClick={event => { event.stopPropagation(); sync(source.id) }}>
+                          <Button size="small" variant="text" disabled={isSyncing(source)} onClick={event => { event.stopPropagation(); void sync(source.id) }}>
                             Sync now
                           </Button>
                         </TableCell>
