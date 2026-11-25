@@ -10,7 +10,7 @@ from sqlalchemy import event
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuestion, Source
+from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunEvent, RunQuestion, Source
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
@@ -56,7 +56,7 @@ def test_files_start_and_credential_capture(env):
     rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
     with_session(c)
     assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 400   # no files
-    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "q.docx"}]}, headers=hdr(EDITOR)).status_code == 400
+    assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "q.pdf"}]}, headers=hdr(EDITOR)).status_code == 400
     assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "../x.xlsx"}]}, headers=hdr(EDITOR)).status_code == 400
     assert c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "questionnaire.xlsx"}]}, headers=hdr(EDITOR)).status_code == 400  # not uploaded
     fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/questionnaire.xlsx", b"PK...")
@@ -83,6 +83,123 @@ def test_files_start_and_credential_capture(env):
                       json={"files": [{"name": "b.xlsx"}]} if path == "files" else None).status_code == 404
     assert c.get(f"/backend/runs/{rid}/answers", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.get(f"/backend/runs/{rid}/answers").status_code == 403
+
+
+def test_word_files_are_registered_and_other_formats_refused(env):
+    c, fake, _sf = env
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    for name in ("q.pdf", "q.doc", "q.docx.exe"):
+        refused = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": name}]}, headers=hdr(EDITOR))
+        assert refused.status_code == 400, refused.get_data(as_text=True)
+    fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/q.docx", b"PK")
+    ok = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "q.docx"}]}, headers=hdr(EDITOR))
+    assert ok.status_code == 201, ok.get_data(as_text=True)
+    assert ok.get_json()["files"] == [{"name": "q.docx", "size": 2}]
+
+
+SKIPPED = [{"location": {"file": "q.docx", "sheet": "Text", "row": 1}, "text": "Instructions", "reason": "heading"}]
+
+
+def _extracted_run(sf, *, status=lifecycle.REVIEW_PENDING, total=3, language="de", project=P1):
+    with sf() as s:
+        run = Run(project_id=project, name="lang", status=status, language=language,
+                  progress={"total": total, "extraction": {"skipped": list(SKIPPED), "skipped_total": 1}})
+        s.add(run); s.commit()
+        return run.id
+
+
+def _language_events(sf, rid):
+    with sf() as s:
+        return s.query(RunEvent).filter_by(run_id=rid, stage="language").order_by(RunEvent.id).all()
+
+
+def test_editor_changes_the_language_without_touching_progress(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf)
+    with sf() as s:
+        before = s.get(Run, rid).progress
+    changed = c.post(f"/backend/runs/{rid}/language", json={"language": " FR "}, headers=hdr(EDITOR))
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    body = changed.get_json()
+    assert body["language"] == "fr" and body["language_changed_at"]
+    events = _language_events(sf, rid)
+    assert len(events) == 1 and events[0].data["old"] == "de" and events[0].data["new"] == "fr"
+    with sf() as s:
+        assert s.get(Run, rid).progress == before
+        assert s.query(RunQuestion).filter_by(run_id=rid).count() == 0
+    detail = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()
+    assert detail["language"] == "fr" and detail["language_changed_at"] == body["language_changed_at"]
+
+
+def test_same_language_again_writes_no_event(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf, language="de")
+    same = c.post(f"/backend/runs/{rid}/language", json={"language": "de"}, headers=hdr(EDITOR))
+    assert same.status_code == 200 and same.get_json()["language"] == "de"
+    assert "language_changed_at" not in same.get_json()
+    assert _language_events(sf, rid) == []
+
+
+@pytest.mark.parametrize("status", [lifecycle.REVIEW_PENDING, lifecycle.ANSWERING, lifecycle.PAUSED, lifecycle.FAILED,
+                                    lifecycle.WAITING_USER, lifecycle.FINISHED, lifecycle.CANCELLED])
+def test_language_can_change_after_extraction_in_every_later_status(env, status):
+    c, _fake, sf = env
+    rid = _extracted_run(sf, status=status)
+    changed = c.post(f"/backend/runs/{rid}/language", json={"language": "nl"}, headers=hdr(EDITOR))
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    assert changed.get_json()["language"] == "nl"
+
+
+def test_language_route_refuses_a_viewer_a_stranger_and_another_project(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf)
+    assert c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}).status_code == 403
+    assert c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.post("/backend/runs/9999/language", json={"language": "fr"}, headers=hdr(EDITOR)).status_code == 404
+    with sf() as s:
+        assert s.get(Run, rid).language == "de"
+    assert _language_events(sf, rid) == []
+
+
+@pytest.mark.parametrize("body", [[], {}, {"language": ""}, {"language": "e"}, {"language": "english"}, {"language": "e1"},
+                                  {"language": 5}, {"language": None}, {"language": "fr", "extra": 1}, {"lang": "fr"}])
+def test_language_route_refuses_a_bad_body(env, body):
+    c, _fake, sf = env
+    rid = _extracted_run(sf)
+    bad = c.post(f"/backend/runs/{rid}/language", json=body, headers=hdr(EDITOR))
+    assert bad.status_code == 400, bad.get_data(as_text=True)
+    assert c.post(f"/backend/runs/{rid}/language", data="not json", headers=hdr(EDITOR)).status_code == 400
+    with sf() as s:
+        assert s.get(Run, rid).language == "de"
+
+
+@pytest.mark.parametrize("status,total", [(lifecycle.DRAFT, 0), (lifecycle.QUEUED, 0), (lifecycle.SYNCING, 0),
+                                          (lifecycle.EXTRACTING, 5), (lifecycle.QUEUED, 3),
+                                          (lifecycle.REVIEW_PENDING, 0)])
+def test_language_route_refuses_before_the_questions_exist(env, status, total):
+    c, _fake, sf = env
+    rid = _extracted_run(sf, status=status, total=total)
+    refused = c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(EDITOR))
+    assert refused.status_code == 409, refused.get_data(as_text=True)
+    assert "extracted" in refused.get_json()["error"]
+    with sf() as s:
+        assert s.get(Run, rid).language == "de"
+    assert _language_events(sf, rid) == []
+
+
+def test_runs_list_leaves_out_the_skipped_list_and_the_detail_has_it(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf)
+    listed = c.get("/backend/runs", headers=hdr(VIEWER)).get_json()["items"]
+    extraction = next(r for r in listed if r["id"] == rid)["progress"]["extraction"]
+    assert "skipped" not in extraction and extraction["skipped_total"] == 1
+    detail = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()
+    assert detail["progress"]["extraction"]["skipped"] == SKIPPED
+    with sf() as s:
+        assert s.get(Run, rid).progress["extraction"]["skipped"] == SKIPPED     # the list is only hidden, not dropped
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["progress"]["extraction"]["skipped"] == SKIPPED
 
 
 def test_run_detail_reports_the_queue_position(env):

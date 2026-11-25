@@ -17,8 +17,13 @@ def _iso(value: dt.datetime | None) -> str | None:
 
 
 def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int | None = None,
-                exports: list[dict[str, Any]] | None = None, queue_position: int | None = None) -> dict[str, Any]:
+                exports: list[dict[str, Any]] | None = None, queue_position: int | None = None,
+                with_skipped: bool = False) -> dict[str, Any]:
     progress = dict(run.progress or {})
+    extraction = progress.get("extraction")
+    if not with_skipped and isinstance(extraction, dict) and "skipped" in extraction:
+        # the skipped list can hold 200 entries: the runs list carries the count only
+        progress["extraction"] = {k: v for k, v in extraction.items() if k != "skipped"}
     progress.setdefault("total", 0)
     for key in ("answered", "suggested", "not_found", "errors", "done"):
         progress.setdefault(key, 0)

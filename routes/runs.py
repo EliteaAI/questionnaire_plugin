@@ -18,6 +18,7 @@ from ..core.db.base import as_utc, utcnow
 from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
+from ..core.extraction.questions import _LANG_RE
 from ..core.pipeline.runtime import runs_bucket
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
@@ -25,12 +26,14 @@ from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import clamp_page, run_to_dict
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
-from .api import _error, _json_body
+from .api import _error, _json_body, language_changed_at
 from .sources import _platform, _platform_error
 
 MAX_RUN_FILE_BYTES = 50 * 1024 * 1024
 MAX_RUN_FILES = 10
-RUN_FILE_EXTENSIONS = (".xlsx",)
+RUN_FILE_EXTENSIONS = (".xlsx", ".docx")
+# no detected language yet, or the detection may still overwrite the user's choice
+LANGUAGE_LOCKED_STATUSES = frozenset({lifecycle.DRAFT, lifecycle.QUEUED, lifecycle.SYNCING, lifecycle.EXTRACTING})
 ANSWER_STATUSES = frozenset({"answered", "suggested", "not_found", "error"})
 MAX_SEARCH_CHARS = 200
 
@@ -42,8 +45,8 @@ def _run_or_404(session, actor, run_id):
     return run
 
 
-def _event(session, actor, run, message, **data):
-    session.add(new_scoped(RunEvent, actor.project_id, run_id=run.id, ts=utcnow(), message=message,
+def _event(session, actor, run, message, stage=None, **data):
+    session.add(new_scoped(RunEvent, actor.project_id, run_id=run.id, ts=utcnow(), message=message, stage=stage,
                            data={"user_id": actor.user_id, **data}))
 
 
@@ -63,8 +66,12 @@ def _capture_credential(module, actor, run):
 def _body(session, actor, run):
     exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                               .order_by(RunExport.id.desc())).scalars().all()
-    return run_to_dict(run, exports=[export_to_dict(e) for e in exports],
-                       queue_position=queue_position(session, run, utcnow()))
+    body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
+                       queue_position=queue_position(session, run, utcnow()), with_skipped=True)
+    changed_at = language_changed_at(session, actor.project_id, run.id)
+    if changed_at:
+        body["language_changed_at"] = changed_at
+    return body
 
 
 class Route:
@@ -82,7 +89,7 @@ class Route:
             name = item.get("name") if isinstance(item, dict) else None
             if (not isinstance(name, str) or not name.strip() or not name.lower().endswith(RUN_FILE_EXTENSIONS)
                     or "/" in name or "\\" in name or ".." in name or len(name) > 255):
-                return _error(400, f"{name!r}: only plain .xlsx file names are accepted in this milestone")
+                return _error(400, f"{name!r}: only plain .xlsx and .docx file names are accepted")
             names.append(name.strip())
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)
@@ -202,6 +209,29 @@ class Route:
             session.commit()
             body = _body(session, actor, run)
         return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/language", methods=["POST"])
+    def api_run_language(self, run_id):
+        """Change the run language after extraction. It writes ``run.language`` and one run event only:
+        ``run.progress`` has one writer (the worker that holds the lease), so the route never touches it."""
+        actor = current_actor()
+        payload = _json_body()
+        code = payload.get("language") if isinstance(payload, dict) and set(payload) == {"language"} else None
+        code = code.strip().lower() if isinstance(code, str) else ""
+        if not _LANG_RE.match(code):
+            return _error(400, 'body must be {"language": "<2 or 3 letter language code>"}')
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if run.status in LANGUAGE_LOCKED_STATUSES or not (run.progress or {}).get("total"):
+                return _error(409, "the language can be changed after the questions are extracted")
+            if run.language != code:
+                _event(session, actor, run, f"language changed from {run.language or 'unknown'} to {code}",
+                       stage="language", old=run.language, new=code)
+                run.language = code
+                session.commit()
+            body = _body(session, actor, run)
+        log.info("project %s: run %s language set to %s by user %s", actor.project_id, run_id, code, actor.user_id)
+        return body
 
     @web.route("/backend/runs/<int:run_id>/answers", methods=["GET"])
     def api_run_answers(self, run_id):
