@@ -266,7 +266,7 @@ class SourceService:
             source.toolkit_id = None   # ensure_toolkit creates it again with the new settings
             return
         self.platform.update_toolkit(
-            project_id, source.toolkit_id, name=row.get("name") or f"{APP_TOOLKIT_PREFIX}{source.id}",
+            project_id, source.toolkit_id, current=row,
             settings={**(row.get("settings") or {}), **_sharepoint_settings(source)},
         )
 

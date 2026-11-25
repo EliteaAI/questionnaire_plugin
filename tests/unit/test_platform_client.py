@@ -133,14 +133,28 @@ def test_create_and_get_toolkit():
         client.get_toolkit(7, "1/../2")  # type: ignore[arg-type]
 
 
-def test_update_toolkit_puts_name_and_settings():
+CURRENT_TOOLKIT = {"id": 11, "type": "sharepoint", "name": "kit", "author_id": 5, "description": "d",
+                   "meta": {"mcp": False}, "settings": {"old": 1}}
+
+
+def test_update_toolkit_puts_the_whole_toolkit_with_new_settings():
     client, rec = make(ok({"id": 11, "name": "kit"}))
-    client.update_toolkit(7, 11, name="kit", settings={"site_url": "https://x.sharepoint.com"})
+    client.update_toolkit(7, 11, current=CURRENT_TOOLKIT, settings={"site_url": "https://x.sharepoint.com"})
     put = rec.requests[0]
     assert put.method == "PUT" and put.url.path == "/api/v2/elitea_core/tool/prompt_lib/7/11"
-    assert json.loads(put.content) == {"name": "kit", "settings": {"site_url": "https://x.sharepoint.com"}}
+    assert json.loads(put.content) == {"type": "sharepoint", "name": "kit", "author_id": 5, "description": "d",
+                                       "meta": {"mcp": False}, "settings": {"site_url": "https://x.sharepoint.com"}}
     with pytest.raises(ValueError):
-        client.update_toolkit(7, "1/../2", name="kit", settings={})  # type: ignore[arg-type]
+        client.update_toolkit(7, "1/../2", current=CURRENT_TOOLKIT, settings={})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("missing", ["type", "name", "author_id"])
+def test_update_toolkit_refuses_a_row_without_what_the_platform_requires(missing):
+    client, rec = make(ok({"id": 11}))
+    current = {k: v for k, v in CURRENT_TOOLKIT.items() if k != missing}
+    with pytest.raises(PlatformError, match="no type"):
+        client.update_toolkit(7, 11, current=current, settings={})
+    assert rec.requests == []
 
 
 def test_list_configurations_returns_project_then_shared_rows():

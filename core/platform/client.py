@@ -512,12 +512,22 @@ class PlatformClient:
                 raise NotFound(exc.detail, status=400) from exc
             raise
 
-    def update_toolkit(self, project_id: int, toolkit_id: int, *, name: str, settings: dict) -> dict:
-        """PUT elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>; returns the updated toolkit."""
+    def update_toolkit(self, project_id: int, toolkit_id: int, *, current: dict, settings: dict) -> dict:
+        """PUT elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>; returns the updated toolkit.
+
+        The platform validates the body as a whole toolkit and overwrites ``meta``, so the PUT
+        repeats the type, the author, the description and the meta of ``current`` (the row of
+        ``get_toolkit``) and changes only ``settings``.
+        """
         _int_id(toolkit_id, "toolkit_id")
+        toolkit_type, author_id, name = current.get("type"), current.get("author_id"), current.get("name")
+        if not toolkit_type or not name or not isinstance(author_id, int) or isinstance(author_id, bool):
+            raise PlatformError("the toolkit row has no type, name or author", kind="bad_payload")
+        body = {"type": toolkit_type, "name": name, "author_id": author_id, "description": current.get("description"),
+                "meta": current.get("meta") or {}, "settings": settings}
         return self._exchange(
             "PUT", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id),
-            project_id=project_id, json_body={"name": name, "settings": settings},
+            project_id=project_id, json_body=body,
         ).json_dict()
 
     def delete_toolkit(self, project_id: int, toolkit_id: int) -> None:

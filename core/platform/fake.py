@@ -107,7 +107,8 @@ class FakePlatformClient:
         _int_id(project_id, "project_id")
         toolkit_id = self._next_toolkit_id
         self._next_toolkit_id += 1
-        row = {"id": toolkit_id, "project_id": project_id, "type": toolkit_type, "name": name, "settings": settings}
+        row = {"id": toolkit_id, "project_id": project_id, "type": toolkit_type, "name": name, "settings": settings,
+               "author_id": 1, "meta": {}}
         self.toolkits[toolkit_id] = row
         return dict(row)
 
@@ -123,13 +124,16 @@ class FakePlatformClient:
             }
         return out
 
-    def update_toolkit(self, project_id: int, toolkit_id: int, *, name: str, settings: dict) -> dict:
-        self._enter("update_toolkit", project_id=project_id, toolkit_id=toolkit_id, name=name, settings=settings)
+    def update_toolkit(self, project_id: int, toolkit_id: int, *, current: dict, settings: dict) -> dict:
+        self._enter("update_toolkit", project_id=project_id, toolkit_id=toolkit_id, current=current, settings=settings)
         _int_id(toolkit_id, "toolkit_id")
         row = self.toolkits.get(toolkit_id)
         if row is None or row["project_id"] != project_id:
             raise NotFound(f"No such tool with id {toolkit_id}", status=400)
-        row["name"] = name
+        # the platform refuses a PUT body without the type and the author
+        if not current.get("type") or not isinstance(current.get("author_id"), int):
+            raise PlatformError("the toolkit row has no type, name or author", kind="bad_payload")
+        row["name"] = current["name"]
         row["settings"] = settings
         return dict(row)
 
