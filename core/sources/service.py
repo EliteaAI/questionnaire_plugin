@@ -28,11 +28,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from sqlalchemy import distinct, func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from ..db.base import as_utc, utcnow
 from ..db.models import CatalogItem, Source, SourceSync
 from ..db.scoped import new_scoped, scoped_query, scoped_select
+from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, normalize_bucket_name
 from ..platform.errors import NotFound, PlatformError, PlatformTimeout
 
@@ -55,13 +56,33 @@ TOOLKIT_PAGE_SIZE = 100
 MAX_TOOLKIT_PAGES = 20        # 2000 toolkits; a project with more shows the first ones
 SHAREPOINT_LIMIT_FILES = 5000   # the SDK default is 1000; a source can hold more items
 LISTING_LOCK = dt.timedelta(minutes=15)
-SHAREPOINT_SETTINGS = ("site_url", "site_path", "path", "library")
+SHAREPOINT_SETTINGS = ("site_url", "site_path", "path", "library", "category_field")
+MAX_CATEGORY_FIELD = 64
+MAX_CATEGORY_VALUE = 255      # the catalog category filter limit (validate_catalog_query)
+# The plugin builds "<column>=category" from this name, so "=", "*" and "," must never pass.
+_CATEGORY_FIELD = re.compile(r"^[A-Za-z0-9 _.-]{1,64}$")
+# Types the indexers read (the loader maps of the SDK): the first group is what people
+# usually mean by documents, the second is offered under "More file types".
+SHAREPOINT_DOCUMENT_TYPES = (".pdf", ".docx", ".pptx", ".xlsx", ".xls", ".txt", ".md", ".mdx", ".csv", ".json", ".jsonl",
+                             ".htm", ".html", ".xml", ".yml", ".yaml", ".eml", ".msg")
+SHAREPOINT_MORE_TYPES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg",
+                         ".py", ".js", ".ts", ".java", ".cpp", ".c", ".h", ".hpp", ".cs", ".rb", ".go", ".php", ".swift",
+                         ".kt", ".rs", ".m", ".scala", ".pl", ".sh", ".bat", ".lua", ".r", ".pas", ".asm", ".dart",
+                         ".groovy", ".sql", ".jsx", ".tsx", ".mjs", ".cjs", ".hs", ".bash", ".zsh", ".pm", ".toml",
+                         ".ini", ".cfg", ".conf", ".env")
+SHAREPOINT_FILE_TYPES = frozenset((*SHAREPOINT_DOCUMENT_TYPES, *SHAREPOINT_MORE_TYPES))
+# Marker in ``source.scope``: the next sync must clear the index, because the scope changed.
+CLEAN_NEXT_SYNC = "clean_next_sync"
+# A change of one of these means old chunks may belong to files that are no longer in scope.
+SCOPE_KEYS = frozenset(("site_url", "site_path", "path", "library", "file_types", "credential"))
+STOPPED_SYNC_MESSAGE = "the sync stopped before it finished"
+CAPPED_MESSAGE = "the listing stopped at 5000 files; narrow the folder or library"
 # Sovereign clouds and custom domains come from the setting ``sharepoint_extra_hosts``.
 SHAREPOINT_DOMAINS = ("sharepoint.com",)
 # Fields a client may send in ``settings`` per source type.
 SETTING_FIELDS = {
     SOURCE_TYPE_UPLOADED_FILES: frozenset(),
-    SOURCE_TYPE_SHAREPOINT: frozenset((*SHAREPOINT_SETTINGS, "credential")),
+    SOURCE_TYPE_SHAREPOINT: frozenset((*SHAREPOINT_SETTINGS, "credential", "file_types")),
     SOURCE_TYPE_OTHER_TOOLKIT: frozenset(("toolkit_id", "index_name")),
 }
 STATUS_SETTINGS_CHANGED = "settings_changed"
@@ -78,6 +99,10 @@ _SAFE_FILE = re.compile(r"^[^/\\\x00-\x1f]{1,255}$")
 
 class SourceError(ValueError):
     """A user-facing problem with a source (bad input, wrong state)."""
+
+
+class SyncRunning(SourceError):
+    """The source is busy with a sync; the API answers 409 instead of 400."""
 
 
 def bucket_name(project_id: int, source_id: int) -> str:
@@ -184,9 +209,7 @@ def _is_syncing(source: Source) -> bool:
 
 
 def status_line(source: Source) -> str:
-    """One word for the Sources page: syncing, error, ok or needs_sync."""
-    if _is_syncing(source):
-        return "syncing"
+    """One word for the Sources page: error, ok or needs_sync. A running sync is the separate flag ``syncing``."""
     if source.status == "error":
         return "error"
     return "ok" if source.status in ("ok", "partial") else "needs_sync"
@@ -270,8 +293,14 @@ class SourceService:
 
     def patch_source(self, project_id: int, source: Source, data: dict[str, Any]) -> None:
         """Apply a validated PATCH. Caller commits."""
+        # A claim that another request committed after the route read the row must be seen here.
+        session = object_session(source)
+        if session is not None:
+            # populate_existing only refreshes the row when the result is read.
+            session.execute(select(Source).where(Source.id == source.id).with_for_update()
+                            .execution_options(populate_existing=True)).scalar_one()
         if _is_syncing(source):
-            raise SourceError("a sync is already running for this source; wait for it to finish")
+            raise SyncRunning("a sync is already running for this source; wait for it to finish")
         settings = data.get("settings") or {}
         self._check_settings(project_id, source.type, settings, source)
         for field in ("name", "role", "enabled"):
@@ -280,8 +309,11 @@ class SourceService:
         changed = apply_settings(source, settings)
         if changed:
             source.status = STATUS_SETTINGS_CHANGED
-            if source.type == SOURCE_TYPE_SHAREPOINT and source.toolkit_id and changed & {"site_url", "site_path", "credential"}:
-                self._update_toolkit_settings(project_id, source)
+            if source.type == SOURCE_TYPE_SHAREPOINT:
+                if changed & SCOPE_KEYS:
+                    source.scope = {**(source.scope or {}), CLEAN_NEXT_SYNC: True}
+                if source.toolkit_id and changed & {"site_url", "site_path", "credential"}:
+                    self._update_toolkit_settings(project_id, source)
         source.updated_at = utcnow()
 
     def _update_toolkit_settings(self, project_id: int, source: Source) -> None:
@@ -297,6 +329,10 @@ class SourceService:
 
     def _check_settings(self, project_id: int, source_type: str, settings: dict[str, Any], source: Source | None) -> None:
         """Checks that need the platform: the credential and the toolkit must be ones the picker offers."""
+        if source_type == SOURCE_TYPE_SHAREPOINT and ({"category_field", "library"} & set(settings)):
+            kept = (source.scope or {}) if source else {}
+            if settings.get("category_field", kept.get("category_field")) and not settings.get("library", kept.get("library")):
+                raise SourceError("a category column needs the library name")
         title = settings.get("credential")
         changed = title is not None and (source is None or title != source.credential_ref)
         if changed and title not in {c["elitea_title"] for c in self.offered_credentials(project_id)}:
@@ -345,8 +381,10 @@ class SourceService:
         row = self.platform.get_toolkit(project_id, toolkit_id)   # NotFound for another project's toolkit
         if str(row.get("name") or "").startswith(APP_TOOLKIT_PREFIX):
             raise NotFound("not a toolkit of your own")
-        return [{"index_name": m.index_name, "state": m.state, "indexed": m.indexed}
-                for m in self.platform.list_index_metas(project_id, toolkit_id)]
+        newest: dict[str | None, IndexMeta] = {}
+        for meta in self.platform.list_index_metas(project_id, toolkit_id):   # newest first
+            newest.setdefault(meta.index_name, meta)
+        return [{"index_name": m.index_name, "state": m.state, "indexed": m.indexed} for m in newest.values()]
 
     # ------------------------------------------------------------------- files
 
@@ -377,7 +415,8 @@ class SourceService:
             return self._sync_sharepoint(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
                                          mcp_tokens=mcp_tokens)
         if _is_syncing(source):
-            raise SourceError("a sync is already running for this source")
+            raise SyncRunning("a sync is already running for this source")
+        self._close_stopped_syncs(session, project_id, source.id)
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             return self._sync_other_toolkit(session, project_id, source, trigger=trigger, run_id=run_id)
         toolkit = self.ensure_toolkit(project_id, source)
@@ -425,10 +464,16 @@ class SourceService:
             config = toolkit_config_for(source, toolkit)
             scope = source.scope or {}
             location = {k: v for k, v in (("folder_name", scope.get("path")), ("form_name", scope.get("library"))) if v}
+            file_types = list(scope.get("file_types") or [])
+            category_field = scope.get("category_field")
+            # Old SDKs do not know the library fields, so they go out only when a column is set.
+            library_fields = ({"library_lists": [scope["library"]], "metadata_fields": [f"{category_field}=category"]}
+                              if category_field and scope.get("library") else {})
+            types_param = {"include_extensions": file_types} if file_types else {}
             listing = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="get_files_list",
-                tool_params={**location, "limit_files": SHAREPOINT_LIMIT_FILES}, await_response=True,
-                mcp_tokens=mcp_tokens)
+                tool_params={**location, "limit_files": SHAREPOINT_LIMIT_FILES, **library_fields, **types_param},
+                await_response=True, mcp_tokens=mcp_tokens)
             if listing.requires_authorization:
                 raise SourceError(SIGN_IN_HINT)
             if listing.success is False:
@@ -436,18 +481,21 @@ class SourceService:
             entries = _sharepoint_entries(listing.result)
             if not entries:
                 raise SourceError("the SharePoint location has no files to index")
-            decision = DECISION_CLEAN if (clean or source.last_sync_at is None) else DECISION_ADD_ONLY
+            clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
+            decision = DECISION_CLEAN if (clean or clean_marked or source.last_sync_at is None) else DECISION_ADD_ONLY
             now = utcnow()
             sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
                               decision=decision, started_at=now, status="running", report={"files": len(entries)})
             session.add(sync)
             session.flush()
-            self._write_catalog(session, project_id, source, sync, entries)
+            # A listing that hit the limit may be missing files, so rows it did not see are not removed.
+            self._write_catalog(session, project_id, source, sync, entries,
+                                capped=len(entries) >= SHAREPOINT_LIMIT_FILES)
             index_params = {k: v for k, v in (("path", scope.get("path")), ("form_name", scope.get("library"))) if v}
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
                 tool_params={"index_name": source.index_name or index_name(source.id), "clean_index": decision == DECISION_CLEAN,
-                             "progress_step": 10, "limit_files": SHAREPOINT_LIMIT_FILES, **index_params},
+                             "progress_step": 10, "limit_files": SHAREPOINT_LIMIT_FILES, **index_params, **types_param},
                 await_response=False, mcp_tokens=mcp_tokens)
             if invocation.requires_authorization:
                 raise SourceError(SIGN_IN_HINT)
@@ -459,6 +507,9 @@ class SourceService:
         sync.report = {**(sync.report or {}), "task_id": invocation.task_id}
         source.sync_lock_owner = f"sync:{invocation.task_id}"
         source.sync_lock_until = now + dt.timedelta(hours=6)
+        if clean_marked:
+            # Only an accepted index start settles the marker; a failed start keeps it for the next try.
+            source.scope = {k: v for k, v in (source.scope or {}).items() if k != CLEAN_NEXT_SYNC}
         session.flush()
         return SyncOutcome(sync_id=sync.id, status="running", decision=decision, item_count=len(entries),
                            message=f"indexing {len(entries)} files")
@@ -475,9 +526,24 @@ class SourceService:
             .execution_options(synchronize_session=False))
         if result.rowcount != 1:
             session.rollback()
-            raise SourceError("a sync is already running for this source")
+            raise SyncRunning("a sync is already running for this source")
+        self._close_stopped_syncs(session, project_id, source.id)
         session.commit()
         session.refresh(source)   # the UPDATE bypassed the object, so it still holds the old state
+
+    @staticmethod
+    def _close_stopped_syncs(session: Session, project_id: int, source_id: int) -> None:
+        """Mark ``running`` sync rows of a source that has no live lock as failed.
+
+        The caller holds the claim, so no live sync owns such a row: its worker died. Left alone,
+        the row would keep the sync history showing a run that never ends. ``finalising`` rows stay:
+        ``_take_over_stale_claim`` finishes those.
+        """
+        now = utcnow()
+        for row in scoped_query(session, SourceSync, project_id, SourceSync.source_id == source_id,
+                                SourceSync.status == "running").all():
+            row.status, row.finished_at = "failed", now
+            row.report = {**(row.report or {}), "error": STOPPED_SYNC_MESSAGE}
 
     def _release_failed(self, session: Session, project_id: int, source_id: int, message: str) -> None:
         """Store the error of a sync that never started and free the slot (own commit, see above)."""
@@ -495,9 +561,9 @@ class SourceService:
         source_id = source.id
         try:
             self.ensure_toolkit(project_id, source)
-            metas = {m.index_name: m for m in self.platform.list_index_metas(project_id, source.toolkit_id)}
-            meta = metas.get(source.index_name)
-            if meta is None:
+            # index_meta returns the newest row of the name; a toolkit that was indexed again has several.
+            meta = self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name)
+            if meta.state == "not_found":
                 raise SourceError("the index was not found in the toolkit")
             if meta.state in ("failed", "cancelled"):
                 raise SourceError(f"the index of the toolkit is {meta.state}")
@@ -589,8 +655,12 @@ class SourceService:
         return self._fail(session, project_id, source, sync, message)
 
     def _write_catalog(self, session: Session, project_id: int, source: Source, sync: SourceSync,
-                       entries: list[dict[str, Any]]) -> int:
-        """Bring ``catalog_item`` in line with the listing; counts go to ``sync``. Returns the item count."""
+                       entries: list[dict[str, Any]], *, capped: bool = False) -> int:
+        """Bring ``catalog_item`` in line with the listing; counts go to ``sync``. Returns the item count.
+
+        ``capped`` means the listing stopped at its limit: rows it did not return may still exist, so
+        none is marked removed and the sync report says so.
+        """
         now = utcnow()
         existing = {row.item_key: row for row in scoped_query(session, CatalogItem, project_id,
                                                               CatalogItem.source_id == source.id).all()}
@@ -615,10 +685,13 @@ class SourceService:
                 row.last_seen_sync_id = sync.id
                 row.removed_at = None
         removed = 0
-        for key, row in existing.items():
-            if key not in seen and row.removed_at is None:
-                row.removed_at = now
-                removed += 1
+        if capped:
+            sync.report = {**(sync.report or {}), "capped": True}
+        else:
+            for key, row in existing.items():
+                if key not in seen and row.removed_at is None:
+                    row.removed_at = now
+                    removed += 1
         sync.added, sync.changed, sync.removed = added, changed, removed
         sync.unchanged = max(0, len(seen) - added - changed)
         return len(seen)
@@ -636,22 +709,25 @@ class SourceService:
         else:
             count = sync.added + sync.changed + sync.unchanged   # the SharePoint listing wrote the catalog
         added, changed, removed = sync.added, sync.changed, sync.removed
+        capped = bool((sync.report or {}).get("capped"))
+        index_updated_at = _index_updated_at(meta)
         sync.status = "finished"
         sync.finished_at = now
         sync.report = {**(sync.report or {}), "state": meta.state, "indexed": meta.indexed, "total": meta.total,
-                       "indexed_chunks": meta.indexed_chunks}
+                       "indexed_chunks": meta.indexed_chunks, "index_updated_at": index_updated_at}
         source.sync_state = SYNC_STATE_IDLE
         source.sync_lock_owner = None
         source.sync_lock_until = None
         source.last_sync_at = now
         source.last_sync_report = {"sync_id": sync.id, "state": meta.state, "added": added, "changed": changed,
-                                   "removed": removed, "indexed_chunks": meta.indexed_chunks}
+                                   "removed": removed, "indexed_chunks": meta.indexed_chunks,
+                                   "index_updated_at": index_updated_at}
         source.item_count = count
-        source.error = None
-        source.status = "ok" if meta.state == "completed" else "partial"
+        source.error = CAPPED_MESSAGE if capped else None
+        source.status = "ok" if meta.state == "completed" and not capped else "partial"
         session.flush()
         return SyncOutcome(sync.id, "finished", sync.decision or "", count,
-                           f"{count} files, {meta.indexed_chunks or 0} chunks ({meta.state})")
+                           CAPPED_MESSAGE if capped else f"{count} files, {meta.indexed_chunks or 0} chunks ({meta.state})")
 
     def _fail(self, session: Session, project_id: int, source: Source, sync: SourceSync, message: str) -> SyncOutcome:
         sync.status = "failed"
@@ -739,16 +815,33 @@ def _take_over_stale_claim(session: Session, sync: SourceSync) -> bool:
     return True
 
 
-def _stalled(meta: IndexMeta, seconds: int) -> bool:
-    """True when the platform's meta row stopped being updated (the indexer task died
-    without reaching a terminal state); ``updated_on`` is an epoch written by the indexer."""
-    import time
+def _updated_on(meta: IndexMeta) -> float | None:
+    """The ``updated_on`` epoch the indexer writes into the meta row, or None when absent or not a number."""
     raw = (meta.raw or {}).get("metadata") if isinstance(meta.raw, dict) else None
     updated = raw.get("updated_on") if isinstance(raw, dict) else None
+    if isinstance(updated, bool):
+        return None
     try:
-        return updated is not None and (time.time() - float(updated)) > seconds
+        return float(updated) if updated is not None else None
     except (TypeError, ValueError):
-        return False
+        return None
+
+
+def _stalled(meta: IndexMeta, seconds: int) -> bool:
+    """True when the platform's meta row stopped being updated (the indexer task died
+    without reaching a terminal state)."""
+    import time
+    updated = _updated_on(meta)
+    return updated is not None and (time.time() - updated) > seconds
+
+
+def _index_updated_at(meta: IndexMeta) -> str | None:
+    """The time of the last index run as ISO text; None when the platform gave none."""
+    updated = _updated_on(meta)
+    try:
+        return dt.datetime.fromtimestamp(updated, dt.timezone.utc).isoformat() if updated is not None else None
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _report_text(meta: IndexMeta) -> str:
@@ -766,7 +859,8 @@ def source_to_dict(source: Source) -> dict[str, Any]:
         "last_sync_at": source.last_sync_at.isoformat() if source.last_sync_at else None,
         "last_sync_report": source.last_sync_report, "bucket": (source.scope or {}).get("bucket"),
         "created_at": source.created_at.isoformat() if source.created_at else None,
-        "status_line": status_line(source), "settings": _settings_view(source),
+        "status_line": status_line(source), "syncing": _is_syncing(source), "settings": _settings_view(source),
+        "toolkit_indexed_at": (source.last_sync_report or {}).get("index_updated_at"),
         "credential": ({"elitea_title": source.credential_ref, "label": source.credential_ref}
                        if source.credential_ref else None),
     }
@@ -775,7 +869,9 @@ def source_to_dict(source: Source) -> dict[str, Any]:
 def _settings_view(source: Source) -> dict[str, Any]:
     """Only the fields a client may set, per type; never the toolkit's own settings."""
     if source.type == SOURCE_TYPE_SHAREPOINT:
-        return {key: (source.scope or {}).get(key) or "" for key in SHAREPOINT_SETTINGS}
+        scope = source.scope or {}
+        # The clean-index marker is internal and never listed here.
+        return {**{key: scope.get(key) or "" for key in SHAREPOINT_SETTINGS}, "file_types": list(scope.get("file_types") or [])}
     if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
         return {"toolkit_id": source.toolkit_id, "index_name": source.index_name}
     return {}
@@ -812,11 +908,26 @@ def _sharepoint_entries(result: Any) -> list[dict[str, Any]]:
         key = str(row.get("Path") or row.get("path") or name).strip()
         if not name or not key:
             continue
-        category = row.get("category")
-        entries.append({"key": key[:1024], "name": name[:1024], "url": row.get("Link") or row.get("link"),
+        category = _category_value(row.get("category"))
+        link = row.get("Link") or row.get("link")
+        entries.append({"key": key[:1024], "name": name[:1024], "url": link.strip() if safe_link(link) else None,
                         "version": str(row.get("Modified") or row.get("modified") or "")[:255],
-                        "metadata": {"category": category} if isinstance(category, str) and category else {}})
+                        "metadata": {"category": category} if category else {}})
     return entries
+
+
+def _category_value(value: Any) -> str | None:
+    """One category text from a library column: text is trimmed, a number becomes text, a
+    multi-choice list gives its first non-empty value. The result is cut to the filter limit."""
+    if isinstance(value, list):
+        value = next((v for v in value if _category_value(v)), None)
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    return value.strip()[:MAX_CATEGORY_VALUE].strip() or None
 
 
 def _like_pattern(q: str) -> str:
@@ -845,7 +956,9 @@ def search_catalog(session: Session, project_id: int, source: Source, *, q: str,
         found = found.where(category_of == category)
     total = session.execute(select(func.count()).select_from(found.subquery())).scalar_one()
     rows = session.execute(found.order_by(func.lower(CatalogItem.name), CatalogItem.id).limit(limit).offset(offset)).scalars().all()
-    categories = session.execute(live.with_only_columns(distinct(category_of)).limit(MAX_CATEGORIES)).scalars().all()
+    # Order before the limit, so a source with more categories shows the same first ones every time.
+    categories = session.execute(live.with_only_columns(distinct(category_of)).where(category_of.is_not(None))
+                                 .order_by(category_of).limit(MAX_CATEGORIES)).scalars().all()
     return {
         "items": [{"id": r.id, "key": r.item_key, "name": r.name, "url": r.url, "version": r.version,
                    "category": (r.metadata_ or {}).get("category")} for r in rows],
@@ -935,6 +1048,18 @@ def _valid_text(field: str, value: Any, limit: int, *, required: bool) -> str:
     return value.strip()
 
 
+def _valid_file_types(value: Any) -> list[str]:
+    """A list of extensions the indexers read, each once. An empty list means every type."""
+    if not isinstance(value, list):
+        raise SourceError("file_types must be a list of file extensions")
+    for item in value:
+        if not isinstance(item, str) or item not in SHAREPOINT_FILE_TYPES:
+            raise SourceError("file_types holds a type that cannot be indexed")
+    if len(set(value)) != len(value):
+        raise SourceError("file_types lists a type twice")
+    return list(value)
+
+
 def _is_sharepoint_host(host: str | None, extra_hosts: Sequence[str]) -> bool:
     """A host is allowed when it is a listed domain or a subdomain of one. The platform calls this
     address with a stored credential, so an arbitrary host would be a way to send it elsewhere."""
@@ -969,6 +1094,10 @@ def _valid_settings(source_type: str, settings: Any, *, partial: bool,
             if "\\" in out["site_url"] or parsed.username is not None or parsed.password is not None \
                     or not _is_sharepoint_host(parsed.hostname, extra_hosts):
                 raise SourceError("site_url must be a SharePoint address (for example https://company.sharepoint.com/sites/team)")
+        if "category_field" in out and out["category_field"] and not _CATEGORY_FIELD.match(out["category_field"]):
+            raise SourceError("category_field must be a column name of up to 64 letters, digits, spaces, _, - or .")
+        if "file_types" in settings:
+            out["file_types"] = _valid_file_types(settings["file_types"])
         if "credential" in settings or not partial:
             out["credential"] = _valid_text("credential", settings.get("credential"), MAX_CREDENTIAL_TITLE, required=True)
     elif source_type == SOURCE_TYPE_OTHER_TOOLKIT:

@@ -490,7 +490,7 @@ def test_sharepoint_source_made_by_one_editor_syncs_for_another(app):
     sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
     response = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(ADMIN))
     assert response.status_code == 202, response.data
-    assert response.get_json()["status_line"] == "syncing"
+    assert response.get_json()["syncing"] is True and response.get_json()["status_line"] == "needs_sync"
 
 
 def test_sync_passes_the_browser_tokens_on_and_never_returns_them(app):
@@ -531,3 +531,57 @@ def test_files_cannot_be_registered_on_a_toolkit_source(app):
     sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
     response = c.post(f"/backend/sources/{sid}/files", json={"files": [{"name": "a.pdf"}]}, headers=hdr(EDITOR))
     assert response.status_code == 400 and "Uploaded files" in response.get_json()["error"]
+
+
+def test_create_and_patch_sharepoint_source_with_category_column_and_file_types(app):
+    c = _sharepoint_client(app)
+    settings = {**SP_BODY["settings"], "library": "Policies", "category_field": "_Category", "file_types": [".pdf", ".docx"]}
+    created = c.post("/backend/sources", json={**SP_BODY, "settings": settings}, headers=hdr(EDITOR))
+    assert created.status_code == 201, created.data
+    shown = created.get_json()["settings"]
+    assert shown["category_field"] == "_Category" and shown["file_types"] == [".pdf", ".docx"] and shown["library"] == "Policies"
+    sid = created.get_json()["id"]
+    changed = c.patch(f"/backend/sources/{sid}", json={"settings": {"path": "Other"}}, headers=hdr(EDITOR))
+    assert changed.status_code == 200 and b"clean_next_sync" not in changed.data
+    cleared = c.patch(f"/backend/sources/{sid}", json={"settings": {"category_field": ""}}, headers=hdr(EDITOR))
+    assert cleared.get_json()["settings"]["category_field"] == ""
+    for bad in ({"category_field": "a=b"}, {"file_types": [".exe"]}, {"file_types": "pdf"}):
+        assert c.patch(f"/backend/sources/{sid}", json={"settings": bad}, headers=hdr(EDITOR)).status_code == 400
+    no_library = c.post("/backend/sources", json={**SP_BODY, "settings": {**SP_BODY["settings"], "category_field": "_C"}},
+                        headers=hdr(EDITOR))
+    assert no_library.status_code == 400 and "library" in no_library.get_json()["error"]
+    plain = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["settings"]
+    assert plain["category_field"] == "" and plain["file_types"] == []
+
+
+@pytest.mark.parametrize("raw, expected", [({"metadata": {"updated_on": 1_700_000_000}}, "2023-11-14T22:13:20+00:00"), ({}, None)])
+def test_other_toolkit_source_returns_the_toolkit_index_time(app, raw, expected):
+    c = _sharepoint_client(app)
+    mine = app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    app.platform.index_states[mine["id"]] = [IndexMeta(state="completed", indexed=4, index_name="wiki", raw=raw)]
+    body = {"name": "Wiki", "type": "other_toolkit", "settings": {"toolkit_id": mine["id"], "index_name": "wiki"}}
+    sid = c.post("/backend/sources", json=body, headers=hdr(EDITOR)).get_json()["id"]
+    synced = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR))
+    assert synced.status_code == 202 and synced.get_json()["toolkit_indexed_at"] == expected
+    assert c.get(f"/backend/sources/{sid}", headers=hdr(VIEWER)).get_json()["toolkit_indexed_at"] == expected
+
+
+def test_catalog_categories_are_the_first_200_in_order(app, session_factory):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    _catalog(session_factory, sid, [(f"Doc {i}", f"Cat{i:03d}") for i in reversed(range(210))])
+    found = c.get(f"/backend/sources/{sid}/catalog", headers=hdr(VIEWER)).get_json()
+    assert found["categories"] == [f"Cat{i:03d}" for i in range(200)] and found["total"] == 210
+
+
+def test_sync_conflict_answers_409_by_error_type(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR)).status_code == 202
+    again = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR))
+    patch = c.patch(f"/backend/sources/{sid}", json={"name": "x"}, headers=hdr(EDITOR))
+    assert again.status_code == 409 and patch.status_code == 409, (again.data, patch.data)
+    empty = c.post("/backend/sources", json={"name": "Files"}, headers=hdr(EDITOR)).get_json()["id"]
+    no_files = c.post(f"/backend/sources/{empty}/sync", json={}, headers=hdr(EDITOR))
+    assert no_files.status_code == 400, no_files.data     # another source error stays a 400
+    assert c.patch(f"/backend/sources/{sid}", json={"role": "boss"}, headers=hdr(EDITOR)).status_code == 400

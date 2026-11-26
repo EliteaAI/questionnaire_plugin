@@ -15,7 +15,7 @@ from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.sources.service import (
-    SourceError, SourceService, source_to_dict, status_line, toolkit_config_for, validate_mcp_tokens,
+    SourceError, SourceService, SyncRunning, source_to_dict, status_line, toolkit_config_for, validate_mcp_tokens,
     validate_new_source, validate_source_patch,
 )
 
@@ -332,7 +332,7 @@ def test_other_toolkit_with_a_missing_index_stores_an_error(session_factory):
     fake = _fake()
     tid = _own_toolkit(fake, IndexMeta(state="completed", index_name="idx"))
     sid = _other(session_factory, fake, tid)
-    fake.index_states[tid] = [IndexMeta(state="completed", index_name="other")]
+    fake.index_states[tid] = []   # the fake answers index_meta with "not_found" when the toolkit has no rows
     with session_factory() as s, pytest.raises(SourceError, match="not found"):
         SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
     with session_factory() as s:
@@ -369,7 +369,7 @@ def test_other_toolkit_stores_no_credential_and_picks_no_app_toolkit(session_fac
     ({"status": "new"}, "needs_sync"), ({"status": "settings_changed"}, "needs_sync"),
     ({"status": "files_pending_sync"}, "needs_sync"), ({"status": "ok"}, "ok"), ({"status": "partial"}, "ok"),
     ({"status": "error", "sync_state": "error"}, "error"),
-    ({"status": "ok", "sync_state": "indexing", "sync_lock_until": dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)}, "syncing"),
+    ({"status": "ok", "sync_state": "indexing", "sync_lock_until": dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)}, "ok"),   # a running sync is the flag `syncing`, not a status
 ])
 def test_status_line_maps_each_state(fields, line):
     assert status_line(Source(type="uploaded_files", **fields)) == line
@@ -501,3 +501,388 @@ def test_run_sync_stage_during_listing_claim_reuses_good_index_or_fails_readably
         with session_factory() as s:
             assert s.get(Run, run_id).sources_snapshot == {}
     assert not [c for c in fake.calls if c[0] in ("test_toolkit_tool", "index_meta")]
+
+
+# ---------------------------------------------------------------- category column, file types, clean marker
+
+def _settle(sf, sid, **fields):
+    """A source that finished a sync earlier: idle, with a last sync time."""
+    with sf() as s:
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_owner, src.sync_lock_until = "idle", None, None
+        src.last_sync_at, src.status = dt.datetime.now(dt.UTC), "ok"
+        for key, value in fields.items():
+            setattr(src, key, value)
+        s.commit()
+
+
+def _patch(sf, fake, sid, settings):
+    with sf() as s:
+        SourceService(fake).patch_source(P, s.get(Source, sid), validate_source_patch({"settings": settings}, "sharepoint"))
+        s.commit()
+
+
+def _sync(sf, fake, sid):
+    with sf() as s:
+        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+        return outcome
+
+
+@pytest.mark.parametrize("column, expected", [
+    ("_Category", {"library_lists": ["Policies"], "metadata_fields": ["_Category=category"]}), ("", {})])
+def test_sharepoint_listing_sends_library_fields_only_with_a_category_column(session_factory, column, expected):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake, library="Policies", category_field=column)
+    _sync(session_factory, fake, sid)
+    listing, index = _toolkit_calls(fake)
+    sent = {k: v for k, v in listing["tool_params"].items() if k in ("library_lists", "metadata_fields")}
+    assert sent == expected
+    assert "library_lists" not in index["tool_params"] and "metadata_fields" not in index["tool_params"]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("  Legal  ", "Legal"), (7, "7"), (2.5, "2.5"), (["", " ", "HR", "Legal"], "HR"), ([], None), ("   ", None),
+    ("x" * 300, "x" * 255), ("  " + "y" * 254 + "  z", "y" * 254), (True, None), ({"a": 1}, None), (None, None),
+    ("Zażółć gęślą jaźń", "Zażółć gęślą jaźń"), ("İ" * 300, "İ" * 255)])
+def test_sharepoint_catalog_stores_the_category_of_each_file(session_factory, raw, expected):
+    fake = _fake(tool_results={"get_files_list": [{"Name": "A.pdf", "Path": "/a/A.pdf", "category": raw}]})
+    sid = _sharepoint(session_factory, fake, library="Policies", category_field="_Category")
+    _sync(session_factory, fake, sid)
+    with session_factory() as s:
+        assert s.query(CatalogItem).filter_by(source_id=sid).one().metadata_ == ({"category": expected} if expected else {})
+
+
+@pytest.mark.parametrize("column", ["_Category", "Document Area", "Sub-area.v2", "c" * 64])
+def test_category_column_shape_accepts_plain_column_names(column):
+    data = validate_new_source({"name": "a", "type": "sharepoint", "settings": {
+        "site_url": SITE, "credential": "c", "library": "Docs", "category_field": column}})
+    assert data["settings"]["category_field"] == column
+
+
+@pytest.mark.parametrize("column", ["a=b", "*", "x,y", "c" * 65, "<b>", "line\nbreak", "tab\tx", "a;b", "näme", ["x"], 5])
+def test_category_column_shape_refuses_anything_that_could_change_the_mapping(column):
+    with pytest.raises(SourceError, match="category_field|text of at most"):
+        validate_new_source({"name": "a", "type": "sharepoint", "settings": {
+            "site_url": SITE, "credential": "c", "library": "Docs", "category_field": column}})
+    with pytest.raises(SourceError):
+        validate_source_patch({"settings": {"category_field": column}}, "sharepoint")
+
+
+@pytest.mark.parametrize("blank", ["", "   ", None])
+def test_blank_category_column_clears_the_setting(session_factory, blank):
+    fake = _fake()
+    sid = _sharepoint(session_factory, fake, library="Docs", category_field="_Category")
+    _patch(session_factory, fake, sid, {"category_field": blank})
+    with session_factory() as s:
+        assert source_to_dict(s.get(Source, sid))["settings"]["category_field"] == ""
+
+
+def test_category_column_needs_the_library(session_factory):
+    fake = _fake()
+    with pytest.raises(SourceError, match="needs the library"), session_factory() as s:
+        SourceService(fake).create_source(s, P, validate_new_source({"name": "a", "type": "sharepoint", "settings": {
+            "site_url": SITE, "credential": "sp-cred", "category_field": "_Category"}}))
+    sid = _sharepoint(session_factory, fake, library="Docs", category_field="_Category")
+    with session_factory() as s, pytest.raises(SourceError, match="needs the library"):
+        # clearing the library while the column stays would leave the merged state broken
+        SourceService(fake).patch_source(P, s.get(Source, sid), validate_source_patch({"settings": {"library": ""}}, "sharepoint"))
+    with session_factory() as s:
+        SourceService(fake).patch_source(P, s.get(Source, sid), validate_source_patch(
+            {"settings": {"library": "", "category_field": ""}}, "sharepoint"))   # both cleared together is fine
+    plain = _sharepoint(session_factory, fake)
+    with session_factory() as s, pytest.raises(SourceError, match="needs the library"):
+        SourceService(fake).patch_source(P, s.get(Source, plain), validate_source_patch(
+            {"settings": {"category_field": "_Category"}}, "sharepoint"))
+
+
+@pytest.mark.parametrize("types", [[".pdf"], [".pdf", ".docx"], []])
+def test_file_types_of_the_indexers_are_accepted(types):
+    data = validate_new_source({"name": "a", "type": "sharepoint", "settings": {
+        "site_url": SITE, "credential": "c", "file_types": types}})
+    assert data["settings"]["file_types"] == types
+
+
+@pytest.mark.parametrize("types", [[".exe"], [".pdf", ".pdf"], ["pdf;docx"], ".pdf", [".pdf", 3], [None], ["\x00.pdf"], [".PDF"], {"a": 1}])
+def test_file_types_outside_the_offer_are_refused(types):
+    with pytest.raises(SourceError, match="file_types"):
+        validate_new_source({"name": "a", "type": "sharepoint", "settings": {
+            "site_url": SITE, "credential": "c", "file_types": types}})
+    with pytest.raises(SourceError, match="file_types"):
+        validate_source_patch({"settings": {"file_types": types}}, "sharepoint")
+
+
+def test_file_types_belong_to_sharepoint_only():
+    with pytest.raises(SourceError, match="unknown settings"):
+        validate_new_source({"name": "a", "type": "uploaded_files", "settings": {"file_types": [".pdf"]}})
+
+
+@pytest.mark.parametrize("types", [[".pdf", ".docx"], []], ids=["set", "empty"])
+def test_sharepoint_sync_sends_file_types_to_listing_and_index(session_factory, types):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake, file_types=types)
+    _sync(session_factory, fake, sid)
+    for call in _toolkit_calls(fake):
+        assert call["tool_params"].get("include_extensions") == (types or None)
+
+
+def test_sharepoint_sync_of_an_old_source_without_file_types_sends_none(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    _sync(session_factory, fake, sid)
+    assert all("include_extensions" not in call["tool_params"] for call in _toolkit_calls(fake))
+
+
+@pytest.mark.parametrize("change", [
+    {"site_url": "https://other.sharepoint.com/sites/b"}, {"path": "Other"}, {"library": "Other"},
+    {"file_types": [".pdf"]}, {"credential": "sp-cred-2"}, {"site_path": "/sites/b"}])
+def test_scope_change_forces_clean_index_on_next_sync(session_factory, change):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    fake.configurations.append({**CRED, "id": 3, "elitea_title": "sp-cred-2", "label": "Two"})
+    sid = _sharepoint(session_factory, fake, library="Docs")
+    _settle(session_factory, sid)
+    _patch(session_factory, fake, sid, change)
+    _sync(session_factory, fake, sid)
+    assert _toolkit_calls(fake)[1]["tool_params"]["clean_index"] is True
+    with session_factory() as s:
+        assert "clean_next_sync" not in (s.get(Source, sid).scope or {})      # settled by the accepted index start
+    _settle(session_factory, sid)
+    fake.calls.clear()
+    _sync(session_factory, fake, sid)
+    assert _toolkit_calls(fake)[1]["tool_params"]["clean_index"] is False
+
+
+def test_a_name_only_patch_and_an_unchanged_scope_keep_the_index(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake, library="Docs", file_types=[".pdf"])
+    _settle(session_factory, sid)
+    with session_factory() as s:
+        SourceService(fake).patch_source(P, s.get(Source, sid), validate_source_patch({"name": "Renamed"}, "sharepoint"))
+        s.commit()
+    _patch(session_factory, fake, sid, {"library": "Docs", "file_types": [".pdf"]})
+    _sync(session_factory, fake, sid)
+    assert _toolkit_calls(fake)[1]["tool_params"]["clean_index"] is False
+
+
+def test_scope_and_category_change_together_clean_and_write_new_categories(session_factory):
+    fake = _fake(tool_results={"get_files_list": [{"Name": "A.pdf", "Path": "/a/A.pdf", "category": "Legal"}]})
+    sid = _sharepoint(session_factory, fake, library="Docs")
+    _sync(session_factory, fake, sid)
+    _settle(session_factory, sid)
+    _patch(session_factory, fake, sid, {"path": "Policies", "category_field": "_Category"})
+    fake.calls.clear()
+    _sync(session_factory, fake, sid)
+    listing, index = _toolkit_calls(fake)
+    assert listing["tool_params"]["metadata_fields"] == ["_Category=category"] and index["tool_params"]["clean_index"] is True
+    with session_factory() as s:
+        assert s.query(CatalogItem).filter_by(source_id=sid).one().metadata_ == {"category": "Legal"}
+
+
+def test_category_change_alone_lists_again_without_clean_index(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake, library="Docs")
+    _settle(session_factory, sid)
+    _patch(session_factory, fake, sid, {"category_field": "_Category"})
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        assert src.status == "settings_changed" and "clean_next_sync" not in (src.scope or {})
+    _sync(session_factory, fake, sid)
+    listing, index = _toolkit_calls(fake)
+    assert listing["tool_params"]["metadata_fields"] == ["_Category=category"] and index["tool_params"]["clean_index"] is False
+
+
+def test_failed_sync_keeps_the_clean_marker_out_of_the_response(session_factory):
+    fake = _fake(tool_results={"get_files_list": ToolInvocation(success=False, error="boom")})
+    sid = _sharepoint(session_factory, fake, library="Docs")
+    _settle(session_factory, sid)
+    _patch(session_factory, fake, sid, {"path": "Policies"})
+    with session_factory() as s, pytest.raises(PlatformError):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        assert src.scope["clean_next_sync"] is True and "clean_next_sync" not in json.dumps(source_to_dict(src))
+    fake.tool_results["get_files_list"] = FILES
+    fake.calls.clear()
+    _sync(session_factory, fake, sid)
+    assert _toolkit_calls(fake)[1]["tool_params"]["clean_index"] is True
+
+
+def test_other_toolkit_source_gets_no_clean_marker(session_factory):
+    fake = _fake()
+    first = _own_toolkit(fake, IndexMeta(state="completed", index_name="idx"), IndexMeta(state="completed", index_name="idx2"))
+    sid = _other(session_factory, fake, first)
+    with session_factory() as s:
+        SourceService(fake).patch_source(P, s.get(Source, sid), validate_source_patch(
+            {"settings": {"index_name": "idx2"}}, "other_toolkit"))
+        assert "clean_next_sync" not in (s.get(Source, sid).scope or {})
+
+
+def test_patch_after_a_committed_claim_answers_conflict(session_factory):
+    fake = _fake()
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as stale:
+        source = stale.get(Source, sid)            # read while the source is idle
+        with session_factory() as other:
+            row = other.get(Source, sid)
+            row.sync_state = "indexing"
+            row.sync_lock_until = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=10)
+            other.commit()                          # a second request claims the source and commits
+        with pytest.raises(SyncRunning):
+            SourceService(fake).patch_source(P, source, {"name": "late"})
+    with session_factory() as s:
+        assert s.get(Source, sid).name == "Team site"
+
+
+def test_sync_running_is_a_source_error_for_the_three_sites(session_factory):
+    assert issubclass(SyncRunning, SourceError)
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sharepoint = _sharepoint(session_factory, fake)
+    other = _other(session_factory, fake, _own_toolkit(fake, IndexMeta(state="completed", index_name="idx")))
+    for sid in (sharepoint, other):
+        _settle(session_factory, sid, sync_state="indexing", sync_lock_until=dt.datetime.now(dt.UTC) + dt.timedelta(hours=1))
+        with session_factory() as s, pytest.raises(SyncRunning):
+            SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s, pytest.raises(SyncRunning):
+        SourceService(fake).patch_source(P, s.get(Source, sharepoint), {"name": "x"})
+    with session_factory() as s, pytest.raises(SourceError) as other_error:
+        validate_source_patch({"role": "boss"}, "sharepoint")
+    assert not isinstance(other_error.value, SyncRunning)
+
+
+def test_other_toolkit_repeated_index_name_uses_the_newest_row(session_factory):
+    newest = IndexMeta(state="completed", indexed=9, index_name="idx")
+    fake = _fake()
+    tid = _own_toolkit(fake, newest, IndexMeta(state="failed", indexed=1, index_name="idx"))
+    picker = SourceService(fake).list_toolkit_indexes(P, tid)
+    assert picker == [{"index_name": "idx", "state": "completed", "indexed": 9}]
+    sid = _other(session_factory, fake, tid)
+    with session_factory() as s:
+        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+    assert outcome.status == "finished"
+    assert any(c[0] == "index_meta" and c[1]["index_name"] == "idx" for c in fake.calls)
+
+
+def test_listing_at_the_file_limit_keeps_unseen_rows_and_says_so(session_factory):
+    listed = [{"Name": f"F{i}.pdf", "Path": f"/d/F{i}.pdf"} for i in range(5000)]
+    fake = _fake(tool_results={"get_files_list": listed},
+                 index_states={1: [IndexMeta(state="completed", indexed=5000, total=5000)]})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s:
+        s.add(CatalogItem(project_id=P, source_id=sid, item_key="/d/Old.pdf", kind="file", name="Old.pdf", metadata_={}))
+        s.commit()
+    with session_factory() as s:
+        service = SourceService(fake)
+        service.start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+        outcome = service.refresh_sync(s, P, s.get(Source, sid))
+        s.commit()
+        src = s.get(Source, sid)
+        assert outcome.status == "finished" and outcome.message.startswith("the listing stopped at 5000")
+        assert src.status == "partial" and status_line(src) == "ok" and "5000 files" in src.error
+        assert s.query(CatalogItem).filter_by(source_id=sid, name="Old.pdf").one().removed_at is None
+        assert s.query(SourceSync).one().report["capped"] is True
+
+
+def test_listing_below_the_file_limit_removes_unseen_rows(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed", indexed=2, total=2)]})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s:
+        s.add(CatalogItem(project_id=P, source_id=sid, item_key="/d/Old.pdf", kind="file", name="Old.pdf", metadata_={}))
+        s.commit()
+    with session_factory() as s:
+        service = SourceService(fake)
+        service.start_sync(s, P, s.get(Source, sid), trigger="manual")
+        service.refresh_sync(s, P, s.get(Source, sid))
+        s.commit()
+        assert s.query(CatalogItem).filter_by(source_id=sid, name="Old.pdf").one().removed_at is not None
+        assert s.get(Source, sid).status == "ok" and s.get(Source, sid).error is None
+
+
+def test_status_line_has_three_values_and_a_running_flag(session_factory):
+    soon, past = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1), dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
+    rows = [
+        ({"status": "ok"}, "ok", False),
+        ({"status": "error", "sync_state": "error"}, "error", False),
+        ({"status": "settings_changed"}, "needs_sync", False),
+        ({"status": "error", "sync_state": "indexing", "sync_lock_until": soon}, "error", True),
+        ({"status": "ok", "sync_state": "indexing", "sync_lock_until": soon}, "ok", True),
+        ({"status": "ok", "sync_state": "indexing", "sync_lock_until": past}, "ok", False),    # a dead sync is not running
+        ({"status": "new", "sync_state": "indexing", "sync_lock_until": None}, "needs_sync", False),
+    ]
+    for fields, line, syncing in rows:
+        body = source_to_dict(Source(id=1, type="uploaded_files", name="n", role="primary", enabled=True, **fields))
+        assert (body["status_line"], body["syncing"]) == (line, syncing), fields
+
+
+@pytest.mark.parametrize("kind", ["sharepoint", "uploaded"])
+def test_claim_of_an_expired_lock_closes_the_old_running_sync(session_factory, kind):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    if kind == "sharepoint":
+        sid = _sharepoint(session_factory, fake)
+    else:
+        with session_factory() as s:
+            source = Source(project_id=P, name="Docs", type="uploaded_files", scope={})
+            s.add(source)
+            s.commit()
+            sid = source.id
+            fake.buckets[P][f"questionnaire-{P}-src-{sid}"] = {"a.pdf": b"x"}
+    old = dt.datetime.now(dt.UTC) - dt.timedelta(hours=7)
+    with session_factory() as s:
+        s.add(SourceSync(project_id=P, source_id=sid, trigger="manual", decision="clean_reindex", started_at=old, status="running", report={}))
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+        s.commit()
+    _sync(session_factory, fake, sid)
+    with session_factory() as s:
+        rows = s.query(SourceSync).order_by(SourceSync.id).all()
+        assert [r.status for r in rows] == ["failed", "running"]
+        assert rows[0].report["error"] == "the sync stopped before it finished" and rows[0].finished_at is not None
+
+
+def test_a_live_sync_row_is_never_closed(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s:
+        s.add(SourceSync(project_id=P, source_id=sid, trigger="manual", decision="add_only", started_at=dt.datetime.now(dt.UTC), status="running", report={}))
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", dt.datetime.now(dt.UTC) + dt.timedelta(hours=5)
+        s.commit()
+    with session_factory() as s, pytest.raises(SyncRunning):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s:
+        assert [r.status for r in s.query(SourceSync)] == ["running"]
+
+
+@pytest.mark.parametrize("link, kept", [
+    ("https://x.sharepoint.com/sites/a/p.docx", True), ("  https://x.sharepoint.com/p  ", True), ("javascript:alert(1)", False),
+    ("file:///etc/passwd", False), ("/relative/path", False), ("data:text/html,x", False), ("", False), (None, False), (5, False)])
+def test_catalog_keeps_only_safe_links(session_factory, link, kept):
+    fake = _fake(tool_results={"get_files_list": [{"Name": "A.pdf", "Path": "/a/A.pdf", "Link": link}]})
+    sid = _sharepoint(session_factory, fake)
+    _sync(session_factory, fake, sid)
+    with session_factory() as s:
+        assert s.query(CatalogItem).filter_by(source_id=sid).one().url == (link.strip() if kept else None)
+
+
+def test_finished_sync_stores_the_index_time_of_the_toolkit(session_factory):
+    fake = _fake()
+    meta = IndexMeta(state="completed", indexed=3, index_name="idx", raw={"metadata": {"updated_on": 1_700_000_000}})
+    sid = _other(session_factory, fake, _own_toolkit(fake, meta))
+    with session_factory() as s:
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+        body = source_to_dict(s.get(Source, sid))
+        assert body["toolkit_indexed_at"] == "2023-11-14T22:13:20+00:00"
+        assert s.query(SourceSync).one().report["index_updated_at"] == "2023-11-14T22:13:20+00:00"
+
+
+@pytest.mark.parametrize("raw", [{}, {"metadata": {}}, {"metadata": {"updated_on": "soon"}}, {"metadata": {"updated_on": True}},
+                                 {"metadata": {"updated_on": 1e30}}, {"metadata": "x"}])
+def test_finished_sync_without_a_usable_index_time_says_unknown(session_factory, raw):
+    fake = _fake()
+    sid = _other(session_factory, fake, _own_toolkit(fake, IndexMeta(state="completed", indexed=3, index_name="idx", raw=raw)))
+    with session_factory() as s:
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+        assert source_to_dict(s.get(Source, sid))["toolkit_indexed_at"] is None

@@ -35,7 +35,7 @@ from ..core.db.scoped import scoped_get, scoped_select
 from ..core.platform.errors import CredentialExpired, NotFound, PlatformError
 from ..core.runs.serialize import clamp_page
 from ..core.sources.service import (
-    SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, bucket_name, search_catalog, source_to_dict,
+    SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, SyncRunning, bucket_name, search_catalog, source_to_dict,
     upload_target, validate_catalog_query, validate_file_register, validate_mcp_tokens, validate_new_source,
     validate_source_patch,
 )
@@ -143,7 +143,7 @@ class Route:
                 session.commit()
             except SourceError as exc:
                 session.rollback()
-                return _error(409 if "already running" in str(exc) else 400, str(exc))
+                return _error(409 if isinstance(exc, SyncRunning) else 400, str(exc))
             except PlatformError as exc:
                 session.rollback()
                 return _platform_error(exc)
@@ -245,7 +245,7 @@ class Route:
                 session.commit()
             except SourceError as exc:
                 session.rollback()
-                return _error(409 if "already running" in str(exc) else 400, str(exc))
+                return _error(409 if isinstance(exc, SyncRunning) else 400, str(exc))
             except PlatformError as exc:
                 session.rollback()
                 return _platform_error(exc)
