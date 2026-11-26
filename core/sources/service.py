@@ -34,7 +34,7 @@ from ..db.base import as_utc, utcnow
 from ..db.models import CatalogItem, Source, SourceSync
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..platform.client import IndexMeta, normalize_bucket_name
-from ..platform.errors import NotFound, PlatformError
+from ..platform.errors import NotFound, PlatformError, PlatformTimeout
 
 log = logging.getLogger(__name__)
 
@@ -553,7 +553,7 @@ class SourceService:
         try:
             meta = self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name)
         except PlatformError as exc:
-            if exc.retryable:
+            if _is_transient(exc):
                 return SyncOutcome(sync.id, "running", sync.decision or "", 0, "waiting for the index")
             return self._claim_and_fail(session, project_id, source, sync, f"{exc.kind}: {exc.detail}", waiting)
         if not meta.is_terminal:
@@ -578,7 +578,7 @@ class SourceService:
         try:
             return self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name)
         except PlatformError as exc:
-            if exc.retryable:
+            if _is_transient(exc):
                 raise
             return None
 
@@ -698,6 +698,13 @@ class SourceService:
 
 
 STALL_SECONDS = 15 * 60
+
+
+def _is_transient(exc: PlatformError) -> bool:
+    """A status check that timed out says nothing about the index: the platform can be slow while a
+    busy index worker holds the queue. The poll tries again; the stall check and the deadline of
+    ``wait_for_sync`` still end a sync that never gets an answer."""
+    return exc.retryable or isinstance(exc, PlatformTimeout)
 
 
 def _claim_running(session: Session, sync: SourceSync) -> bool:

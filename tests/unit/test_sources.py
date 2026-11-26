@@ -188,6 +188,52 @@ def test_takeover_with_transient_platform_error_keeps_the_sync_alive(session_fac
         assert s.get(Source, sid).status == "ok"
 
 
+def test_status_check_timeout_keeps_the_sync_running(session_factory):
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformTimeout
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+    fake.fail_with = PlatformTimeout("ReadTimeout calling the platform")
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "running"
+        assert s.query(SourceSync).one().status == "running"
+        assert s.get(Source, sid).status != "error"
+    fake.fail_on = set()
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "finished"
+        assert s.get(Source, sid).status == "ok"
+
+
+def test_takeover_with_status_check_timeout_hands_the_sync_back(session_factory):
+    import datetime as dt
+
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformTimeout
+    from plugins.questionnaire_plugin.core.sources import service as svc
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+        sync = s.query(SourceSync).one()
+        sync.status = "finalising"; sync.claimed_at = utcnow() - dt.timedelta(seconds=svc.STALL_SECONDS + 5); s.commit()
+    fake.fail_with = PlatformTimeout("ReadTimeout calling the platform")
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "running"
+        assert s.query(SourceSync).one().status == "running"
+
+
 def test_wait_for_sync_timeout_while_another_process_finalises_says_timed_out(session_factory):
     from plugins.questionnaire_plugin.core.db.base import utcnow
     fake = FakePlatformClient(index_states={1: ["in_progress"] * 5})
