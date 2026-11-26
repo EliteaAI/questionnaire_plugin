@@ -118,6 +118,31 @@ def validate_file_register(payload: Any) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+MAX_MCP_TOKENS = 8            # one entry per login of the credential; the browser sends the few it holds
+MAX_TOKEN_KEY = 512
+MAX_ACCESS_TOKEN = 8192
+
+
+def validate_mcp_tokens(payload: Any) -> dict[str, dict[str, str]]:
+    """The browser's OAuth tokens that come with a Sync: ``{"<key>": {"access_token": str}}``.
+
+    Only the access token of each entry is kept. Refusal texts never repeat a token value.
+    """
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict) or len(payload) > MAX_MCP_TOKENS:
+        raise SourceError(f"mcp_tokens must be an object of at most {MAX_MCP_TOKENS} entries")
+    tokens: dict[str, dict[str, str]] = {}
+    for key, entry in payload.items():
+        token = entry.get("access_token") if isinstance(entry, dict) else None
+        if not isinstance(key, str) or not key or len(key) > MAX_TOKEN_KEY:
+            raise SourceError("mcp_tokens keys must be non-empty text")
+        if not isinstance(token, str) or not token or len(token) > MAX_ACCESS_TOKEN:
+            raise SourceError("each mcp_tokens entry needs an access_token text")
+        tokens[key] = {"access_token": token}
+    return tokens
+
+
 def upload_target(project_id: int, source_id: int) -> dict[str, str]:
     """Where the browser uploads source files: the platform artifacts API, same origin as the UI."""
     bucket = bucket_name(project_id, source_id)
@@ -298,7 +323,11 @@ class SourceService:
         for row in rows:
             title = row.get("elitea_title") or row.get("label")
             if title and (row.get("project_id") == project_id or row.get("shared")):
-                offered.append({"elitea_title": title, "label": row.get("label") or title, "shared": bool(row.get("shared"))})
+                entry = {"elitea_title": title, "label": row.get("label") or title, "shared": bool(row.get("shared"))}
+                # The browser keeps a Microsoft sign-in under "<uuid>:<authority>"; the uuid is an id, not a secret.
+                if isinstance(row.get("uuid"), str) and row["uuid"]:
+                    entry["configuration_uuid"] = row["uuid"]
+                offered.append(entry)
         return offered
 
     def list_toolkit_choices(self, project_id: int) -> list[dict[str, Any]]:
@@ -336,13 +365,17 @@ class SourceService:
     # -------------------------------------------------------------------- sync
 
     def start_sync(self, session: Session, project_id: int, source: Source, *, trigger: str,
-                   run_id: int | None = None, clean: bool | None = None) -> SyncOutcome:
+                   run_id: int | None = None, clean: bool | None = None,
+                   mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
         """Start ``index_data`` and record a running ``source_sync``. Caller commits.
 
         Refuses when a sync is already running (PLAN.md §4: one sync per source).
+        ``mcp_tokens`` are the signed-in user's Microsoft tokens for a SharePoint source; they go to the
+        platform with each toolkit call of this sync and are never stored. Other source types ignore them.
         """
         if source.type == SOURCE_TYPE_SHAREPOINT:
-            return self._sync_sharepoint(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean)
+            return self._sync_sharepoint(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
+                                         mcp_tokens=mcp_tokens)
         if _is_syncing(source):
             raise SourceError("a sync is already running for this source")
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
@@ -376,7 +409,8 @@ class SourceService:
                            message=f"indexing {len(files)} files")
 
     def _sync_sharepoint(self, session: Session, project_id: int, source: Source, *, trigger: str,
-                         run_id: int | None, clean: bool | None) -> SyncOutcome:
+                         run_id: int | None, clean: bool | None,
+                         mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
         """List the SharePoint files into the catalog, then start ``index_data``. Caller commits.
 
         The listing can take minutes, so the source is claimed (and committed) first: a second
@@ -393,7 +427,8 @@ class SourceService:
             location = {k: v for k, v in (("folder_name", scope.get("path")), ("form_name", scope.get("library"))) if v}
             listing = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="get_files_list",
-                tool_params={**location, "limit_files": SHAREPOINT_LIMIT_FILES}, await_response=True)
+                tool_params={**location, "limit_files": SHAREPOINT_LIMIT_FILES}, await_response=True,
+                mcp_tokens=mcp_tokens)
             if listing.requires_authorization:
                 raise SourceError(SIGN_IN_HINT)
             if listing.success is False:
@@ -413,7 +448,7 @@ class SourceService:
                 project_id, toolkit_config=config, tool_name="index_data",
                 tool_params={"index_name": source.index_name or index_name(source.id), "clean_index": decision == DECISION_CLEAN,
                              "progress_step": 10, "limit_files": SHAREPOINT_LIMIT_FILES, **index_params},
-                await_response=False)
+                await_response=False, mcp_tokens=mcp_tokens)
             if invocation.requires_authorization:
                 raise SourceError(SIGN_IN_HINT)
             if invocation.success is False:

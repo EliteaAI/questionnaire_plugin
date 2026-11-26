@@ -74,3 +74,14 @@ def test_file_upload_is_only_for_uploaded_files_sources():
     page = ui_source("pages/SourcesPage.jsx")
     assert "source.type === 'uploaded_files' && (" in page
     assert "sharepoint: 'SharePoint'" in page and "other_toolkit: 'Existing toolkit'" in page
+
+
+def test_sync_sends_the_signed_in_users_tokens_of_the_source_credential():
+    page = ui_source("pages/SourcesPage.jsx")
+    tokens = ui_source("lib/oauthTokens.js")
+    assert "await syncPayload(state.items.find(source => source.id === id))" in page
+    assert "apiPost(`/sources/${id}/sync`, {})" not in page
+    assert "'elitea_mcp_tokens_v1'" in tokens
+    assert "key.startsWith(prefix)" in tokens and "`${configurationUuid}:`" in tokens
+    assert "source?.type === 'sharepoint'" in tokens and "configuration_uuid" in tokens
+    assert "localStorage" not in tokens

@@ -584,13 +584,17 @@ class PlatformClient:
         await_response: bool = False,
         llm_model: str | None = None,
         llm_settings: dict | None = None,
+        mcp_tokens: dict | None = None,
     ) -> ToolInvocation:
         """POST elitea_core/test_toolkit_tool/prompt_lib/<project_id>?await_response=...
 
         Async: ``{"task_id"}``. Sync: ``{"result": {"success", "result", "error", ...}}``.
         A failed tool is returned (``success=False``), not raised; HTTP errors are raised.
+        ``mcp_tokens`` are the caller's browser OAuth tokens for this one call; they are never kept here.
         """
         body: dict[str, Any] = {"toolkit_config": toolkit_config, "tool_name": tool_name, "tool_params": tool_params}
+        if mcp_tokens:
+            body["mcp_tokens"] = mcp_tokens
         if llm_model is not None:
             body["llm_model"] = llm_model
         if llm_settings is not None:

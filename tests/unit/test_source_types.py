@@ -15,8 +15,8 @@ from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.sources.service import (
-    SourceError, SourceService, source_to_dict, status_line, toolkit_config_for, validate_new_source,
-    validate_source_patch,
+    SourceError, SourceService, source_to_dict, status_line, toolkit_config_for, validate_mcp_tokens,
+    validate_new_source, validate_source_patch,
 )
 
 P = 1
@@ -218,6 +218,77 @@ def test_sharepoint_authorization_hint_when_the_credential_needs_sign_in(session
     with session_factory() as s:
         assert s.get(Source, sid).status == "error" and "sign in" in s.get(Source, sid).error
     assert not fake.started_tasks
+
+
+TOKENS = {"cred-uuid:https://login.microsoftonline.com/tenant/v2.0": {"access_token": "user-token"}}
+
+
+def _toolkit_calls(fake):
+    return [c[1] for c in fake.calls if c[0] == "test_toolkit_tool"]
+
+
+def test_sharepoint_sync_passes_the_user_tokens_to_the_listing_and_the_index_call(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s:
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual", mcp_tokens=TOKENS)
+        s.commit()
+    listing, index = _toolkit_calls(fake)
+    assert listing["mcp_tokens"] == TOKENS and index["mcp_tokens"] == TOKENS
+    with session_factory() as s:
+        stored = json.dumps([s.get(Source, sid).error, s.get(Source, sid).scope, s.query(SourceSync).one().report])
+    assert "user-token" not in stored
+
+
+def test_sharepoint_sync_without_tokens_sends_none(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s:
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    assert [call["mcp_tokens"] for call in _toolkit_calls(fake)] == [None, None]
+
+
+def test_other_toolkit_sync_never_forwards_the_user_tokens(session_factory):
+    fake = _fake()
+    tk = _own_toolkit(fake, IndexMeta(state="completed", indexed=3, index_name="idx"))
+    sid = _other(session_factory, fake, toolkit_id=tk)
+    with session_factory() as s:
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual", mcp_tokens=TOKENS)
+    assert all(call["mcp_tokens"] is None for call in _toolkit_calls(fake))
+
+
+def test_sharepoint_listing_failure_with_tokens_does_not_store_or_log_them(session_factory, caplog):
+    fake = _fake(tool_results={"get_files_list": ToolInvocation(success=False, error="sign-in rejected")})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s, pytest.raises(PlatformError):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual", mcp_tokens=TOKENS)
+    with session_factory() as s:
+        assert "user-token" not in (s.get(Source, sid).error or "")
+    assert "user-token" not in caplog.text
+
+
+@pytest.mark.parametrize("payload", [
+    "token", [], {"k": "tok"}, {"k": {}}, {"k": {"access_token": ""}}, {"k": {"access_token": 7}},
+    {"": {"access_token": "t"}}, {"k" * 513: {"access_token": "t"}}, {"k": {"access_token": "t" * 8193}},
+    {f"k{i}": {"access_token": "t"} for i in range(9)},
+])
+def test_mcp_tokens_of_a_wrong_shape_are_refused(payload):
+    with pytest.raises(SourceError, match="mcp_tokens"):
+        validate_mcp_tokens(payload)
+
+
+def test_mcp_tokens_refusal_never_repeats_a_value():
+    with pytest.raises(SourceError) as refused:
+        validate_mcp_tokens({"SECRET-KEY" * 60: {"access_token": "SECRET-VALUE"}})
+    with pytest.raises(SourceError) as wrong:
+        validate_mcp_tokens({"k": {"access_token": 7, "refresh_token": "SECRET-VALUE"}})
+    assert "SECRET" not in str(refused.value) + str(wrong.value)
+
+
+def test_mcp_tokens_keep_only_the_access_token():
+    raw = {"u:a": {"access_token": "t1", "refresh_token": "r", "issued_at": 1}}
+    assert validate_mcp_tokens(raw) == {"u:a": {"access_token": "t1"}}
+    assert validate_mcp_tokens(None) == {} and validate_mcp_tokens({}) == {}
 
 
 def test_two_sharepoint_sources_have_their_own_toolkit_and_catalog(session_factory):

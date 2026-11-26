@@ -9,6 +9,7 @@ import SourceDetail from '../components/SourceDetail.jsx'
 import StatusChip from '../components/StatusChip.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatLabel } from '../lib/format.js'
+import { syncPayload } from '../lib/oauthTokens.js'
 
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
 const POLL_MS = 5000
@@ -54,7 +55,7 @@ export default function SourcesPage({ me }) {
   async function sync(id) {
     setActionError(null)
     try {
-      await apiPost(`/sources/${id}/sync`, {})
+      await apiPost(`/sources/${id}/sync`, await syncPayload(state.items.find(source => source.id === id)))
     } catch (error) {
       setActionError(error.message)
     }

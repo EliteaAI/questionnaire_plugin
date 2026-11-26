@@ -18,7 +18,8 @@ GET  /backend/sources/toolkits             toolkits a source can read
 GET  /backend/sources/toolkits/<id>/indexes  indexes of one toolkit
 GET  /backend/sources/<id>                 detail with files
 POST /backend/sources/<id>/files           register files the browser uploaded to the source bucket
-POST /backend/sources/<id>/sync            start index_data; returns at once
+POST /backend/sources/<id>/sync            start index_data; returns at once ({clean?, mcp_tokens?}: the
+                                           signed-in user's Microsoft tokens, passed on and never stored)
 GET  /backend/sources/<id>/syncs           sync history
 DELETE /backend/sources/<id>               admin: soft delete (toolkit and bucket kept)
 """
@@ -35,7 +36,8 @@ from ..core.platform.errors import CredentialExpired, NotFound, PlatformError
 from ..core.runs.serialize import clamp_page
 from ..core.sources.service import (
     SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, bucket_name, search_catalog, source_to_dict,
-    upload_target, validate_catalog_query, validate_file_register, validate_new_source, validate_source_patch,
+    upload_target, validate_catalog_query, validate_file_register, validate_mcp_tokens, validate_new_source,
+    validate_source_patch,
 )
 from ..web.auth import current_actor
 from ..web.platform import NoSession
@@ -228,13 +230,18 @@ class Route:
         actor = current_actor()
         payload = flask.request.get_json(silent=True) or {}
         clean = bool(payload.get("clean", False)) if isinstance(payload, dict) else False
+        try:
+            mcp_tokens = validate_mcp_tokens(payload.get("mcp_tokens") if isinstance(payload, dict) else None)
+        except SourceError as exc:
+            return _error(400, str(exc))
         with self.session_factory() as session:
             source = scoped_get(session, Source, actor.project_id, source_id)
             if source is None or source.is_deleted:
                 return _error(404, "not found")
             service = _service(self, _platform(self))
             try:
-                outcome = service.start_sync(session, actor.project_id, source, trigger="manual", clean=clean)
+                outcome = service.start_sync(session, actor.project_id, source, trigger="manual", clean=clean,
+                                             mcp_tokens=mcp_tokens)
                 session.commit()
             except SourceError as exc:
                 session.rollback()

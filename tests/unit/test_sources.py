@@ -350,7 +350,8 @@ SP_BODY = {"name": "Team", "type": "sharepoint",
 
 def _sharepoint_client(app):
     app.platform.configurations += [
-        {"type": "sharepoint", "elitea_title": "sp-cred", "label": "SP cred", "project_id": 1, "shared": False},
+        {"type": "sharepoint", "elitea_title": "sp-cred", "label": "SP cred", "project_id": 1, "shared": False,
+         "uuid": "cred-uuid"},
         {"type": "sharepoint", "elitea_title": "shared-cred", "label": "Shared", "project_id": 7, "shared": True},
         {"type": "sharepoint", "elitea_title": "personal", "label": "Mine", "project_id": 999, "shared": False}]
     app.platform.tool_results["get_files_list"] = [{"Name": "A.docx", "Path": "/a/A.docx"}]
@@ -431,7 +432,9 @@ def test_credential_picker_lists_project_and_shared_rows_without_secrets(app):
     c = _sharepoint_client(app)
     items = c.get("/backend/sources/credentials", headers=hdr(VIEWER)).get_json()["items"]
     assert [i["elitea_title"] for i in items] == ["sp-cred", "shared-cred"]
-    assert all(set(i) == {"elitea_title", "label", "shared"} for i in items)
+    assert [set(i) for i in items] == [{"elitea_title", "label", "shared", "configuration_uuid"},
+                                       {"elitea_title", "label", "shared"}]
+    assert items[0]["configuration_uuid"] == "cred-uuid"
     personal = {**SP_BODY, "settings": {**SP_BODY["settings"], "credential": "personal"}}
     assert c.post("/backend/sources", json=personal, headers=hdr(EDITOR)).status_code == 400
 
@@ -442,6 +445,27 @@ def test_sharepoint_source_made_by_one_editor_syncs_for_another(app):
     response = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(ADMIN))
     assert response.status_code == 202, response.data
     assert response.get_json()["status_line"] == "syncing"
+
+
+def test_sync_passes_the_browser_tokens_on_and_never_returns_them(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    tokens = {"cred-uuid:https://login.microsoftonline.com/t/v2.0": {"access_token": "browser-token", "refresh_token": "r"}}
+    response = c.post(f"/backend/sources/{sid}/sync", json={"mcp_tokens": tokens}, headers=hdr(EDITOR))
+    assert response.status_code == 202, response.data
+    sent = [call[1]["mcp_tokens"] for call in app.platform.calls if call[0] == "test_toolkit_tool"]
+    assert sent == [{"cred-uuid:https://login.microsoftonline.com/t/v2.0": {"access_token": "browser-token"}}] * 2
+    assert b"browser-token" not in response.data
+
+
+@pytest.mark.parametrize("tokens", ["x", {"k": "plain"}, {"k": {"access_token": ""}}])
+def test_sync_refuses_malformed_tokens_before_any_platform_call(app, tokens):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    calls_before = len(app.platform.calls)
+    response = c.post(f"/backend/sources/{sid}/sync", json={"mcp_tokens": tokens}, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.data
+    assert len(app.platform.calls) == calls_before
 
 
 def test_toolkit_pickers_hide_app_toolkits_and_list_indexes(app):

@@ -201,6 +201,15 @@ def test_test_toolkit_tool_sync_parses_worker_result_and_llm_fields():
     assert inv.success is True and inv.result == [1, 2] and inv.execution_time_seconds == 1.5
 
 
+def test_test_toolkit_tool_sends_mcp_tokens_only_when_given():
+    tokens = {"u1:https://login.microsoftonline.com/t/v2.0": {"access_token": "tok"}}
+    client, rec = make(ok({"result": {"success": True, "result": []}}), ok({"result": {"success": True, "result": []}}))
+    client.test_toolkit_tool(7, toolkit_config={}, tool_name="x", tool_params={}, await_response=True, mcp_tokens=tokens)
+    client.test_toolkit_tool(7, toolkit_config={}, tool_name="x", tool_params={}, await_response=True)
+    assert json.loads(rec.requests[0].content)["mcp_tokens"] == tokens
+    assert "mcp_tokens" not in json.loads(rec.requests[1].content)
+
+
 def test_failed_tool_is_returned_not_raised():
     client, _ = make(ok({"result": {"success": False, "error": "boom"}}))
     inv = client.test_toolkit_tool(7, toolkit_config={}, tool_name="x", tool_params={}, await_response=True)

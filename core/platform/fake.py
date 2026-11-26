@@ -163,6 +163,7 @@ class FakePlatformClient:
         await_response: bool = False,
         llm_model: str | None = None,
         llm_settings: dict | None = None,
+        mcp_tokens: dict | None = None,
     ) -> ToolInvocation:
         self._enter(
             "test_toolkit_tool",
@@ -173,6 +174,7 @@ class FakePlatformClient:
             await_response=await_response,
             llm_model=llm_model,
             llm_settings=llm_settings,
+            mcp_tokens=mcp_tokens,
         )
         if not await_response:
             task_id = f"fake-task-{self._next_task}"
