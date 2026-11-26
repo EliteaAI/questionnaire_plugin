@@ -138,7 +138,11 @@ function CatalogSearch({ source }) {
       if (query.trim()) params.set('q', query.trim())
       if (category) params.set('category', category)
       apiGet(`/sources/${source.id}/catalog?${params}`, { signal: controller.signal })
-        .then(data => { setResult(data); setError(null) })
+        .then(data => {
+          setResult(data); setError(null)
+          // The filter select hides without categories, so a category the source lost would filter with no way to clear it.
+          if (category && !(data.categories || []).includes(category)) { setCategory(''); setPage(0) }
+        })
         .catch(err => { if (err.name !== 'AbortError') setError('Could not load the items.') })
     }, SEARCH_DELAY_MS)
     return () => { clearTimeout(timer); controller.abort() }

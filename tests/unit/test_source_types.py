@@ -810,6 +810,126 @@ def test_listing_below_the_file_limit_removes_unseen_rows(session_factory):
         assert s.get(Source, sid).status == "ok" and s.get(Source, sid).error is None
 
 
+def _row(session_factory, sid, key):
+    with session_factory() as s:
+        s.add(CatalogItem(project_id=P, source_id=sid, item_key=key, kind="file", name=key.rsplit("/", 1)[-1], metadata_={}))
+        s.commit()
+
+
+def _live(session_factory, sid, key):
+    with session_factory() as s:
+        return s.query(CatalogItem).filter_by(source_id=sid, item_key=key).one().removed_at is None
+
+
+def _sync_and_poll(session_factory, fake, sid):
+    with session_factory() as s:
+        service = SourceService(fake)
+        service.start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+        outcome = service.refresh_sync(s, P, s.get(Source, sid))
+        s.commit()
+        return outcome
+
+
+def test_capped_listing_after_a_scope_change_removes_the_old_location_rows(session_factory):
+    listed = [{"Name": f"F{i}.pdf", "Path": f"/new/F{i}.pdf"} for i in range(5000)]
+    fake = _fake(tool_results={"get_files_list": listed},
+                 index_states={1: [IndexMeta(state="completed", indexed=5000, total=5000)]})
+    sid = _sharepoint(session_factory, fake, path="Old")
+    _settle(session_factory, sid)
+    _row(session_factory, sid, "/old/Gone.pdf")
+    _patch(session_factory, fake, sid, {"path": "New"})
+    outcome = _sync_and_poll(session_factory, fake, sid)
+    assert not _live(session_factory, sid, "/old/Gone.pdf")
+    with session_factory() as s:
+        assert s.query(SourceSync).one().report["capped"] is True
+        assert s.get(Source, sid).status == "partial" and outcome.message.startswith("the listing stopped at 5000")
+
+
+def test_capped_listing_without_a_scope_change_keeps_unseen_rows(session_factory):
+    listed = [{"Name": f"F{i}.pdf", "Path": f"/d/F{i}.pdf"} for i in range(5000)]
+    fake = _fake(tool_results={"get_files_list": listed},
+                 index_states={1: [IndexMeta(state="completed", indexed=5000, total=5000)]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    _row(session_factory, sid, "/d/Old.pdf")
+    _sync_and_poll(session_factory, fake, sid)
+    assert _live(session_factory, sid, "/d/Old.pdf")
+
+
+def test_listing_at_the_limit_with_a_dropped_row_counts_as_capped(session_factory):
+    listed = [{"Name": f"F{i}.pdf", "Path": f"/d/F{i}.pdf"} for i in range(4999)] + [{"Name": "", "Path": ""}]
+    fake = _fake(tool_results={"get_files_list": listed},
+                 index_states={1: [IndexMeta(state="completed", indexed=4999, total=4999)]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    _row(session_factory, sid, "/d/Old.pdf")
+    _sync_and_poll(session_factory, fake, sid)
+    assert _live(session_factory, sid, "/d/Old.pdf")
+    with session_factory() as s:
+        assert s.query(SourceSync).one().report["capped"] is True
+
+
+def test_listing_below_the_limit_with_a_dropped_row_still_removes_unseen_rows(session_factory):
+    listed = [*FILES, {"Name": "", "Path": ""}]
+    fake = _fake(tool_results={"get_files_list": listed}, index_states={1: [IndexMeta(state="completed", indexed=2, total=2)]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    _row(session_factory, sid, "/d/Old.pdf")
+    _sync_and_poll(session_factory, fake, sid)
+    assert not _live(session_factory, sid, "/d/Old.pdf")
+
+
+def _meta_at(state, seconds_ago, **fields):
+    updated = dt.datetime.now(dt.UTC).timestamp() - seconds_ago
+    return IndexMeta(state=state, index_name="idx", raw={"metadata": {"updated_on": updated}}, **fields)
+
+
+@pytest.mark.parametrize("old_state", ["completed", "failed", "cancelled"])
+def test_poll_ignores_a_terminal_row_of_an_earlier_run_until_a_new_one_comes(session_factory, old_state):
+    fake = _fake(tool_results={"get_files_list": FILES},
+                 index_states={1: [_meta_at(old_state, 3600, indexed=9), _meta_at("completed", 0, indexed=2, total=2)]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    first = _sync_and_poll(session_factory, fake, sid)
+    assert first.status == "running"
+    with session_factory() as s:
+        assert s.get(Source, sid).sync_state == "indexing" and s.query(SourceSync).one().status == "running"
+        second = SourceService(fake).refresh_sync(s, P, s.get(Source, sid))
+        s.commit()
+        assert second.status == "finished" and s.get(Source, sid).status == "ok"
+
+
+def test_poll_fails_a_sync_that_only_ever_sees_a_row_of_an_earlier_run(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [_meta_at("completed", 3600, indexed=9)]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    _sync_and_poll(session_factory, fake, sid)
+    with session_factory() as s:
+        row = s.query(SourceSync).one()
+        row.started_at = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=11)
+        s.commit()
+        outcome = SourceService(fake).refresh_sync(s, P, s.get(Source, sid))
+        s.commit()
+        assert outcome.status == "failed" and s.get(Source, sid).status == "error"
+        assert s.get(Source, sid).error == "index was never created by the platform"
+
+
+def test_other_toolkit_poll_accepts_a_row_older_than_the_sync(session_factory):
+    fake = _fake()
+    tid = _own_toolkit(fake, _meta_at("running", 7200, indexed=1), _meta_at("completed", 3600, indexed=5))
+    sid = _other(session_factory, fake, tid)
+    first = _sync_and_poll(session_factory, fake, sid)
+    assert first.status == "finished" and first.item_count == 5
+
+
+def test_poll_accepts_a_row_without_an_index_time(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed", indexed=2, total=2)]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    assert _sync_and_poll(session_factory, fake, sid).status == "finished"
+
+
 def test_status_line_has_three_values_and_a_running_flag(session_factory):
     soon, past = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1), dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
     rows = [

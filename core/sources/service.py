@@ -478,7 +478,8 @@ class SourceService:
                 raise SourceError(SIGN_IN_HINT)
             if listing.success is False:
                 raise PlatformError(listing.error or "listing refused", kind="tool_failed")
-            entries = _sharepoint_entries(listing.result)
+            rows = _listing_rows(listing.result)
+            entries = _sharepoint_entries(rows)
             if not entries:
                 raise SourceError("the SharePoint location has no files to index")
             clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
@@ -488,9 +489,11 @@ class SourceService:
                               decision=decision, started_at=now, status="running", report={"files": len(entries)})
             session.add(sync)
             session.flush()
-            # A listing that hit the limit may be missing files, so rows it did not see are not removed.
+            # A listing that hit the limit may be missing files, so rows it did not see are not removed. The
+            # limit counts the rows the tool returned: rows dropped as unusable still fill it. After a scope
+            # change the old rows belong to another location, so they go even when the listing is capped.
             self._write_catalog(session, project_id, source, sync, entries,
-                                capped=len(entries) >= SHAREPOINT_LIMIT_FILES)
+                                capped=len(rows) >= SHAREPOINT_LIMIT_FILES, scope_changed=clean_marked)
             index_params = {k: v for k, v in (("path", scope.get("path")), ("form_name", scope.get("library"))) if v}
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
@@ -625,8 +628,15 @@ class SourceService:
             log.warning("index status check failed: %s: %s", exc.kind, exc.detail)
             return self._claim_and_fail(session, project_id, source, sync,
                                         f"the platform refused the index status check ({exc.kind})", waiting)
+        never_started = (utcnow() - as_utc(sync.started_at)) > dt.timedelta(minutes=10)
+        if meta.is_terminal and source.type != SOURCE_TYPE_OTHER_TOOLKIT and _from_earlier_run(meta, sync):
+            # The newest row is the finished run before this sync: the worker has not written its own row yet.
+            if never_started:
+                return self._claim_and_fail(session, project_id, source, sync,
+                                            "index was never created by the platform", waiting)
+            return SyncOutcome(sync.id, "running", sync.decision or "", 0, "waiting for the index")
         if not meta.is_terminal:
-            if meta.state == "not_found" and (utcnow() - as_utc(sync.started_at)) > dt.timedelta(minutes=10):
+            if meta.state == "not_found" and never_started:
                 return self._claim_and_fail(session, project_id, source, sync,
                                             "index was never created by the platform", waiting)
             if _stalled(meta, STALL_SECONDS):
@@ -659,11 +669,12 @@ class SourceService:
         return self._fail(session, project_id, source, sync, message)
 
     def _write_catalog(self, session: Session, project_id: int, source: Source, sync: SourceSync,
-                       entries: list[dict[str, Any]], *, capped: bool = False) -> int:
+                       entries: list[dict[str, Any]], *, capped: bool = False, scope_changed: bool = False) -> int:
         """Bring ``catalog_item`` in line with the listing; counts go to ``sync``. Returns the item count.
 
         ``capped`` means the listing stopped at its limit: rows it did not return may still exist, so
-        none is marked removed and the sync report says so.
+        none is marked removed and the sync report says so. ``scope_changed`` overrides that for the
+        removal only: the rows of the old location are not part of the new scope.
         """
         now = utcnow()
         existing = {row.item_key: row for row in scoped_query(session, CatalogItem, project_id,
@@ -691,7 +702,7 @@ class SourceService:
         removed = 0
         if capped:
             sync.report = {**(sync.report or {}), "capped": True}
-        else:
+        if scope_changed or not capped:
             for key, row in existing.items():
                 if key not in seen and row.removed_at is None:
                     row.removed_at = now
@@ -778,6 +789,7 @@ class SourceService:
 
 
 STALL_SECONDS = 15 * 60
+CLOCK_SKEW_SECONDS = 10   # the platform and the plugin clocks may differ by this much
 
 
 def _is_transient(exc: PlatformError) -> bool:
@@ -829,6 +841,16 @@ def _updated_on(meta: IndexMeta) -> float | None:
         return float(updated) if updated is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _from_earlier_run(meta: IndexMeta, sync: SourceSync) -> bool:
+    """True when the meta row was last written before this sync started.
+
+    lean: the row has no task id, so the time of the indexer is compared with the time of the plugin
+    and ``CLOCK_SKEW_SECONDS`` covers their difference; a row with no usable time counts as this run's.
+    """
+    updated = _updated_on(meta)
+    return updated is not None and updated < as_utc(sync.started_at).timestamp() - CLOCK_SKEW_SECONDS
 
 
 def _stalled(meta: IndexMeta, seconds: int) -> bool:
@@ -895,8 +917,8 @@ def _error_text(exc: Exception) -> str:
     return "the sync failed unexpectedly"
 
 
-def _sharepoint_entries(result: Any) -> list[dict[str, Any]]:
-    """Catalog entries from a ``get_files_list`` result (a list, or JSON text of one)."""
+def _listing_rows(result: Any) -> list[Any]:
+    """The rows of a ``get_files_list`` result (a list, or JSON text of one), before any row is dropped."""
     if isinstance(result, str):
         try:
             result = json.loads(result)
@@ -904,8 +926,13 @@ def _sharepoint_entries(result: Any) -> list[dict[str, Any]]:
             return []
     if isinstance(result, dict):
         result = result.get("files") or result.get("items") or []
+    return result if isinstance(result, list) else []
+
+
+def _sharepoint_entries(rows: list[Any]) -> list[dict[str, Any]]:
+    """Catalog entries from the rows of a listing; a row without a name or a key is dropped."""
     entries = []
-    for row in result if isinstance(result, list) else []:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         name = str(row.get("Name") or row.get("name") or "").strip()
