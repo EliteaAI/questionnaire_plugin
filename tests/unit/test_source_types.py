@@ -4,8 +4,12 @@ import datetime as dt
 import json
 
 import pytest
-
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem,
+    Run,
+    Source,
+    SourceSync,
+)
 from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices
 from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunContext
 from plugins.questionnaire_plugin.core.pipeline.sync import SyncFailed, SyncStage
@@ -15,8 +19,15 @@ from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.sources.service import (
-    SourceError, SourceService, SyncRunning, source_to_dict, status_line, toolkit_config_for, validate_mcp_tokens,
-    validate_new_source, validate_source_patch,
+    SourceError,
+    SourceService,
+    SyncRunning,
+    source_to_dict,
+    status_line,
+    toolkit_config_for,
+    validate_mcp_tokens,
+    validate_new_source,
+    validate_source_patch,
 )
 
 P = 1
