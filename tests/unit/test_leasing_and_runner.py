@@ -166,6 +166,14 @@ def test_cancel_requested_runs_are_not_claimed(session_factory):
         assert claim_run(s, "w1", lease_seconds=60, installation_max_runs=4) is None
 
 
+def test_a_run_held_for_review_is_not_claimed(session_factory):
+    run_id = _add_run(session_factory, status=lifecycle.REVIEW_PENDING, worker_credential=None)
+    with session_factory() as s:
+        assert claim_run(s, "w1", lease_seconds=60, installation_max_runs=4) is None
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.REVIEW_PENDING and run.lease_owner is None
+
+
 def test_cancel_of_a_run_whose_worker_died_is_finalised(session_factory):
     """Cancel requested while a worker held the run, then the worker died: the next claim
     pass finishes the run as cancelled instead of leaving it in its stage forever."""

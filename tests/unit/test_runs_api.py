@@ -10,7 +10,7 @@ from sqlalchemy import event
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunEvent, RunQuestion, Source
+from plugins.questionnaire_plugin.core.db.models import Config, ConfigVersion, Run, RunAnswer, RunEvent, RunQuestion, Source
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
@@ -49,6 +49,73 @@ def test_run_create_requires_known_sources(env):
     assert c.post("/backend/runs", json={"name": "r", "source_ids": [0]}, headers=hdr(EDITOR)).status_code == 400
     created = c.post("/backend/runs", json={"name": "r", "source_ids": [1, 1]}, headers=hdr(EDITOR)).get_json()
     assert created["status"] == "draft" and created["source_ids"] == [1]
+
+
+def test_run_create_stores_the_review_flag_and_refuses_a_bad_one(env):
+    c, _fake, sf = env
+    plain = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()
+    assert "review_questions" not in plain["progress"]
+    held = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": True}, headers=hdr(EDITOR))
+    assert held.status_code == 201 and held.get_json()["progress"]["review_questions"] is True
+    with sf() as s:
+        assert s.get(Run, held.get_json()["id"]).progress == {"review_questions": True}
+    for bad in ("yes", 1, None):
+        refused = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": bad}, headers=hdr(EDITOR))
+        assert refused.status_code == 400 and "review_questions" in refused.get_json()["error"]
+
+
+def _review_pending_run(c, fake, sf):
+    rid = _started_run(c, fake)
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.status, run.stage, run.worker_credential = lifecycle.REVIEW_PENDING, None, None
+        s.commit()
+    return rid
+
+
+def test_start_from_review_pending_sets_status_and_stage_and_a_new_credential(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(VIEWER)).status_code == 403
+    without_session(c)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 401
+    with_session(c)
+    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert started.status_code == 202 and started.get_json()["status"] == "checking_config"
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.status, run.stage) == (lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG)
+        assert run.queued_at is not None and run.worker_credential and b"sess-abc-123" not in run.worker_credential
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=rid)]
+    assert "answering started after review" in messages
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 409    # no second start
+
+
+@pytest.mark.parametrize("status", [lifecycle.QUEUED, lifecycle.EXTRACTING, lifecycle.PAUSED, lifecycle.FINISHED])
+def test_start_is_refused_in_every_other_state(env, status):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        s.get(Run, rid).status = status
+        s.commit()
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and refused.get_json()["error"] == f"run is {status}"
+
+
+def test_cancel_in_review_pending_ends_the_run(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf)
+    assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["status"] == "cancelled"
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.CANCELLED
+
+
+def test_run_extra_context_accepts_20000_and_refuses_20001(env):
+    c, fake, sf = env
+    ok = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "extra_context": "x" * 20000}, headers=hdr(EDITOR))
+    assert ok.status_code == 201 and len(ok.get_json()["extra_context"]) == 20000
+    refused = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "extra_context": "x" * 20001}, headers=hdr(EDITOR))
+    assert refused.status_code == 400 and "20000" in refused.get_json()["error"]
 
 
 def test_files_start_and_credential_capture(env):
@@ -496,3 +563,141 @@ def test_word_questionnaire_language_change_is_refused_for_a_viewer_and_keeps_th
     refused = c.post(f"/backend/runs/{rid}/language", json={"language": "de"}, headers=hdr(VIEWER))
     assert refused.status_code == 403, refused.get_data(as_text=True)
     assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["language"] == "en"
+
+
+def _settled_run(c, fake, sf, status=lifecycle.FINISHED, **fields):
+    """A run that went through its start and now sits in ``status`` without a stored credential."""
+    rid = _started_run(c, fake)
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.status, run.worker_credential = status, None
+        for key, value in fields.items():
+            setattr(run, key, value)
+        s.commit()
+    return rid
+
+
+def _config(sf, version=1):
+    with sf() as s:
+        config = Config(project_id=P1, name="Standard", current_version=version)
+        s.add(config)
+        s.flush()
+        pinned = None
+        if version:
+            pinned = ConfigVersion(project_id=P1, config_id=config.id, version=version, created_at=utcnow())
+            s.add(pinned)
+            s.flush()
+        ids = (config.id, pinned.id if pinned else None)
+        s.commit()
+    return ids
+
+
+MODEL_SETTINGS = {"model.answering": "model-a", "search.results_per_query": 5, "search.cut_off": 0.3,
+                  "search.rephrase_retries": 2, "run.questions_per_call": 2, "run.parallel_calls": 3}
+
+
+def test_clone_copies_files_config_context_and_model_settings_into_a_new_draft(env):
+    c, fake, sf = env
+    config_id, version_id = _config(sf)
+    rid = _settled_run(c, fake, sf, extra_context="ACME is the name of the company.", config_id=config_id,
+                       config_version_id=version_id, language="de", error="old failure", stale_sources=True,
+                       settings_snapshot={**MODEL_SETTINGS, "prompt.answering_version": 4, "retrieval": "R0 dense top-k"},
+                       context_snapshot={"limit": 30000}, sources_snapshot={"1": {"name": "Lib"}},
+                       cost={"amount": 1.5, "currency": "USD"}, progress={"total": 3, "review_questions": True})
+    with sf() as s:
+        s.add(RunQuestion(project_id=P1, run_id=rid, ordinal=1, text_original="Q?", group="G", location={}))
+        s.commit()
+    before = c.get(f"/backend/runs/{rid}", headers=hdr(EDITOR)).get_json()
+    created = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR))
+    assert created.status_code == 201, created.get_json()
+    body = created.get_json()
+    assert (body["status"], body["name"], body["parent_run_id"], body["relation"]) == ("draft", "Copy of r", rid, "clone")
+    assert body["extra_context"] == "ACME is the name of the company." and body["source_ids"] == [1]
+    assert (body["config_id"], body["config_version_id"]) == (config_id, version_id)
+    assert body["files"] == before["files"] and body["language"] is None and body["cost"]["amount"] == 0.0
+    assert body["progress"].get("review_questions") is None and body["queue_position"] is None
+    with sf() as s:
+        clone, original = s.get(Run, body["id"]), s.get(Run, rid)
+        assert clone.files == original.files and clone.files[0]["key"] == f"runs/{rid}/input/a.xlsx"
+        assert clone.settings_snapshot == MODEL_SETTINGS
+        assert clone.context_snapshot == {} and clone.sources_snapshot == {} and clone.cost == {} and clone.error is None
+        assert clone.worker_credential is None and clone.queued_at is None and clone.stale_sources is False
+        assert clone.started_by == EDITOR and clone.lease_owner is None
+        assert s.query(RunQuestion).filter_by(run_id=clone.id).count() == 0
+        assert [e.message for e in s.query(RunEvent).filter_by(run_id=clone.id)] == [f"run created as a clone of #{rid}"]
+    assert c.get(f"/backend/runs/{rid}", headers=hdr(EDITOR)).get_json() == before
+
+
+@pytest.mark.parametrize("status,never_started,source_deleted,expected,fragment", [
+    (lifecycle.FINISHED, False, False, 201, None),
+    (lifecycle.FAILED, False, False, 201, None),
+    (lifecycle.CANCELLED, False, False, 201, None),
+    (lifecycle.REVIEW_PENDING, False, False, 201, None),
+    (lifecycle.DRAFT, False, False, 409, "finished, failed, cancelled or waiting for review"),
+    (lifecycle.QUEUED, False, False, 409, "finished, failed, cancelled or waiting for review"),
+    (lifecycle.ANSWERING, False, False, 409, "finished, failed, cancelled or waiting for review"),
+    (lifecycle.PAUSED, False, False, 409, "finished, failed, cancelled or waiting for review"),
+    (lifecycle.CANCELLED, True, False, 409, "never started"),
+    (lifecycle.FINISHED, False, True, 409, "source of this run was deleted"),
+], ids=["finished", "failed", "cancelled", "review_pending", "draft", "queued", "answering", "paused",
+        "never_started", "deleted_source"])
+def test_clone_is_allowed_only_from_settled_states(env, status, never_started, source_deleted, expected, fragment):
+    c, fake, sf = env
+    rid = _settled_run(c, fake, sf, status=status)
+    with sf() as s:
+        if never_started:
+            s.get(Run, rid).queued_at = None
+        if source_deleted:
+            s.get(Source, 1).is_deleted = True
+        s.commit()
+    response = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR))
+    assert response.status_code == expected, response.get_json()
+    if fragment:
+        assert fragment in response.get_json()["error"]
+    with sf() as s:
+        assert s.query(Run).count() == (2 if expected == 201 else 1)
+
+
+@pytest.mark.parametrize("body,expected,review", [
+    (None, 201, False),
+    ({}, 201, False),
+    ({"review_questions": False}, 201, False),
+    ({"review_questions": True}, 201, True),
+    ({"review_questions": "yes"}, 400, None),
+    ({"review_questions": 1}, 400, None),
+    ({"name": "other"}, 400, None),
+    ([True], 400, None),
+], ids=["no_body", "empty", "review_off", "review_on", "string", "number", "unknown_key", "list"])
+def test_clone_validates_the_body(env, body, expected, review):
+    c, fake, sf = env
+    rid = _settled_run(c, fake, sf)
+    response = c.post(f"/backend/runs/{rid}/clone", json=body, headers=hdr(EDITOR))
+    assert response.status_code == expected, response.get_json()
+    if expected == 201:
+        assert ("review_questions" in response.get_json()["progress"]) is review
+    else:
+        assert "review_questions" in response.get_json()["error"] or "body" in response.get_json()["error"]
+
+
+@pytest.mark.parametrize("case", ["edited", "version_zero", "deleted"])
+def test_clone_start_keeps_the_copied_config_version(env, case):
+    c, fake, sf = env
+    config_id, version_id = _config(sf, version=0 if case == "version_zero" else 1)
+    rid = _settled_run(c, fake, sf, config_id=config_id, config_version_id=version_id)
+    clone_id = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR)).get_json()["id"]
+    with sf() as s:
+        if case == "edited":
+            s.add(ConfigVersion(project_id=P1, config_id=config_id, version=2, created_at=utcnow()))
+            s.get(Config, config_id).current_version = 2
+        if case == "deleted":
+            s.get(Config, config_id).is_deleted = True
+        s.commit()
+    started = c.post(f"/backend/runs/{clone_id}/start", headers=hdr(EDITOR))
+    if case == "deleted":
+        assert started.status_code == 409 and "config" in started.get_json()["error"]
+        return
+    assert started.status_code == 202, started.get_json()
+    assert started.get_json()["config_version_id"] == version_id
+    with sf() as s:
+        run = s.get(Run, clone_id)
+        assert run.status == lifecycle.QUEUED and run.worker_credential and run.config_version_id == version_id

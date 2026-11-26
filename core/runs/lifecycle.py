@@ -41,6 +41,19 @@ TERMINAL: Final = frozenset({FINISHED, CANCELLED})
 
 PAUSE_REASONS: Final = frozenset({"cost_limit", "credential_expired", "user"})
 
+# A run can be cloned when its work is settled: the user acts next and no worker holds it.
+CLONABLE: Final = frozenset({FINISHED, FAILED, CANCELLED, REVIEW_PENDING})
+
+# `run.relation` of a run made by "Clone run" (`run.parent_run_id` names the original).
+CLONE_RELATION: Final = "clone"
+
+# Keys of `run.settings_snapshot` that a clone takes from its original: the values the answering stage recorded.
+# The answering stage lays them over the live settings for a clone, so the clone answers the way the original did.
+CLONED_SETTING_KEYS: Final = (
+    "model.answering", "search.results_per_query", "search.cut_off", "search.rephrase_retries",
+    "run.questions_per_call", "run.parallel_calls",
+)
+
 _TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     DRAFT: frozenset({QUEUED, CANCELLED}),
     CREATED: frozenset({QUEUED, SYNCING, CANCELLED}),

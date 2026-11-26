@@ -7,9 +7,11 @@ export const ACCESS_DENIED_MESSAGE = "You don't have access to this project's Qu
 export const SESSION_EXPIRED_MESSAGE = 'Your session has ended. Sign in to ELITEA again and reload this page.'
 
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, body = null) {
     super(message)
     this.status = status
+    // The parsed error body, for answers that carry more than a message (a delete that names the configs using a context).
+    this.body = body
   }
 
   get isAccessDenied() {
@@ -55,7 +57,7 @@ async function request(path, options = {}) {
   if (!response.ok) {
     // The backend answers errors as {"ok": false, "error": "<message>"}.
     const body = await response.json().catch(() => null)
-    throw new ApiError(response.status, body?.error || `Request failed (${response.status}).`)
+    throw new ApiError(response.status, body?.error || `Request failed (${response.status}).`, body)
   }
   if (response.status === 204) return null
   // The platform answers an expired session with a redirect to its login page (HTML).
@@ -72,6 +74,14 @@ export const apiPost = (path, body, options) =>
   request(path, {
     ...options,
     method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  })
+
+export const apiPut = (path, body, options) =>
+  request(path, {
+    ...options,
+    method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
   })

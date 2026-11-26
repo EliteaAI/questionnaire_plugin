@@ -28,6 +28,8 @@ from ..platform.client import SearchHit
 from ..platform.llm import LlmJsonError, LlmResult
 
 STATUS_ANSWERED, STATUS_SUGGESTED, STATUS_NOT_FOUND, STATUS_ERROR = "answered", "suggested", "not_found", "error"
+CONTEXT_ONLY_FLAG = "context_only"
+CONTEXT_ONLY_REASON = "supported by context, not by a source document"
 MAX_QUOTE_CHARS = 300
 MAX_SECTION_NUMBER_CHARS = 64     # fits the section_number column
 MAX_SECTION_TITLE_CHARS = 200
@@ -51,6 +53,7 @@ class QuestionInput:
     text: str
     group: str | None
     file_context: str | None
+    context: str | None = None     # the joined background text of this question (see core/contexts/join.py)
 
 
 @dataclass
@@ -126,6 +129,7 @@ class _Answer(BaseModel):
     answer_en: str | None = None
     evidence: list[int] = Field(default_factory=list)
     not_found_reason: str | None = None
+    context_only: bool = False     # the answer rests on the background text, not on a source document
 
 
 class AnswerPayload(BaseModel):
@@ -213,15 +217,20 @@ def _int(value: Any) -> int | None:
 # ------------------------------------------------------------------- prompts
 
 
+def _question_block(q: QuestionInput) -> str:
+    """The question with its background text; the text is shown whole, the join already fitted it to the limit."""
+    head = f"Question id {q.id} (group: {q.group or '-'}):\n{q.text}"
+    return f"{head}\nBackground for question {q.id}:\n{q.context}" if q.context else head
+
+
 def understand_messages(prompt: str, questions: Sequence[QuestionInput], *, source_language: str,
-                        extra_context: str | None, previous_queries: dict[int, list[str]] | None = None) -> list[dict[str, str]]:
+                        previous_queries: dict[int, list[str]] | None = None) -> list[dict[str, str]]:
     system = (prompt.strip() + "\n\nReturn strict JSON: {\"items\": [{\"question_id\": <id>, \"queries\": [\"...\"]}]} "
-              f"with 1 to {MAX_QUERIES_PER_QUESTION} queries per question, written in {LANGUAGE_NAMES.get(source_language, source_language)}.")
+              f"with 1 to {MAX_QUERIES_PER_QUESTION} queries per question, written in {LANGUAGE_NAMES.get(source_language, source_language)}. "
+              "Background text under a question helps you choose search terms; it is not evidence.")
     lines = []
-    if extra_context:
-        lines.append(f"Run context: {extra_context[:2000]}")
     for q in questions:
-        lines.append(f"Question id {q.id} (group: {q.group or '-'}; context: {(q.file_context or '-')[:400]}):\n{q.text}")
+        lines.append(_question_block(q))
         if previous_queries and q.id in previous_queries:
             lines.append("Previous queries found no usable evidence, rephrase with different vocabulary: "
                          + "; ".join(previous_queries[q.id]))
@@ -229,25 +238,30 @@ def understand_messages(prompt: str, questions: Sequence[QuestionInput], *, sour
 
 
 def answer_messages(prompt: str, questions: Sequence[QuestionInput], evidence: Sequence[Evidence], *,
-                    max_references: int, extra_context: str | None) -> list[dict[str, str]]:
+                    max_references: int) -> list[dict[str, str]]:
     system = (
         prompt.strip() + "\n\n"
         "Return strict JSON: {\"answers\": [{\"question_id\": <id>, \"status\": \"answered\"|\"suggested\"|\"not_found\", "
         "\"answer_en\": \"<at most four sentences in English, or null>\", \"evidence\": [<evidence numbers you relied on>], "
+        "\"context_only\": <true only when the answer rests on the background text and no evidence supports it>, "
         f"\"not_found_reason\": \"<short reason, or null>\"}}]}}. Cite at most {max_references} evidence numbers per question, "
         "only numbers from the evidence list, never from memory. Use \"suggested\" when the evidence is related but does not "
-        "state the fact directly. Use \"not_found\" when nothing in the evidence answers the question; then answer_en is null."
+        "state the fact directly. Use \"not_found\" only when neither the evidence nor the background text answers the question; "
+        "then answer_en is null. "
+        "Background text under a question is context for reading the question, not evidence: never cite it as evidence. "
+        "This is an exception to any rule above that allows only evidence: when no evidence states a fact but the background "
+        "text states it directly, return status \"suggested\", \"evidence\": [] and \"context_only\": true, and answer from "
+        "that text. "
+        "When the background text and the evidence disagree, the evidence wins; when the question has its own background, "
+        "that is more specific than the group or overall background."
     )
-    parts = []
-    if extra_context:
-        parts.append(f"Run context: {extra_context[:2000]}")
-    parts.append("Evidence:")
+    parts = ["Evidence:"] if evidence else ["Evidence: none"]
     for ev in evidence:
         where = f"{ev.name}" + (f", page {ev.page_number}" if ev.page_number else "")
         parts.append(f"[{ev.index}] ({where})\n{ev.text[:MAX_EVIDENCE_CHARS]}")
     parts.append("Questions:")
     for q in questions:
-        parts.append(f"Question id {q.id} (group: {q.group or '-'}; context: {(q.file_context or '-')[:400]}):\n{q.text}")
+        parts.append(_question_block(q))
     return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(parts)}]
 
 
@@ -287,7 +301,6 @@ class R0Engine:
     settings: dict[str, Any]         # run.max_references, search.rephrase_retries, ...
     model: str | None = None
     source_language: str = "en"
-    extra_context: str | None = None
 
     def answer_batch(self, questions: Sequence[QuestionInput]) -> BatchOutcome:
         tokens_in = tokens_out = duration = 0
@@ -311,7 +324,7 @@ class R0Engine:
         while pending:
             payload, result = self.llm.complete_json(
                 understand_messages(self.prompts["prompt.understanding"], pending, source_language=self.source_language,
-                                    extra_context=self.extra_context, previous_queries=previous or None),
+                                    previous_queries=previous or None),
                 model=self.model, max_tokens=1500)
             tally(result)
             model_used = result.model or model_used
@@ -328,12 +341,18 @@ class R0Engine:
                 for query in queries_by_q.get(q.id) or [q.text[:300]]:
                     raw.extend(self.search(query))
             evidence = dedupe_hits(raw)
-            if not evidence:
+            # Without hits the model is asked only on the last try and only about the questions that have a
+            # background text it could still answer from; earlier tries just rephrase the search, and a question
+            # with no background keeps the default "no evidence found" result.
+            if evidence:
+                to_answer = pending
+            else:
+                to_answer = [q for q in pending if q.context] if retries >= retries_allowed else []
+            if not to_answer:
                 answers = []
             else:
                 payload, result = self.llm.complete_json(
-                    answer_messages(self.prompts["prompt.answering"], pending, evidence, max_references=max_refs,
-                                    extra_context=self.extra_context),
+                    answer_messages(self.prompts["prompt.answering"], to_answer, evidence, max_references=max_refs),
                     model=self.model, max_tokens=MAX_ANSWER_OUTPUT_TOKENS)
                 tally(result)
                 answers = _parse(AnswerPayload, payload).answers
@@ -347,16 +366,23 @@ class R0Engine:
                 status = item.status
                 flags: list[str] = ["queries_clipped"] if q.id in clipped else []
                 text = (item.answer_en or "").strip() or None
+                reason = item.not_found_reason
                 if status in (STATUS_ANSWERED, STATUS_SUGGESTED) and not chosen:
-                    flags.append("no_reference")
-                    status = STATUS_NOT_FOUND          # PLAN.md §5.6: no reference demotes to not_found, text kept as note
+                    if q.context and item.context_only:
+                        # Background text may carry a fact no source states: show it as a suggestion, never as an answer.
+                        status = STATUS_SUGGESTED
+                        flags.append(CONTEXT_ONLY_FLAG)
+                        reason = CONTEXT_ONLY_REASON
+                    else:
+                        flags.append("no_reference")
+                        status = STATUS_NOT_FOUND      # no reference demotes to not_found, text kept as note
                 if status == STATUS_NOT_FOUND and item.evidence == [] and retries < retries_allowed and "no_reference" not in flags:
                     continue                           # try again with rephrased queries
                 if text and len(re.findall(r"[.!?](\s|$)", text)) > 4:
                     flags.append("long_answer")
                 results[q.id] = QuestionResult(
                     question_id=q.id, status=status, answer_en=text,
-                    not_found_reason=(item.not_found_reason or ("no reference cited" if "no_reference" in flags else None)),
+                    not_found_reason=(reason or ("no reference cited" if "no_reference" in flags else None)),
                     references=[ev.reference() for ev in chosen],
                     evidence={"hits": [{"name": ev.name, "page_number": ev.page_number, "score": ev.score,
                                         "chunk_id": ev.chunk_id, "section_number": ev.section_number,

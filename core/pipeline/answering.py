@@ -21,6 +21,7 @@ from typing import Any, Iterator
 from sqlalchemy import exists, select
 
 from ..answering.engine import QuestionInput, QuestionResult, R0Engine, STATUS_ERROR
+from ..contexts.join import build_snapshot, clamp_limit, cut_questions, join_question_context, over_limit_questions
 from ..db.base import utcnow
 from ..db.models import Run, RunAnswer, RunQuestion
 from ..db.scoped import new_scoped, scoped_query, scoped_select
@@ -51,10 +52,9 @@ class AnsweringStage:
     def execute(self, ctx: RunContext) -> None:
         with ctx.session_factory() as session:
             run = session.get(Run, ctx.run_id)
-            settings = ctx.services.settings(session, ctx.project_id)
+            settings = self._settings_of(run, ctx.services.settings(session, ctx.project_id))
             sources = dict(run.sources_snapshot or {})
             language = run.language or "en"
-            extra_context = run.extra_context
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
                                  RunQuestion.excluded_by_user.is_(False)).count()
@@ -63,6 +63,7 @@ class AnsweringStage:
         per_call = max(1, min(int(settings.get("run.questions_per_call", 3)), MAX_QUESTIONS_PER_CALL))
         parallel = max(1, min(int(settings.get("run.parallel_calls", 4)), MAX_PARALLEL_CALLS))
         retries = max(0, int(settings.get("run.retries", 3)))
+        context_snapshot = self._context_snapshot(ctx, clamp_limit(settings.get("context.max_chars_per_question")))
         clients = ctx.services.clients(run)
         try:
             model = settings.get("model.answering") or clients.platform.default_llm_model(ctx.project_id)
@@ -73,7 +74,6 @@ class AnsweringStage:
                 llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings),
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
-                extra_context=extra_context,
             )
             with ctx.session_factory() as session:
                 snapshot = {**(run.settings_snapshot or {}), "model.answering": model,
@@ -86,11 +86,43 @@ class AnsweringStage:
                 fenced_update(session, ctx.run_id, ctx.lease.worker_id, settings_snapshot=snapshot)
                 session.commit()
             ctx.event(f"answering {len(pending_ids)} of {total} questions with {model}, {per_call} per call, {parallel} in parallel")
-            self._run_batches(ctx, engine, pending_ids, per_call, parallel, retries, model)
+            self._run_batches(ctx, engine, pending_ids, per_call, parallel, retries, model, context_snapshot)
         finally:
             clients.close()
 
     # ------------------------------------------------------------- helpers
+
+    @staticmethod
+    def _settings_of(run: Run, live: dict[str, Any]) -> dict[str, Any]:
+        """The live settings; a clone lays the model settings of its original over them (a resume of any other run reads live)."""
+        if run.relation != lifecycle.CLONE_RELATION:
+            return live
+        copied = {key: value for key, value in (run.settings_snapshot or {}).items()
+                  if key in lifecycle.CLONED_SETTING_KEYS and value is not None}
+        return {**live, **copied}
+
+    @staticmethod
+    def _context_snapshot(ctx: RunContext, limit: int) -> dict[str, Any]:
+        """The context texts of the run, frozen at the first entry of the stage.
+
+        A resumed run reads the stored snapshot, so an edit or a delete of a context after the start
+        never changes the questions that are still open."""
+        with ctx.session_factory() as session:
+            run = session.get(Run, ctx.run_id)
+            if run.context_snapshot:
+                return dict(run.context_snapshot)
+            snapshot = build_snapshot(session, run, limit=limit)
+            fenced_update(session, ctx.run_id, ctx.lease.worker_id, context_snapshot=snapshot)
+            session.commit()
+        shortened = len(cut_questions(snapshot))
+        if shortened:
+            ctx.event(f"the context of {shortened} {'question was' if shortened == 1 else 'questions were'} "
+                      f"shortened to the limit of {limit} characters", level="warning")
+        over = len(over_limit_questions(snapshot))
+        if over:
+            ctx.event(f"the question, run and file context of {over} {'question is' if over == 1 else 'questions are'} "
+                      f"sent whole although it passes the limit of {limit} characters", level="warning")
+        return snapshot
 
     @staticmethod
     def _pending(session, ctx: RunContext) -> list[RunQuestion]:
@@ -136,7 +168,8 @@ class AnsweringStage:
             return hits
         return search
 
-    def _batches(self, session, ctx: RunContext, ids: list[int], per_call: int) -> Iterator[list[QuestionInput]]:
+    def _batches(self, session, ctx: RunContext, ids: list[int], per_call: int,
+                 context_snapshot: dict[str, Any]) -> Iterator[list[QuestionInput]]:
         rows = {r.id: r for r in session.execute(scoped_select(RunQuestion, ctx.project_id, RunQuestion.id.in_(ids))).scalars()}
         by_group: dict[str, list[QuestionInput]] = {}
         for qid in ids:
@@ -144,14 +177,15 @@ class AnsweringStage:
             if row is None:
                 continue
             by_group.setdefault(row.group or "", []).append(
-                QuestionInput(row.id, row.client_number, row.text_original, row.group, row.file_context))
+                QuestionInput(row.id, row.client_number, row.text_original, row.group, row.file_context,
+                              join_question_context(context_snapshot, row).text or None))
         for group_questions in by_group.values():
             for i in range(0, len(group_questions), per_call):
                 yield group_questions[i:i + per_call]
 
-    def _run_batches(self, ctx, engine, pending_ids, per_call, parallel, retries, model) -> None:
+    def _run_batches(self, ctx, engine, pending_ids, per_call, parallel, retries, model, context_snapshot) -> None:
         with ctx.session_factory() as session:
-            batches = list(self._batches(session, ctx, pending_ids, per_call))
+            batches = list(self._batches(session, ctx, pending_ids, per_call, context_snapshot))
         stop = threading.Event()
         pause: list[RunPaused] = []
         lock = threading.Lock()

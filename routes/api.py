@@ -13,10 +13,12 @@ from sqlalchemy import func, select
 
 from pylon.core.tools import log, web
 
+from ..core.contexts.service import get_live_config
 from ..core.db.base import utcnow
 from ..core.db.models import Run, RunEvent, RunExport, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..core.pipeline.runtime import runs_bucket
+from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import PlatformError
 from ..core.runs import lifecycle
 from ..core.runs.leasing import queue_position, queue_positions
@@ -97,8 +99,12 @@ class Route:
                 missing = [i for i in data["source_ids"] if i not in found]
                 if missing:
                     return _error(400, f"unknown sources: {missing}")
+            if data["config_id"] is not None and get_live_config(session, actor.project_id, data["config_id"]) is None:
+                return _error(400, "unknown config")
             run = new_scoped(Run, actor.project_id, name=data["name"], extra_context=data["extra_context"],
-                             source_ids=data["source_ids"], status=lifecycle.DRAFT, started_by=actor.user_id)
+                             source_ids=data["source_ids"], status=lifecycle.DRAFT, started_by=actor.user_id,
+                             config_id=data["config_id"],
+                             progress={REVIEW_FLAG: True} if data["review_questions"] else {})
             session.add(run)
             session.flush()
             session.add(new_scoped(RunEvent, actor.project_id, run_id=run.id, ts=run.created_at,

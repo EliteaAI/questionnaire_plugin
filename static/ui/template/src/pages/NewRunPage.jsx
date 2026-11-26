@@ -11,6 +11,8 @@ import Stepper from '../components/Stepper.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost, uploadToPlatform } from '../lib/api.js'
 import { formatDate, formatSize } from '../lib/format.js'
 
+// Same limit as the backend: a context text is at most 20,000 characters.
+const EXTRA_MAX = 20000
 const ACCEPTED_TYPES = ['.xlsx', '.docx']
 
 const syncable = source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
@@ -20,6 +22,7 @@ export default function NewRunPage({ me }) {
   const [name, setName] = useState('')
   const [sourceIds, setSourceIds] = useState([])
   const [extra, setExtra] = useState('')
+  const [review, setReview] = useState(false)
   const [files, setFiles] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -56,7 +59,9 @@ export default function NewRunPage({ me }) {
     try {
       let current = draft
       if (current == null) {
-        const run = await apiPost('/runs', { name: name.trim(), source_ids: sourceIds, extra_context: extra.trim() || undefined })
+        const run = await apiPost('/runs', {
+          name: name.trim(), source_ids: sourceIds, extra_context: extra.trim() || undefined, review_questions: review || undefined,
+        })
         current = { id: run.id, upload: run.upload }
         setDraft(current)
       }
@@ -125,9 +130,16 @@ export default function NewRunPage({ me }) {
             <TextField
               id="run-extra" multiline minRows={3} fullWidth disabled={locked} value={extra} onChange={event => setExtra(event.target.value)}
               placeholder="Anything specific to this questionnaire, for example the client is a bank."
+              inputProps={{ maxLength: EXTRA_MAX }}
+              helperText={`${extra.length.toLocaleString('en-US')} of ${EXTRA_MAX.toLocaleString('en-US')} characters`}
               sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
             />
           </Field>
+
+          <FormControlLabel
+            control={<Checkbox checked={review} disabled={locked} onChange={event => setReview(event.target.checked)} />}
+            label="Review questions before answering"
+          />
 
           <Box>
             <DropZone large title="Drop the questionnaire here or click to browse" accept=".xlsx,.docx" disabled={locked} onFiles={addFiles} />

@@ -46,6 +46,13 @@ def test_validation_and_paging():
     for bad in [{"name": ""}, {"name": "x", "evil": 1}, [], {"name": "x" * 300}]:
         with pytest.raises(ValidationFailure):
             validate_new_run(bad)
+    assert validate_new_run({"name": "A"})["review_questions"] is False and validate_new_run({"name": "A"})["config_id"] is None
+    ok = validate_new_run({"name": "A", "config_id": 4, "review_questions": True})
+    assert ok["config_id"] == 4 and ok["review_questions"] is True
+    for bad in [{"config_id": 0}, {"config_id": -1}, {"config_id": "4"}, {"config_id": True}, {"config_id": 1.5},
+                {"review_questions": "true"}, {"review_questions": 1}, {"review_questions": None}]:
+        with pytest.raises(ValidationFailure):
+            validate_new_run({"name": "A", **bad})
     assert clamp_page("5000", "-3") == (200, 0)
     assert clamp_page(None, None) == (50, 0)
     assert clamp_page("abc", "1") == (50, 0)

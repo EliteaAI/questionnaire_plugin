@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
+from ..contexts.service import MAX_CONTEXT_CHARS
 from ..db.models import Run
 
 MAX_PAGE_SIZE = 200
@@ -86,10 +87,11 @@ MAX_SOURCES_PER_RUN = 10
 
 
 def validate_new_run(payload: Any) -> dict[str, Any]:
-    """Strict body for ``POST /backend/runs``: ``{"name", "source_ids", "extra_context"?}``, unknown keys refused."""
+    """Strict body for ``POST /backend/runs``: ``{"name", "source_ids", "extra_context"?, "config_id"?,
+    "review_questions"?}``, unknown keys refused."""
     if not isinstance(payload, dict):
         raise ValidationFailure("body must be a JSON object")
-    unknown = set(payload) - {"name", "extra_context", "source_ids"}
+    unknown = set(payload) - {"name", "extra_context", "source_ids", "config_id", "review_questions"}
     if unknown:
         raise ValidationFailure(f"unknown fields: {sorted(unknown)}")
     name = payload.get("name")
@@ -98,10 +100,17 @@ def validate_new_run(payload: Any) -> dict[str, Any]:
     if len(name) > MAX_NAME_LENGTH:
         raise ValidationFailure(f"name longer than {MAX_NAME_LENGTH} characters")
     extra = payload.get("extra_context")
-    if extra is not None and (not isinstance(extra, str) or len(extra) > 8192):
-        raise ValidationFailure("extra_context must be a string of at most 8192 characters")
+    if extra is not None and (not isinstance(extra, str) or len(extra) > MAX_CONTEXT_CHARS):
+        raise ValidationFailure(f"extra_context must be a string of at most {MAX_CONTEXT_CHARS} characters")
     source_ids = payload.get("source_ids", [])
     if (not isinstance(source_ids, list) or len(source_ids) > MAX_SOURCES_PER_RUN
             or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in source_ids)):
         raise ValidationFailure(f"source_ids must be a list of at most {MAX_SOURCES_PER_RUN} positive integers")
-    return {"name": name.strip(), "extra_context": extra, "source_ids": list(dict.fromkeys(source_ids))}
+    config_id = payload.get("config_id")
+    if config_id is not None and (isinstance(config_id, bool) or not isinstance(config_id, int) or config_id <= 0):
+        raise ValidationFailure("config_id must be a positive integer")
+    review = payload.get("review_questions", False)
+    if not isinstance(review, bool):
+        raise ValidationFailure("review_questions must be true or false")
+    return {"name": name.strip(), "extra_context": extra, "source_ids": list(dict.fromkeys(source_ids)),
+            "config_id": config_id, "review_questions": review}

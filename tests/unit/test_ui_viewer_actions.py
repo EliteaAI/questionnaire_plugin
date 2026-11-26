@@ -45,6 +45,46 @@ def test_partial_excel_is_a_button_for_editors_and_a_link_for_viewers():
     assert re.search(r"\{!canEdit && partialHref && \(\s*<Button[^>]*href=\{partialHref\}", source, re.DOTALL)
 
 
+def test_start_answering_after_review_is_for_editors_only_and_polling_stops_there():
+    source = ui_source("pages/RunPage.jsx")
+    alert = re.search(r"\{run\.status === 'review_pending' && \((.*?)\n        \)\}", source, re.DOTALL)
+    assert alert, "no notice for a run that waits for the review"
+    assert re.search(r"action=\{me\.can_edit \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start answering</Button> : null\}", alert.group(1))
+    assert source.count("Start answering") == 1
+    assert "'review_pending'" in ui_source("lib/runs.js").split("SETTLED_STATUSES")[1].splitlines()[0]
+    assert "'review_pending'" not in ui_source("lib/runs.js").split("LIVE_STATUSES")[1].splitlines()[0]
+
+
+def test_clone_button_is_for_editors_on_settled_runs_and_shows_the_source_run():
+    source = ui_source("pages/RunPage.jsx")
+    runs = ui_source("lib/runs.js")
+    assert "export const CLONABLE_STATUSES = ['finished', 'failed', 'cancelled', 'review_pending']" in runs
+    button = re.search(r"\{me\.can_edit && CLONABLE_STATUSES\.includes\(run\.status\) && \((.*?)\)\}", source, re.DOTALL)
+    assert button, "the clone button is not behind can_edit and the settled statuses"
+    assert "onClick={cloneRun}" in button.group(1) and ">Clone run<" in button.group(1)
+    assert source.count("Clone run") == 1
+    assert "apiPost(`/runs/${id}/clone`)" in source and "window.location.hash = `runs/${copy.id}`" in source
+    link = re.search(r"\{run\.relation === 'clone' && run\.parent_run_id && \((.*?)\)\}", source, re.DOTALL)
+    assert link and "href={`#runs/${run.parent_run_id}`}" in link.group(1) and "Cloned from #{run.parent_run_id}" in link.group(1)
+
+
+def test_a_draft_with_files_has_a_start_run_button_for_editors_only():
+    source = ui_source("pages/RunPage.jsx")
+    draft = re.search(r"\{run\.status === 'draft' && \((.*?)\n        \)\}", source, re.DOTALL)
+    assert draft, "no notice for a draft run"
+    assert re.search(r"action=\{me\.can_edit && run\.files_count > 0 \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start run</Button> : null\}",
+                     draft.group(1))
+    assert "Files are still being added." in draft.group(1) and source.count("Start run") == 1
+
+
+def test_new_run_review_checkbox_is_off_by_default_and_sent_only_when_ticked():
+    source = ui_source("pages/NewRunPage.jsx")
+    assert "const [review, setReview] = useState(false)" in source
+    assert "Review questions before answering" in source and "checked={review}" in source
+    assert "disabled={locked}" in re.search(r"<Checkbox checked=\{review\}.*?/>", source).group(0)
+    assert "review_questions: review || undefined" in source
+
+
 def test_runs_list_shows_the_queue_position():
     assert "run.queue_position" in ui_source("pages/RunsPage.jsx")
 
@@ -53,6 +93,34 @@ def test_placeholder_page_has_a_fallback_for_an_unknown_page():
     source = ui_source("pages/PlaceholderPage.jsx")
     assert "PAGES[page] ??" in source and "RESTRICTED[page] ??" in source
     assert "RESTRICTED[page]." not in source and "PAGES[page];" not in source
+
+
+def test_contexts_page_write_buttons_are_for_editors_only():
+    source = ui_source("pages/ContextsPage.jsx")
+    assert "action={me.can_edit && !editing ?" in source
+    actions = re.search(r"\{me\.can_edit \? \(\s*<>(.*?)</>\s*\) : \(", source, re.DOTALL)
+    assert actions, "the row actions are not behind can_edit"
+    for button in ("edit(context.id)", "copy(context.id)"):
+        assert button in actions.group(1)
+    assert "{me.is_admin && <Button" in actions.group(1) and "remove(context, false)" in actions.group(1)
+    assert source.count("apiPut(") == 1 and source.count("apiDelete(") == 1
+
+
+def test_contexts_page_viewer_reads_the_text_in_a_form_without_save():
+    source = ui_source("pages/ContextsPage.jsx")
+    assert "readOnly={!me.can_edit}" in source
+    assert re.search(r"\) : \(\s*<Button[^>]*onClick=\{\(\) => edit\(context\.id\)\}>View</Button>", source)
+    assert "{!readOnly && <Button type=\"submit\"" in source
+    assert "'Owner'" in source and "context.owner_user_id" in source
+
+
+def test_contexts_delete_warning_is_a_dialog_with_focus_on_keep():
+    source = ui_source("pages/ContextsPage.jsx")
+    notice = source[source.index("function DeleteNotice("):source.index("export default function ContextsPage")]
+    assert "<Dialog open" in notice and "Delete context?" in notice
+    assert re.search(r"<Button autoFocus onClick=\{onCancel\}>Keep</Button>", notice)
+    assert "autoFocus" not in notice.replace("<Button autoFocus onClick={onCancel}>Keep</Button>", "")
+    assert "onClick={onConfirm}>Delete anyway" in notice
 
 
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])

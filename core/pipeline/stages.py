@@ -22,6 +22,7 @@ from ..runs.leasing import LeaseLost, fenced_update, release
 log = logging.getLogger(__name__)
 
 ERROR_TEXT_LIMIT = 1000
+REVIEW_FLAG = "review_questions"      # key of run.progress: every progress write spreads the old value, so it survives
 
 
 class RunCancelled(RuntimeError):
@@ -170,6 +171,12 @@ class StageRunner:
                 return index
         return 0
 
+    def _review_requested(self, ctx: RunContext) -> bool:
+        """The run asked to stop after extraction so the user can read the questions first."""
+        with self.session_factory() as session:
+            run = session.get(Run, ctx.run_id)
+            return bool(run is not None and (run.progress or {}).get(REVIEW_FLAG))
+
     def run(self, ctx: RunContext) -> str:
         """Drive the run to a terminal or user-driven state; returns the final status."""
         with self.session_factory() as session:
@@ -195,10 +202,18 @@ class StageRunner:
                 except CredentialExpired as exc:
                     raise RunPaused("credential_expired", str(exc)) from exc
                 ctx.event(f"stage {stage.name} finished", duration_ms=int((time.monotonic() - began) * 1000))
-            self._checkpoint(ctx, status=lifecycle.FINISHED, stage=None, finished_at=utcnow(),
-                             worker_credential=None)
-            ctx.event("run finished")
-            final = lifecycle.FINISHED
+                if stage.status == lifecycle.EXTRACTING and self._review_requested(ctx):
+                    ctx.check()     # a cancel asked during extraction ends the run, not the hold
+                    # No worker needs the credential while the user reads the questions; Start answering captures a new one.
+                    self._checkpoint(ctx, status=lifecycle.REVIEW_PENDING, stage=None, worker_credential=None)
+                    ctx.event("questions ready for review")
+                    final = lifecycle.REVIEW_PENDING
+                    break
+            else:
+                self._checkpoint(ctx, status=lifecycle.FINISHED, stage=None, finished_at=utcnow(),
+                                 worker_credential=None)
+                ctx.event("run finished")
+                final = lifecycle.FINISHED
         except RunCancelled:
             self._checkpoint(ctx, status=lifecycle.CANCELLED, finished_at=utcnow(), worker_credential=None)
             ctx.event("run cancelled", level="warning")

@@ -7,9 +7,10 @@ import RunsPage from './pages/RunsPage.jsx'
 import RunPage from './pages/RunPage.jsx'
 import NewRunPage from './pages/NewRunPage.jsx'
 import SourcesPage from './pages/SourcesPage.jsx'
+import ContextsPage from './pages/ContextsPage.jsx'
 import PlaceholderPage, { PAGES } from './pages/PlaceholderPage.jsx'
 
-const ROUTES = ['runs', 'sources', ...Object.keys(PAGES)]
+const ROUTES = ['runs', 'sources', 'contexts', ...Object.keys(PAGES)]
 
 // "#runs" -> {name}, "#runs/new" -> {name, view: 'new'}, "#runs/12" -> {name, view: 'run', id: '12'}
 function parseRoute() {
@@ -37,6 +38,7 @@ function Page({ route, me }) {
     return <RunsPage me={me} />
   }
   if (route.name === 'sources') return <SourcesPage me={me} />
+  if (route.name === 'contexts') return <ContextsPage me={me} />
   const restricted = (route.name === 'settings' && !me.is_admin) || (route.name === 'chat' && !me.can_edit)
   return <PlaceholderPage page={route.name} restricted={restricted} />
 }

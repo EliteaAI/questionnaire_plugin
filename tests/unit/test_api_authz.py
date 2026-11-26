@@ -246,3 +246,46 @@ def test_m1_lists_are_scoped_for_the_foreign_admin(m1):
     assert client.get("/backend/sources", headers=hdr(ADMIN, project=P2)).get_json()["total"] == 0
     assert client.get("/backend/gold-sets", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []
     assert client.get("/backend/evaluations", headers=hdr(ADMIN, project=P2)).get_json()["items"] == []
+
+
+def test_clone_route_follows_the_role_rules(app, session_factory):
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.db.models import Source
+    with session_factory() as s:
+        s.add(Source(project_id=P1, name="Lib", type="uploaded_files", scope={}, status="ok"))
+        s.flush()
+        run = Run(project_id=P1, name="done", status="finished", source_ids=[1], queued_at=utcnow(),
+                  files=[{"name": "a.xlsx", "size": 1, "key": "runs/1/input/a.xlsx"}])
+        s.add(run)
+        s.commit()
+        run_id = run.id
+    c = app.test_client()
+    path = f"/backend/runs/{run_id}/clone"
+    assert c.post(path).status_code == 403
+    assert c.post(path, headers=hdr(STRANGER)).status_code == 403
+    assert c.post(path, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(path, headers=hdr(ADMIN, project=P2)).status_code == 404
+    editor = c.post(path, headers=hdr(EDITOR))
+    assert editor.status_code == 201 and editor.get_json()["relation"] == "clone"
+    assert c.post(path, headers=hdr(ADMIN)).status_code == 201
+
+
+def test_context_routes_follow_the_role_rules(app):
+    c = app.test_client()
+    body = {"name": "Glossary", "text": "Acme means Acme Corp."}
+    assert c.get("/backend/contexts", headers=hdr(STRANGER)).status_code == 403
+    assert c.get("/backend/contexts", headers=hdr(VIEWER)).status_code == 200
+    assert c.post("/backend/contexts", json=body, headers=hdr(VIEWER)).status_code == 403
+    cid = c.post("/backend/contexts", json=body, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.put(f"/backend/contexts/{cid}", json={"name": "Terms"}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(f"/backend/contexts/{cid}/copy", headers=hdr(VIEWER)).status_code == 403
+    assert c.post("/backend/configs", json={"name": "Bank"}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post("/backend/configs", json={"name": "Bank"}, headers=hdr(STRANGER)).status_code == 403
+    made = c.post("/backend/configs", json={"name": "Bank"}, headers=hdr(EDITOR))
+    assert made.status_code == 201
+    assert c.get(f"/backend/configs/{made.get_json()['id']}/contexts", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.put("/backend/configs/1/contexts", json={}, headers=hdr(VIEWER)).status_code == 403
+    assert c.get("/backend/configs/1/contexts", headers=hdr(STRANGER)).status_code == 403
+    assert c.delete(f"/backend/contexts/{cid}", headers=hdr(EDITOR)).status_code == 403
+    assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN)).status_code == 200

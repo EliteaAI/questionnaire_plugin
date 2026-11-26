@@ -13,17 +13,23 @@ from sqlalchemy import func, select
 
 from pylon.core.tools import log, web
 
+from ..core.contexts.join import clamp_limit
+from ..core.contexts.service import (
+    COPY_PREFIX, AttachRefused, ContextError, config_deleted_contexts, get_live_config, latest_config_version,
+    set_question_contexts, validate_context_ids,
+)
 from ..core.crypto import CredentialError
 from ..core.db.base import as_utc, utcnow
-from ..core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
+from ..core.db.models import ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.extraction.questions import LANG_CODE_RE
-from ..core.pipeline.runtime import runs_bucket
+from ..core.pipeline.runtime import runs_bucket, settings_map
+from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle
 from ..core.runs.leasing import cancel_if_unleased, queue_position
-from ..core.runs.serialize import clamp_page, run_to_dict
+from ..core.runs.serialize import MAX_NAME_LENGTH, clamp_page, run_to_dict
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
 from .api import _error, _json_body, add_language_changed_at
@@ -122,9 +128,10 @@ class Route:
         actor = current_actor()
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)
-            if run.status != lifecycle.DRAFT:
+            after_review = run.status == lifecycle.REVIEW_PENDING
+            if run.status != lifecycle.DRAFT and not after_review:
                 return _error(409, f"run is {run.status}")
-            if not run.files:
+            if not after_review and not run.files:
                 return _error(400, "add at least one file first")
             if not run.source_ids:
                 return _error(400, "pick at least one source")
@@ -132,17 +139,73 @@ class Route:
                                                     Source.is_deleted.is_(False))).scalars().all()
             if len(sources) != len(run.source_ids):
                 return _error(400, "one of the sources no longer exists")
+            if not after_review:
+                # The first start pins the config version; a later config edit does not move the run.
+                if run.config_id is not None:
+                    config = get_live_config(session, actor.project_id, run.config_id)
+                    if config is None:
+                        return _error(409, "the config of this run was deleted")
+                    if run.relation != lifecycle.CLONE_RELATION:
+                        # A clone keeps the version of its original; version 0 has no row and stays empty.
+                        pinned = latest_config_version(session, actor.project_id, config)
+                        run.config_version_id = pinned.id if pinned else None
+                if run.config_version_id is not None:
+                    config_version = scoped_get(session, ConfigVersion, actor.project_id, run.config_version_id)
+                    if config_deleted_contexts(session, actor.project_id, config_version):
+                        return _error(409, "a context of the config was deleted; fix the config first")
             _capture_credential(self, actor, run)
-            run.status = lifecycle.QUEUED
+            if after_review:
+                # Both fields: the stage runner resumes at the stage named in run.stage, not at the status alone.
+                run.status = lifecycle.CHECKING_CONFIG
+                run.stage = lifecycle.CHECKING_CONFIG
+            else:
+                run.status = lifecycle.QUEUED
             run.queued_at = utcnow()
             run.started_by = actor.user_id
             run.pause_reason = None
             run.error = None
-            _event(session, actor, run, "run started")
+            _event(session, actor, run, "answering started after review" if after_review else "run started")
             session.commit()
             body = _body(session, actor, run)
         log.info("project %s: run %s started by user %s", actor.project_id, run_id, actor.user_id)
         return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/clone", methods=["POST"])
+    def api_run_clone(self, run_id):
+        """A new draft run with the files, sources, extra context, config version and model settings of a settled
+        run: ``{"review_questions"?: bool}``, no body allowed. The original is only read. The new run points to the
+        stored input objects of the original, so no platform call runs here."""
+        actor = current_actor()
+        payload = _json_body() if flask.request.content_length else {}
+        if not isinstance(payload, dict) or set(payload) - {"review_questions"} or not isinstance(
+                payload.get("review_questions", False), bool):
+            return _error(400, 'body must be empty or {"review_questions": true|false}')
+        with self.session_factory() as session:
+            original = _run_or_404(session, actor, run_id)
+            if original.status not in lifecycle.CLONABLE:
+                return _error(409, "a run can be cloned only when it is finished, failed, cancelled or waiting for review")
+            if original.queued_at is None:
+                return _error(409, "a run that never started cannot be cloned")
+            sources = session.execute(scoped_select(Source, actor.project_id, Source.id.in_(original.source_ids or []),
+                                                    Source.is_deleted.is_(False))).scalars().all()
+            if len(sources) != len(original.source_ids or []):
+                return _error(409, "a source of this run was deleted; create a new run")
+            recorded = original.settings_snapshot or {}
+            clone = new_scoped(
+                Run, actor.project_id, name=(COPY_PREFIX + original.name)[:MAX_NAME_LENGTH], status=lifecycle.DRAFT,
+                parent_run_id=original.id, relation=lifecycle.CLONE_RELATION, started_by=actor.user_id,
+                files=[dict(item) for item in original.files or []], source_ids=list(original.source_ids or []),
+                extra_context=original.extra_context, config_id=original.config_id,
+                config_version_id=original.config_version_id,
+                settings_snapshot={key: recorded[key] for key in lifecycle.CLONED_SETTING_KEYS if key in recorded},
+                progress={REVIEW_FLAG: True} if payload.get("review_questions") else {})
+            session.add(clone)
+            session.flush()
+            _event(session, actor, clone, f"run created as a clone of #{original.id}", parent_run_id=original.id)
+            session.commit()
+            body = _body(session, actor, clone)
+        log.info("project %s: run %s cloned from run %s by user %s", actor.project_id, body["id"], run_id, actor.user_id)
+        return body, 201
 
     @web.route("/backend/runs/<int:run_id>/resume", methods=["POST"])
     def api_run_resume(self, run_id):
@@ -207,6 +270,41 @@ class Route:
             session.commit()
             body = _body(session, actor, run)
         return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/questions/<int:question_id>/contexts", methods=["PUT"])
+    def api_run_question_contexts(self, run_id, question_id):
+        """Attach contexts to one question before answering starts: ``{"context_ids": [id]}``."""
+        actor = current_actor()
+        try:
+            context_ids = validate_context_ids(_json_body())
+        except ContextError as exc:
+            return _error(400, str(exc))
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            question = scoped_get(session, RunQuestion, actor.project_id, question_id)
+            if question is None or question.run_id != run.id:
+                return _error(404, "not found")
+            limit = clamp_limit(settings_map(session, actor.project_id).get("context.max_chars_per_question"))
+            try:
+                set_question_contexts(session, actor.project_id, run, question, context_ids, limit)
+            except ContextError as exc:
+                session.rollback()
+                return _error(400, str(exc))
+            except AttachRefused:
+                session.rollback()
+                return _error(409, "answering has started")
+            session.commit()
+            session.refresh(question)
+            body = _question_dict(question)
+        return body
+
+    @web.route("/backend/runs/<int:run_id>/contexts", methods=["GET"])
+    def api_run_contexts(self, run_id):
+        """The context texts the run used; empty until answering starts."""
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            return dict(run.context_snapshot or {})
 
     @web.route("/backend/runs/<int:run_id>/language", methods=["POST"])
     def api_run_language(self, run_id):
@@ -353,7 +451,7 @@ def _question_dict(q: RunQuestion) -> dict:
     return {"id": q.id, "ordinal": q.ordinal, "client_number": q.client_number, "number_generated": q.number_generated,
             "text_original": q.text_original, "text_english": q.text_english, "group": q.group,
             "file_context": q.file_context, "location": q.location, "excluded_by_user": q.excluded_by_user,
-            "duplicate_of_id": q.duplicate_of_id}
+            "duplicate_of_id": q.duplicate_of_id, "context_version_ids": list(q.context_version_ids or [])}
 
 
 def _answer_dict(a: RunAnswer | None) -> dict | None:
