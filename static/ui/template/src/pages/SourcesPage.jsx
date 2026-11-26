@@ -6,7 +6,7 @@ import AddIcon from '@mui/icons-material/Add'
 import AddSourceCard from '../components/AddSourceCard.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import SourceDetail from '../components/SourceDetail.jsx'
-import StatusChip from '../components/StatusChip.jsx'
+import StatusChip, { ToneChip } from '../components/StatusChip.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatLabel } from '../lib/format.js'
 import { syncPayload } from '../lib/oauthTokens.js'
@@ -16,10 +16,24 @@ const POLL_MS = 5000
 const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }
 const TYPES = { uploaded_files: 'Uploaded files', sharepoint: 'SharePoint', other_toolkit: 'Existing toolkit' }
 
-// A running sync wins over the stored status; a failed sync reads "Sync failed", not "Error".
-// The backend's status_line ignores an expired lock, so a dead sync does not read as running.
-const isSyncing = source => source.status_line === 'syncing'
-const chipStatus = source => (isSyncing(source) ? 'indexing' : source.status === 'error' ? 'sync_failed' : source.status)
+// The status line says if the index is usable; the syncing flag says if a sync runs now.
+// The backend ignores an expired lock, so a dead sync does not read as running.
+const isSyncing = source => source.syncing === true
+const LINE_CHIPS = {
+  ok: { label: 'OK', tone: 'green' },
+  needs_sync: { label: 'Needs sync', tone: 'orange' },
+  error: { label: 'Error', tone: 'red' },
+}
+
+function SourceStatus({ source }) {
+  const line = LINE_CHIPS[source.status_line] || { label: 'Unknown', tone: 'neutral' }
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+      <ToneChip label={line.label} tone={line.tone} />
+      {isSyncing(source) && <StatusChip status="syncing" />}
+    </Box>
+  )
+}
 
 export default function SourcesPage({ me }) {
   const [state, setState] = useState({ status: 'loading', items: [], error: null })
@@ -117,7 +131,7 @@ export default function SourcesPage({ me }) {
                       <TableCell>{formatLabel(source.role)}</TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(source.last_sync_at)}</TableCell>
                       <TableCell>{source.item_count ?? 0}</TableCell>
-                      <TableCell><StatusChip status={chipStatus(source)} /></TableCell>
+                      <TableCell><SourceStatus source={source} /></TableCell>
                       {me.can_edit && (
                         <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
                           {source.type === 'uploaded_files' && (

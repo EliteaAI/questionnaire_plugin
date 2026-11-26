@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from plugins.questionnaire_plugin.core.sources import service
+
 SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
 
 
@@ -60,11 +62,77 @@ def test_catalog_search_filters_only_when_categories_exist():
     assert re.search(r"result\.categories\.length > 0 && \(\s*<TextField[^>]*label=\"Category\"", source)
 
 
-def test_running_sync_is_read_from_the_status_line_so_a_dead_sync_unlocks_the_page():
+def test_running_sync_is_read_from_the_syncing_flag_so_a_dead_sync_unlocks_the_page():
     for relative in ("pages/SourcesPage.jsx", "components/SourceDetail.jsx"):
         source = ui_source(relative)
         assert "sync_state === 'indexing'" not in source
-        assert "status_line === 'syncing'" in source
+        assert "status_line === 'syncing'" not in source
+        assert "source.syncing === true" in source
+
+
+def test_sources_table_chip_shows_the_status_line_and_the_running_flag():
+    page = ui_source("pages/SourcesPage.jsx")
+    for line, label, tone in (("ok", "OK", "green"), ("needs_sync", "Needs sync", "orange"), ("error", "Error", "red")):
+        assert f"{line}: {{ label: '{label}', tone: '{tone}' }}" in page
+    assert 'isSyncing(source) && <StatusChip status="syncing" />' in page
+    assert "<SourceStatus source={source} />" in page and "chipStatus" not in page
+    assert "export function ToneChip" in ui_source("components/StatusChip.jsx")
+    detail = ui_source("components/SourceDetail.jsx")
+    assert "syncing: 'Syncing now.'" not in detail and "indexing ? SYNCING_LINE" in detail
+
+
+def test_add_and_edit_forms_have_a_labelled_category_column_field():
+    add = ui_source("components/AddSourceCard.jsx")
+    edit = ui_source("components/SourceDetail.jsx")
+    assert re.search(r'<Field id="s-category" label="Category column \(optional\)">\s*<TextField id="s-category"', add)
+    assert re.search(r'<Field id="d-category" label="Category column \(optional\)">\s*<TextField id="d-category"', edit)
+    assert "for example _Category" in add and "for example _Category" in edit
+    assert "category_field: sp.category_field.trim()" in add and "category_field: (settings.category_field || '').trim()" in edit
+
+
+def test_add_form_offers_file_types_with_pdf_and_word_checked():
+    add = ui_source("components/AddSourceCard.jsx")
+    types = ui_source("lib/sourceFileTypes.js")
+    field = ui_source("components/FileTypesField.jsx")
+    assert "DEFAULT_FILE_TYPES = ['.pdf', '.docx']" in types and "useState(DEFAULT_FILE_TYPES)" in add
+    assert 'label="File types"' in field and 'label="More file types"' in field
+    assert "return fileTypes.length > 0 ? { ...next, file_types: fileTypes } : next" in add
+    assert "<FileTypesField idPrefix=\"s\"" in add
+    assert "All file types" in field
+
+
+def test_edit_form_with_no_stored_file_types_checks_no_box_and_sends_none_untouched():
+    edit = ui_source("components/SourceDetail.jsx")
+    assert "const storedTypes = source.settings?.file_types || []" in edit and "useState(storedTypes)" in edit
+    assert "if (!sameTypes(fileTypes, storedTypes)) body.settings.file_types = fileTypes" in edit
+    assert "const body = { name: name.trim(), role, enabled }" in edit
+
+
+def test_ui_file_type_lists_match_the_backend_lists():
+    types = ui_source("lib/sourceFileTypes.js")
+
+    def listed(name):
+        block = re.search(rf"export const {name} = \[(.*?)\]", types, re.DOTALL)
+        return tuple(re.findall(r"'(\.[a-z]+)'", block.group(1)))
+
+    assert listed("DOCUMENT_TYPES") == service.SHAREPOINT_DOCUMENT_TYPES
+    assert listed("MORE_TYPES") == service.SHAREPOINT_MORE_TYPES
+
+
+def test_add_form_shows_the_visibility_warning():
+    add = ui_source("components/AddSourceCard.jsx")
+    assert re.search(r'<Alert severity="info"[^>]*>Content you index will be visible to all project members\.</Alert>', add)
+    assert add.index("will be visible to all project members") < add.index('<Field id="s-name"')
+
+
+def test_detail_shows_the_toolkit_index_time():
+    detail = ui_source("components/SourceDetail.jsx")
+    assert re.search(r"source\.type === 'other_toolkit' && \(\s*<Typography[^>]*>\s*Last index of the toolkit:", detail)
+    assert "source.toolkit_indexed_at ? formatDate(source.toolkit_indexed_at) : 'unknown'" in detail
+
+
+def test_api_delete_keeps_the_main_format():
+    assert "export const apiDelete = (path, options) => request(path, { ...options, method: 'DELETE' })" in ui_source("lib/api.js")
 
 
 def test_file_upload_is_only_for_uploaded_files_sources():

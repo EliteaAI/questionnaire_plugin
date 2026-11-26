@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Alert, Box, Button, FormControl, FormControlLabel, FormLabel, MenuItem, Paper, Radio, RadioGroup, TextField, Typography } from '@mui/material'
 import Field from './Field.jsx'
+import FileTypesField from './FileTypesField.jsx'
 import ToolkitIndexFields from './ToolkitIndexFields.jsx'
 import { apiGet, apiPost } from '../lib/api.js'
+import { DEFAULT_FILE_TYPES } from '../lib/sourceFileTypes.js'
 
 const TYPE_OPTIONS = [
   { value: 'uploaded_files', label: 'Uploaded files' },
@@ -15,7 +17,8 @@ export default function AddSourceCard({ onCreated, onCancel }) {
   const [name, setName] = useState('')
   const [type, setType] = useState('uploaded_files')
   const [role, setRole] = useState('primary')
-  const [sp, setSp] = useState({ site_url: '', path: '', library: '', credential: '' })
+  const [sp, setSp] = useState({ site_url: '', path: '', library: '', category_field: '', credential: '' })
+  const [fileTypes, setFileTypes] = useState(DEFAULT_FILE_TYPES)
   const [toolkitId, setToolkitId] = useState('')
   const [indexName, setIndexName] = useState('')
   const [credentials, setCredentials] = useState([])
@@ -37,7 +40,10 @@ export default function AddSourceCard({ onCreated, onCancel }) {
   }
 
   function settings() {
-    if (type === 'sharepoint') return { ...sp, site_url: sp.site_url.trim() }
+    if (type === 'sharepoint') {
+      const next = { ...sp, site_url: sp.site_url.trim(), category_field: sp.category_field.trim() }
+      return fileTypes.length > 0 ? { ...next, file_types: fileTypes } : next
+    }
     if (type === 'other_toolkit') return { toolkit_id: Number(toolkitId), index_name: indexName }
     return {}
   }
@@ -65,6 +71,7 @@ export default function AddSourceCard({ onCreated, onCancel }) {
   return (
     <Paper component="form" variant="outlined" onSubmit={create} sx={{ p: 3, mb: 2.5, maxWidth: 560 }}>
       <Typography component="h2" variant="h2" sx={{ mb: 2 }}>Add source</Typography>
+      <Alert severity="info" variant="outlined" sx={{ mb: 2 }}>Content you index will be visible to all project members.</Alert>
       {error && <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>{error}</Alert>}
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
         <Field id="s-name" label="Name">
@@ -91,9 +98,14 @@ export default function AddSourceCard({ onCreated, onCancel }) {
             <Field id="s-library" label="Library (optional)">
               <TextField id="s-library" size="small" fullWidth value={sp.library} onChange={setSharepoint('library')} />
             </Field>
+            <Field id="s-category" label="Category column (optional)">
+              <TextField id="s-category" size="small" fullWidth value={sp.category_field} onChange={setSharepoint('category_field')}
+                helperText="A column of the library, for example _Category. It needs the library name." />
+            </Field>
             <Field id="s-path" label="Folder (optional)">
               <TextField id="s-path" size="small" fullWidth value={sp.path} onChange={setSharepoint('path')} />
             </Field>
+            <FileTypesField idPrefix="s" value={fileTypes} onChange={setFileTypes} />
           </>
         )}
         {type === 'other_toolkit' && (

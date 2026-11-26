@@ -4,17 +4,19 @@ import {
 } from '@mui/material'
 import DropZone from './DropZone.jsx'
 import Field from './Field.jsx'
+import FileTypesField from './FileTypesField.jsx'
 import ToolkitIndexFields from './ToolkitIndexFields.jsx'
 import { apiGet, apiPatch, apiPost, uploadToPlatform } from '../lib/api.js'
 import { formatDate, formatLabel, formatSize } from '../lib/format.js'
+import { sameTypes } from '../lib/sourceFileTypes.js'
 
 const ACCEPT = '.pdf,.docx,.txt,.md,.xlsx,.csv,.pptx,.json'
 const HISTORY_ROWS = 10
 const CATALOG_PAGE = 50
 const SEARCH_DELAY_MS = 300
 const sr = { position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }
+const SYNCING_LINE = 'Syncing now.'
 const STATUS_LINES = {
-  syncing: 'Syncing now.',
   error: 'The last sync failed.',
   ok: 'Synced.',
   needs_sync: 'Not synced yet, or the settings changed. Sync now to index the source.',
@@ -31,13 +33,16 @@ function SourceSettings({ source, onSaved }) {
   const [enabled, setEnabled] = useState(source.enabled !== false)
   const [settings, setSettings] = useState(source.settings || {})
   const [toolkit, setToolkit] = useState({ toolkitId: source.settings?.toolkit_id ?? '', indexName: source.settings?.index_name || '' })
+  // A source with no stored file types indexes every type, so no box is checked until the user picks.
+  const storedTypes = source.settings?.file_types || []
+  const [fileTypes, setFileTypes] = useState(storedTypes)
   const [credential, setCredential] = useState(source.credential?.elitea_title || '')
   const [credentials, setCredentials] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const sharepoint = source.type === 'sharepoint'
   const otherToolkit = source.type === 'other_toolkit'
-  const running = source.status_line === 'syncing'
+  const running = source.syncing === true
   const toolkitChanged = otherToolkit && (toolkit.toolkitId !== source.settings?.toolkit_id || toolkit.indexName !== source.settings?.index_name)
 
   useEffect(() => {
@@ -54,7 +59,14 @@ function SourceSettings({ source, onSaved }) {
     setBusy(true)
     setError(null)
     const body = { name: name.trim(), role, enabled }
-    if (sharepoint) body.settings = { site_url: settings.site_url, path: settings.path, library: settings.library, credential }
+    if (sharepoint) {
+      body.settings = {
+        site_url: settings.site_url, path: settings.path, library: settings.library,
+        category_field: (settings.category_field || '').trim(), credential,
+      }
+      // Untouched boxes send nothing, so an old source keeps indexing every file type.
+      if (!sameTypes(fileTypes, storedTypes)) body.settings.file_types = fileTypes
+    }
     // Sent only when changed, so a toolkit removed in ELITEA does not block a rename.
     if (toolkitChanged) body.settings = { toolkit_id: Number(toolkit.toolkitId), index_name: toolkit.indexName }
     try {
@@ -94,9 +106,14 @@ function SourceSettings({ source, onSaved }) {
           <Field id="d-library" label="Library (optional)">
             <TextField id="d-library" size="small" fullWidth value={settings.library || ''} onChange={setting('library')} />
           </Field>
+          <Field id="d-category" label="Category column (optional)">
+            <TextField id="d-category" size="small" fullWidth value={settings.category_field || ''} onChange={setting('category_field')}
+              helperText="A column of the library, for example _Category. It needs the library name." />
+          </Field>
           <Field id="d-path" label="Folder (optional)">
             <TextField id="d-path" size="small" fullWidth value={settings.path || ''} onChange={setting('path')} />
           </Field>
+          <FileTypesField idPrefix="d" value={fileTypes} onChange={setFileTypes} />
         </>
       )}
       {running && <Typography color="text.secondary">Settings can change when the sync ends.</Typography>}
@@ -180,7 +197,7 @@ export default function SourceDetail({ source, canEdit, onSync, onChanged, onClo
   const [uploading, setUploading] = useState(null)
   const [uploadError, setUploadError] = useState(null)
   const [uploaded, setUploaded] = useState(false)
-  const indexing = source.status_line === 'syncing'
+  const indexing = source.syncing === true
   const uploadsFiles = source.type === 'uploaded_files'
   // Reload files and history whenever the polled list row changes.
   const refreshKey = `${source.status}|${source.sync_state}|${source.last_sync_at}|${source.item_count}`
@@ -241,9 +258,14 @@ export default function SourceDetail({ source, canEdit, onSync, onChanged, onClo
           <Button variant="outlined" onClick={onClose}>Close</Button>
         </Box>
       </Box>
-      <Typography color="text.secondary" aria-live="polite" sx={{ mt: 1 }}>{STATUS_LINES[source.status_line] || ''}</Typography>
-      {source.status === 'error' && source.error && (
-        <Alert severity="error" variant="outlined" sx={{ mt: 2 }}>{source.error}</Alert>
+      <Typography color="text.secondary" aria-live="polite" sx={{ mt: 1 }}>{indexing ? SYNCING_LINE : STATUS_LINES[source.status_line] || ''}</Typography>
+      {source.type === 'other_toolkit' && (
+        <Typography color="text.secondary" sx={{ mt: 0.5 }}>
+          Last index of the toolkit: {source.toolkit_indexed_at ? formatDate(source.toolkit_indexed_at) : 'unknown'}
+        </Typography>
+      )}
+      {source.error && (
+        <Alert severity={source.status === 'error' ? 'error' : 'warning'} variant="outlined" sx={{ mt: 2 }}>{source.error}</Alert>
       )}
       {loadError && <Alert severity="error" variant="outlined" sx={{ mt: 2 }}>{loadError}</Alert>}
       {canEdit && (
