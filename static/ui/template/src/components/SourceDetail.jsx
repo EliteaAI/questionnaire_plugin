@@ -16,6 +16,7 @@ const CATALOG_PAGE = 50
 const SEARCH_DELAY_MS = 300
 const sr = { position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }
 const SYNCING_LINE = 'Syncing now.'
+const PARTIAL_LINE = 'Partly indexed.'
 const STATUS_LINES = {
   error: 'The last sync failed.',
   ok: 'Synced.',
@@ -262,7 +263,7 @@ export default function SourceDetail({ source, canEdit, onSync, onChanged, onClo
           <Button variant="outlined" onClick={onClose}>Close</Button>
         </Box>
       </Box>
-      <Typography color="text.secondary" aria-live="polite" sx={{ mt: 1 }}>{indexing ? SYNCING_LINE : STATUS_LINES[source.status_line] || ''}</Typography>
+      <Typography color="text.secondary" aria-live="polite" sx={{ mt: 1 }}>{indexing ? SYNCING_LINE : source.status === 'partial' ? PARTIAL_LINE : STATUS_LINES[source.status_line] || ''}</Typography>
       {source.type === 'other_toolkit' && (
         <Typography color="text.secondary" sx={{ mt: 0.5 }}>
           Last index of the toolkit: {source.toolkit_indexed_at ? formatDate(source.toolkit_indexed_at) : 'unknown'}

@@ -67,6 +67,15 @@ def test_catalog_search_clears_a_chosen_category_the_source_no_longer_has():
                      r"\{ setCategory\(''\); setPage\(0\) \}", source, re.DOTALL)
 
 
+def test_detail_notes_a_partly_indexed_source_beside_its_ok_status():
+    source = ui_source("components/SourceDetail.jsx")
+    assert "const PARTIAL_LINE = 'Partly indexed.'" in source
+    assert re.search(r"indexing \? SYNCING_LINE : source\.status === 'partial' \? PARTIAL_LINE : STATUS_LINES", source)
+    body = service.source_to_dict(service.Source(id=1, type="sharepoint", name="n", role="primary", enabled=True,
+                                                 status="partial", error=service.CAPPED_MESSAGE))
+    assert (body["status"], body["status_line"], body["error"]) == ("partial", "ok", service.CAPPED_MESSAGE)
+
+
 def test_running_sync_is_read_from_the_syncing_flag_so_a_dead_sync_unlocks_the_page():
     for relative in ("pages/SourcesPage.jsx", "components/SourceDetail.jsx"):
         source = ui_source(relative)
