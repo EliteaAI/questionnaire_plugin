@@ -839,7 +839,7 @@ def _index_updated_at(meta: IndexMeta) -> str | None:
     """The time of the last index run as ISO text; None when the platform gave none."""
     updated = _updated_on(meta)
     try:
-        return dt.datetime.fromtimestamp(updated, dt.timezone.utc).isoformat() if updated is not None else None
+        return dt.datetime.fromtimestamp(updated, dt.UTC).isoformat() if updated is not None else None
     except (OverflowError, OSError, ValueError):
         return None
 

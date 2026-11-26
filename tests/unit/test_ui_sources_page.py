@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 
 import pytest
-
 from plugins.questionnaire_plugin.core.sources import service
 
 SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
