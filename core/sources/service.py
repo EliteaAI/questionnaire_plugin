@@ -621,7 +621,10 @@ class SourceService:
         except PlatformError as exc:
             if _is_transient(exc):
                 return SyncOutcome(sync.id, "running", sync.decision or "", 0, "waiting for the index")
-            return self._claim_and_fail(session, project_id, source, sync, f"{exc.kind}: {exc.detail}", waiting)
+            # The source row and the sync report reach every project member: the platform text stays in the log.
+            log.warning("index status check failed: %s: %s", exc.kind, exc.detail)
+            return self._claim_and_fail(session, project_id, source, sync,
+                                        f"the platform refused the index status check ({exc.kind})", waiting)
         if not meta.is_terminal:
             if meta.state == "not_found" and (utcnow() - as_utc(sync.started_at)) > dt.timedelta(minutes=10):
                 return self._claim_and_fail(session, project_id, source, sync,
@@ -635,7 +638,8 @@ class SourceService:
         if not _claim_running(session, sync):
             return waiting
         if meta.state in ("failed", "cancelled"):
-            return self._fail(session, project_id, source, sync, f"index {meta.state}: {_report_text(meta)}")
+            log.warning("index %s for source %s: %r", meta.state, source.id, _report_text(meta))
+            return self._fail(session, project_id, source, sync, f"index {meta.state}")
         return self.finish_sync(session, project_id, source, sync, meta)
 
     def _meta_or_none(self, project_id: int, source: Source) -> IndexMeta | None:

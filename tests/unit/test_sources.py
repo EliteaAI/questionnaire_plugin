@@ -125,9 +125,52 @@ def test_failed_index_is_a_typed_error_not_silence(session_factory):
         service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
         service.start_sync(s, P, src, trigger="manual")
         out = service.refresh_sync(s, P, src)
-        assert out.status == "failed" and "loader crashed" in out.message
-        assert src.sync_state == "error" and src.status == "error" and "loader crashed" in src.error
+        assert out.status == "failed" and out.message == "index failed"
+        assert src.sync_state == "error" and src.status == "error" and src.error == "index failed"
         assert s.query(SourceSync).one().status == "failed"
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+def test_failed_index_keeps_the_indexer_text_out_of_the_stored_error(session_factory, caplog, state):
+    from plugins.questionnaire_plugin.core.sources.service import source_to_dict
+    secret_text = "loader crashed at https://tenant.example/sites/hr token=abc123"
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state=state, report={"error": secret_text})]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual")
+        with caplog.at_level("WARNING"):
+            out = service.refresh_sync(s, P, src)
+        s.commit()
+        sync = s.query(SourceSync).one()
+        stored = [out.message, src.error, repr(sync.report), repr(source_to_dict(src))]
+        assert all(secret_text not in text and "abc123" not in text for text in stored), stored
+        assert src.error == f"index {state}" and sync.report["error"] == f"index {state}"
+    assert "abc123" in caplog.text    # the detail is kept in the log
+
+
+def test_status_check_refusal_keeps_the_platform_text_out_of_the_stored_error(session_factory, caplog):
+    fake = FakePlatformClient(index_states={1: ["in_progress"]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+    fake.fail_with = PlatformError("internal host db-7.cluster token=abc123", status=400, kind="bad_request")
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        with caplog.at_level("WARNING"):
+            out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        src = s.get(Source, sid)
+        sync = s.query(SourceSync).one()
+        assert out.status == "failed" and sync.status == "failed"
+        for text in (out.message, src.error, repr(sync.report)):
+            assert "abc123" not in text and "db-7" not in text, text
+        assert src.error == "the platform refused the index status check (bad_request)"
+    assert "abc123" in caplog.text
 
 
 def test_index_data_refusal_raises(session_factory):
