@@ -44,6 +44,16 @@ def _error(status: int, message: str):
     return response
 
 
+def add_language_changed_at(session, project_id: int, run_id: int, body: dict) -> None:
+    """Put the time of the newest user language change of the run into the run body; no key when the user never changed it."""
+    event = session.execute(
+        scoped_select(RunEvent, project_id, RunEvent.run_id == run_id, RunEvent.stage == "language")
+        .order_by(RunEvent.ts.desc(), RunEvent.id.desc()).limit(1)
+    ).scalars().first()
+    if event is not None:
+        body["language_changed_at"] = event.ts.isoformat()
+
+
 class Route:
     # ------------------------------------------------------------------ identity
 
@@ -119,7 +129,8 @@ class Route:
                                       .order_by(RunExport.id.desc())).scalars().all()
             from ..core.export.service import export_to_dict
             body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
-                               queue_position=queue_position(session, run, utcnow()))
+                               queue_position=queue_position(session, run, utcnow()), with_skipped=True)
+            add_language_changed_at(session, actor.project_id, run.id, body)
             body["events"] = [
                 {"ts": e.ts.isoformat(), "level": e.level, "stage": e.stage, "message": e.message, "data": e.data}
                 for e in reversed(events)

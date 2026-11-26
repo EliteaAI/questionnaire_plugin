@@ -43,3 +43,31 @@ def test_not_a_zip_and_too_many_parts():
     with pytest.raises(UnsafeWorkbook, match="parts"):
         check_xlsx_archive(buf.getvalue(), max_entries=3)
     check_xlsx_archive(buf.getvalue())                      # within the defaults
+
+
+def test_word_archive_over_the_limit_is_refused_with_a_word_message():
+    crafted = _inflated_archive()
+    with pytest.raises(UnsafeWorkbook, match="Word document is larger than .* when unpacked") as caught:
+        check_xlsx_archive(crafted, kind="docx")
+    assert "workbook" not in str(caught.value)
+
+
+def test_word_archive_not_a_zip_and_too_many_parts():
+    with pytest.raises(UnsafeWorkbook, match=r"not a readable \.docx Word document"):
+        check_xlsx_archive(b"not a document", kind="docx")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for i in range(5):
+            zf.writestr(f"p{i}.xml", "<x/>")
+    with pytest.raises(UnsafeWorkbook, match="Word document has too many parts"):
+        check_xlsx_archive(buf.getvalue(), kind="docx", max_entries=3)
+    check_xlsx_archive(buf.getvalue(), kind="docx")         # within the defaults
+
+
+def test_default_kind_keeps_the_workbook_messages():
+    with pytest.raises(UnsafeWorkbook) as caught:
+        check_xlsx_archive(b"not a workbook")
+    assert str(caught.value) == "not a readable .xlsx workbook"
+    with pytest.raises(UnsafeWorkbook) as caught:
+        check_xlsx_archive(_inflated_archive())
+    assert str(caught.value) == "workbook is larger than 200 MB when unpacked"

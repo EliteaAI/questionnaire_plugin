@@ -20,8 +20,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..platform.errors import PlatformError, PlatformTimeout
 from ..platform.llm import LlmJsonError, LlmResult
-from .xlsx import RowBlock, SheetBlocks, render_window, windows
+from .docx import TEXT_PART, is_number_label
+from .xlsx import RowBlock, SheetBlocks, render_window, skipped_entry, windows
 
+MAX_SKIPPED = 200               # lean: entries kept in run.progress; move to a table when users need the full list
+MAX_GROUP_CHARS = 255           # the width of run_question.group_name
 DEFAULT_WINDOW_ROWS = 60
 DEFAULT_OVERLAP_ROWS = 10
 LANGUAGE_SAMPLE = 30
@@ -73,11 +76,12 @@ class ExtractionStats:
     tokens_in: int = 0
     tokens_out: int = 0
     rows_seen: int = 0
-    rows_skipped: int = 0
     non_questions: int = 0
     schema_failures: int = 0
     window_retries: int = 0
     window_splits: int = 0
+    skipped: list[dict[str, Any]] = field(default_factory=list)      # at most MAX_SKIPPED entries
+    skipped_total: int = 0                                           # every skipped row, listed or not
     language: str | None = None
     language_votes: dict[str, int] = field(default_factory=dict)
 
@@ -98,7 +102,23 @@ def parse_extraction(payload: Any, blocks_by_row: dict[int, RowBlock]) -> list[E
     return [r for r in answer.questions if r.row in blocks_by_row]
 
 
-def extraction_messages(prompt: str, rendered: str, file_name: str, sheet: str) -> list[dict[str, str]]:
+def extraction_messages(prompt: str, rendered: str, file_name: str, sheet: str,
+                        kind: str = "sheet") -> list[dict[str, str]]:
+    if kind == "document":
+        system = (
+            prompt.strip() + "\n\n"
+            "Input format: each line is one paragraph or one table row of a Word document as "
+            "`[Part!line] col=value | col=value`, preceded by the heading in force for that line. Column A holds "
+            "the number Word shows for the line, when there is one; column B holds the text. Output format: a JSON "
+            "object {\"questions\": [...]} where every item has exactly these keys: row (the integer line number), "
+            "client_number (column A unchanged when the line has one, else null), text (the question or requirement "
+            "text, verbatim), group (the heading in force, or the part name), file_context (the heading or "
+            "requirement paragraph that frames the question, shortened to at most 300 characters, or null), "
+            "is_question (false for headings, instructions, table headers or filler), confidence (0 to 1). Return "
+            "lines that are not questions only if you are unsure; leave out obvious headers."
+        )
+        user = f"File: {file_name}\nPart: {sheet}\n\n{rendered}"
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
     system = (
         prompt.strip() + "\n\n"
         "Input format: each line is one spreadsheet row as `[Sheet!row] col=value | col=value`, preceded by the "
@@ -125,7 +145,6 @@ def extract_sheet(
     stats = stats if stats is not None else ExtractionStats()
     merged: dict[int, ExtractedRecord] = {}
     stats.rows_seen += len(sheet.blocks)
-    stats.rows_skipped += sheet.skipped_rows
     all_windows = list(windows(sheet.blocks, window_rows, overlap_rows))
     stats.windows += len(all_windows)
 
@@ -146,22 +165,52 @@ def extract_sheet(
             merged[record.row] = record
     out: list[ExtractedQuestion] = []
     blocks_by_row = {b.row: b for b in sheet.blocks}
+    document = sheet.kind == "document"
     for row in sorted(merged):
         record = merged[row]
         if not record.is_question or not record.text.strip():
             stats.non_questions += 1
             continue
         block = blocks_by_row.get(row)
+        group = (record.group or sheet.sheet).strip() or sheet.sheet
+        number = (record.client_number or "").strip()[:64] or None
+        if document and block is not None:
+            group = (block.heading or sheet.sheet)[:MAX_GROUP_CHARS]
+            number = _word_number(block, sheet) or number
         out.append(ExtractedQuestion(
-            client_number=(record.client_number or "").strip()[:64] or None,
+            client_number=number,
             number_generated=False,
             text=record.text.strip()[:MAX_QUESTION_CHARS],
-            group=(record.group or sheet.sheet).strip() or sheet.sheet,
+            group=group,
             file_context=(record.file_context or (block.heading if block else "") or "").strip()[:1000] or None,
             location={"file": file_name, "sheet": sheet.sheet, "row": row},
             confidence=float(record.confidence),
         ))
+    asked = {q.location["row"] for q in out}
+    left_out = [skipped_entry(b.row, " | ".join(b.cells.values()), "not_a_question")
+                for b in sheet.blocks if b.row not in asked]
+    add_skipped(stats, file_name, sheet, sorted([*sheet.skipped, *left_out], key=lambda e: e["row"]))
     return out
+
+
+def add_skipped(stats: ExtractionStats, file_name: str, sheet: SheetBlocks, entries: list[dict[str, Any]]) -> None:
+    """Count the rows a sheet or Word part did not turn into questions and keep the first
+    ``MAX_SKIPPED`` of them (the loader's heading rows are ``sheet.skipped``, the rest come from the model)."""
+    stats.skipped_total += len(entries)
+    room = max(0, MAX_SKIPPED - len(stats.skipped))
+    stats.skipped.extend(
+        {"location": {"file": file_name, "sheet": sheet.sheet, "row": e["row"]}, "text": e["text"], "reason": e["reason"]}
+        for e in entries[:room])
+
+
+def _word_number(block: RowBlock, sheet: SheetBlocks) -> str | None:
+    """The number the loader put in column A of a Word line, which wins over the model's value.
+    A table cell is a number only when it looks like one (``4.1``, ``T-2``, ``(a)``); any other text there is left
+    to the model and ``harmonise_number_column``. In the part ``Text`` column A is always a number."""
+    value = block.cells.get("A", "")
+    if not value or (sheet.sheet != TEXT_PART and not is_number_label(value)):
+        return None
+    return value[:64]
 
 
 def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats) -> list[ExtractedRecord]:
@@ -192,7 +241,7 @@ def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats)
 
 
 def _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, stats) -> list[ExtractedRecord]:
-    messages = extraction_messages(prompt, render_window(window, sheet.header), file_name, sheet.sheet)
+    messages = extraction_messages(prompt, render_window(window, sheet.header), file_name, sheet.sheet, sheet.kind)
     attempt = 0
     while True:
         payload, result = llm.complete_json(messages, model=model, max_tokens=MAX_EXTRACTION_OUTPUT_TOKENS)
@@ -315,7 +364,7 @@ def mark_exact_duplicates(questions: list[ExtractedQuestion]) -> int:
     return count
 
 
-_LANG_RE = re.compile(r"^[a-z]{2,3}$")
+LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 
 
 def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
@@ -337,7 +386,7 @@ def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
     votes = (payload or {}).get("votes") if isinstance(payload, dict) else None
     if stats is not None and isinstance(votes, dict):
         stats.language_votes = {str(k): int(v) for k, v in votes.items() if isinstance(v, (int, float))}
-    if not _LANG_RE.match(code):
+    if not LANG_CODE_RE.match(code):
         return None
     if stats is not None:
         stats.language = code

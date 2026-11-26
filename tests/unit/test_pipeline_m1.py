@@ -9,17 +9,19 @@ from plugins.questionnaire_plugin.core.pipeline.stages import LeaseHandle, RunCo
 from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformUnavailable
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
-from plugins.questionnaire_plugin.tests.fakes import sample_questionnaire_workbook, services
+from plugins.questionnaire_plugin.tests.fakes import (
+    SAMPLE_DOCUMENT_QUESTIONS, sample_questionnaire_document, sample_questionnaire_workbook, services,
+)
 
 P = 1
 
 
-def _run(sf, srv, xlsx, **kw):
+def _run(sf, srv, xlsx, name="questionnaire.xlsx", **kw):
     with sf() as s:
         src = Source(project_id=P, name="Lib", type="uploaded_files", scope={}, status="new")
         s.add(src); s.flush()
         run = Run(project_id=P, name="Sample", status=lifecycle.QUEUED, source_ids=[src.id],
-                  files=[{"name": "questionnaire.xlsx", "size": len(xlsx), "key": "runs/1/input/questionnaire.xlsx"}],
+                  files=[{"name": name, "size": len(xlsx), "key": f"runs/1/input/{name}"}],
                   worker_credential=b"fake", **kw)
         s.add(run); s.commit()
         srv.platform.upload_artifact(P, "questionnaire-1-src-%d" % src.id, "Handbook.pdf", b"%PDF")
@@ -330,3 +332,117 @@ def test_extraction_window_does_not_retry_a_budget_refusal(monkeypatch, parallel
     with pytest.raises(BudgetExceeded):
         Q.extract_sheet(llm, "p", "f.xlsx", _window_sheet(), window_rows=60, overlap_rows=0, parallel=parallel)
     assert len(llm.calls) == 1
+
+
+def _extract_document(session_factory, document, **kw):
+    """Run sync and extraction over a Word file; returns the extraction progress and the stored questions."""
+    srv = services(docx=document, **kw)
+    run_id, _ = _run(session_factory, srv, document, name="questionnaire.docx")
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    with session_factory() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        return s.get(Run, run_id).progress["extraction"], [(q.client_number, q.text_original, q.group) for q in rows]
+
+
+def _skipped(progress):
+    return [(e["location"]["sheet"], e["location"]["row"], e["reason"]) for e in progress["skipped"]]
+
+
+def test_word_run_ends_with_the_approved_numbers_and_the_skipped_list(session_factory):
+    document = sample_questionnaire_document()
+    srv = services(docx=document)
+    run_id, _ = _run(session_factory, srv, document, name="questionnaire.docx")
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        questions = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        assert [(q.client_number, q.text_original) for q in questions] == SAMPLE_DOCUMENT_QUESTIONS
+        assert run.progress["total"] == 8 and run.progress["answered"] == 8
+        assert run.progress["extraction"]["skipped_total"] == 7 and len(run.progress["extraction"]["skipped"]) == 7
+
+
+def test_word_run_lists_headings_instructions_and_the_table_header_as_skipped(session_factory):
+    progress, rows = _extract_document(session_factory, sample_questionnaire_document())
+    assert _skipped(progress) == [
+        ("Text", 1, "heading"), ("Text", 2, "heading"), ("Text", 3, "not_a_question"), ("Text", 4, "heading"),
+        ("Text", 8, "heading"), ("Text", 12, "not_a_question"), ("Table 1", 1, "not_a_question")]
+    by_row = {(e["location"]["sheet"], e["location"]["row"]): e for e in progress["skipped"]}
+    assert by_row[("Text", 3)]["text"] == "Answer every question and name the evidence you used."
+    assert by_row[("Table 1", 1)]["text"] == "No. | Question" and by_row[("Text", 1)]["location"]["file"] == "questionnaire.docx"
+    assert len(rows) == 8 and all(text not in ("No. | Question", "Instructions") for _, text, _ in rows)
+
+
+def test_excel_run_lists_heading_rows_and_rows_the_model_left_out(session_factory):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2, sheets=("Vendor",))
+    srv = services(xlsx=xlsx)
+    run_id, _ = _run(session_factory, srv, xlsx)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    with session_factory() as s:
+        extraction = s.get(Run, run_id).progress["extraction"]
+    assert _skipped(extraction) == [("Vendor", 1, "not_a_question"), ("Vendor", 2, "heading"), ("Vendor", 3, "heading")]
+    assert extraction["skipped"][1]["text"] == "1. Vendor section" and extraction["skipped_total"] == 3
+
+
+class _SilentLlm:
+    def complete_json(self, messages, model=None, max_tokens=0):
+        from plugins.questionnaire_plugin.core.platform.llm import LlmResult
+        return {"questions": []}, LlmResult("{}", "m", 1, 1, 1, {})
+
+
+def test_skipped_list_stops_at_the_cap_and_cuts_the_text():
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    sheet = SheetBlocks("S", [RowBlock("S", r, {"E": "x" * 300}) for r in range(2, 262)])
+    stats = Q.ExtractionStats()
+    assert Q.extract_sheet(_SilentLlm(), "p", "f.xlsx", sheet, window_rows=60, overlap_rows=0, stats=stats) == []
+    assert stats.skipped_total == 260 and len(stats.skipped) == Q.MAX_SKIPPED == 200
+    assert all(e["reason"] == "not_a_question" and len(e["text"]) == 200 for e in stats.skipped)
+
+
+def test_word_part_with_only_headings_keeps_its_skipped_entries(session_factory):
+    import io
+    from docx import Document
+    doc = Document()
+    doc.add_paragraph("Only headings", style="Heading 1")
+    doc.add_paragraph("Another", style="Heading 1")
+    table = doc.add_table(rows=2, cols=2)
+    table.rows[0].cells[0].text, table.rows[0].cells[1].text = "No.", "Question"
+    table.rows[1].cells[0].text, table.rows[1].cells[1].text = "T-1", "Is it reviewed?"
+    buf = io.BytesIO()
+    doc.save(buf)
+    progress, rows = _extract_document(session_factory, buf.getvalue())
+    assert _skipped(progress) == [("Text", 1, "heading"), ("Text", 2, "heading"), ("Table 1", 1, "not_a_question")]
+    assert rows == [("T-1", "Is it reviewed?", "Another")]
+
+
+def test_word_number_in_column_a_wins_over_the_model_and_the_group_is_the_heading(session_factory):
+    # the model drops the dot of a list label ("1." becomes "1"); the label of the document is kept
+    _, rows = _extract_document(session_factory, sample_questionnaire_document(),
+                                word_number_reply=lambda number: number.rstrip("."))
+    assert [(n, t) for n, t, _ in rows] == SAMPLE_DOCUMENT_QUESTIONS
+    assert rows[0][2] == "Supplier security questionnaire > Governance"
+    assert rows[-1][2] == "Supplier security questionnaire > Access control"
+
+
+def test_table_cell_with_several_words_is_not_taken_as_a_number():
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    sheet = SheetBlocks("Table 1", [RowBlock("Table 1", 2, {"A": "Do you have a policy?", "B": "yes"}),
+                                    RowBlock("Table 1", 3, {"A": "T-2", "B": "no"})], kind="document")
+    out = Q.extract_sheet(_WindowLlm(lambda n, rows: None), "p", "f.docx", sheet, window_rows=60, overlap_rows=0)
+    assert [q.client_number for q in out] == ["K002", "T-2"] and [q.group for q in out] == ["Table 1", "Table 1"]
+
+
+def test_table_cell_that_does_not_look_like_a_number_is_left_to_the_model():
+    from plugins.questionnaire_plugin.core.extraction import questions as Q
+    from plugins.questionnaire_plugin.core.extraction.xlsx import RowBlock, SheetBlocks
+    cells = ["Security", "Yes", "4.1", "(a)", "T-2"]
+    sheet = SheetBlocks("Table 1", [RowBlock("Table 1", row, {"A": value, "B": "text"})
+                                    for row, value in enumerate(cells, 2)], kind="document")
+    out = Q.extract_sheet(_WindowLlm(lambda n, rows: None), "p", "f.docx", sheet, window_rows=60, overlap_rows=0)
+    assert [q.client_number for q in out] == ["K002", "K003", "4.1", "(a)", "T-2"]
+
+
+def test_language_code_pattern_is_public_and_matches_detection_codes():
+    from plugins.questionnaire_plugin.core.extraction.questions import LANG_CODE_RE
+    assert [bool(LANG_CODE_RE.match(code)) for code in ("en", "fil", "e", "english", "e1")] == [True, True, False, False, False]

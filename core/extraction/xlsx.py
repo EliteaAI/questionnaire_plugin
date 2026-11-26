@@ -22,6 +22,7 @@ from openpyxl.utils import get_column_letter
 MAX_CELL_CHARS = 2000
 MAX_ROWS_PER_SHEET = 20000
 MAX_SHEETS = 50
+SKIPPED_TEXT_CHARS = 200
 _X000D = re.compile(r"_x000D_")
 _WS = re.compile(r"[ \t\r\f\v]+")
 
@@ -48,7 +49,13 @@ class SheetBlocks:
     sheet: str
     blocks: list[RowBlock] = field(default_factory=list)
     header: dict[str, str] = field(default_factory=dict)   # row 1 texts by column letter
-    skipped_rows: int = 0
+    kind: str = "sheet"                      # "document" for a Word part: the window prompt and the number rule differ
+    # rows the loader keeps out of the blocks: {"row", "text", "reason": "heading"}; the stage adds file and sheet
+    skipped: list[dict[str, Any]] = field(default_factory=list)
+
+
+def skipped_entry(row: int, text: str, reason: str) -> dict[str, Any]:
+    return {"row": row, "text": text[:SKIPPED_TEXT_CHARS], "reason": reason}
 
 
 def clean_text(value: Any) -> str:
@@ -120,7 +127,7 @@ def _load_one(worksheet, heading_column: int) -> SheetBlocks:
         body = {k: v for k, v in cells.items() if k != head_letter}
         if not body:
             if cells:
-                out.skipped_rows += 1
+                out.skipped.append(skipped_entry(row, cells[head_letter], "heading"))
             continue
         out.blocks.append(RowBlock(
             sheet=worksheet.title, row=row, cells=body,
