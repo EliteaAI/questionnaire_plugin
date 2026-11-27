@@ -31,7 +31,7 @@ api:
 worker:
   image:
     repository: ghcr.io/eliteaai/questionnaire-worker
-    tag: "0.1.0"
+    tag: "1.0.0"
     pullPolicy: IfNotPresent
   replicaCount: 1
   strategy: {}
