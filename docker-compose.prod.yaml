@@ -58,7 +58,7 @@ services:
 
   questionnaire_worker:
     # Prebaked worker image published to GHCR (built from Dockerfile.worker on main).
-    image: ${QUESTIONNAIRE_WORKER_IMAGE:-ghcr.io/eliteaai/questionnaire-worker:1.0.2}
+    image: ${QUESTIONNAIRE_WORKER_IMAGE:-ghcr.io/eliteaai/questionnaire-worker:1.0.3}
     user: "33:33"
     restart: unless-stopped
     logging:
