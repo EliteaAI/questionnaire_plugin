@@ -11,9 +11,8 @@
 #   Stage 1 (builder) — pip install pinned deps into /opt/questionnaire
 #   Stage 2 (runtime) — slim Python + prebaked deps + plugin code (uid 33)
 #
-# Automated CI builds:
-#   See .github/workflows/build-worker.yml (path-filtered push builds + manual
-#   workflow_dispatch semver releases).
+# Manual CI builds:
+#   See .github/workflows/build-worker.yml (workflow_dispatch).
 #
 # Build locally (from the plugin repo root, where this file lives):
 #   docker build -f Dockerfile.worker -t questionnaire-worker:local .
