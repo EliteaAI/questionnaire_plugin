@@ -123,7 +123,7 @@ jobs:
             test ! -e /app/plugins/questionnaire_plugin/static/ui
           '
           docker run --rm questionnaire-worker:ci-test python -c 'import sqlalchemy, alembic, psycopg, httpx, pydantic, cryptography, openai, anthropic, openpyxl, docx, lxml, pypdf'
-          docker run --rm questionnaire-worker:ci-test python -c 'import plugins.questionnaire_plugin.worker.main as wm, plugins.questionnaire_plugin.core.pipeline.runtime, plugins.questionnaire_plugin.core.extraction.docx, plugins.questionnaire_plugin.core.extraction.xlsx, plugins.questionnaire_plugin.core.export.xlsx; print("IMPORTS_OK:", wm.__file__)'
+          docker run --rm questionnaire-worker:ci-test python -c 'import plugins.questionnaire_plugin.worker.main as wm, plugins.questionnaire_plugin.core.pipeline.runtime, plugins.questionnaire_plugin.core.extraction.docx, plugins.questionnaire_plugin.core.extraction.xlsx, plugins.questionnaire_plugin.core.export.xlsx; from plugins.questionnaire_plugin.core.db import make_engine; assert make_engine("postgresql://u:p@localhost/db").dialect.driver == "psycopg"; assert make_engine("postgres://u:p@localhost/db").dialect.driver == "psycopg"; print("IMPORTS_OK:", wm.__file__)'
           set +e
           docker run --rm questionnaire-worker:ci-test
           rc=$?

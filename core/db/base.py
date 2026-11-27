@@ -60,9 +60,25 @@ class Timestamped:
     )
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Route bare PostgreSQL URLs to the installed ``psycopg`` (v3) driver.
+
+    SQLAlchemy defaults bare ``postgresql://`` URLs to ``psycopg2`` (not installed
+    in the worker image) and rejects legacy ``postgres://`` schemes. Explicit driver
+    schemes (e.g. ``postgresql+psycopg://``) and non-PostgreSQL URLs are unchanged.
+    """
+    if "://" not in database_url:
+        return database_url
+    scheme, rest = database_url.split("://", 1)
+    if scheme.lower() in ("postgresql", "postgres"):
+        return f"postgresql+psycopg://{rest}"
+    return database_url
+
+
 def make_engine(database_url: str, **kwargs: Any) -> Engine:
     """Engine with sane pool defaults. Production and integration tests use PostgreSQL; the SQLite
     branch serves the unit-test fixtures only (``tests/conftest.py``) and switches foreign keys on."""
+    database_url = normalize_database_url(database_url)
     options: dict[str, Any] = {"pool_pre_ping": True}
     if database_url.startswith("sqlite"):
         options["connect_args"] = {"check_same_thread": False}

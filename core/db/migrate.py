@@ -16,12 +16,15 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 
+from .base import normalize_database_url
+
 log = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
 
 def alembic_config(database_url: str) -> Config:
+    database_url = normalize_database_url(database_url)
     cfg = Config()
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
     cfg.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
@@ -36,6 +39,7 @@ def upgrade_head(database_url: str) -> None:
     """``alembic upgrade head``, serialised across API replicas: on PostgreSQL a
     session-level advisory lock is held for the whole upgrade, so two containers
     starting together never run the same migration at once."""
+    database_url = normalize_database_url(database_url)
     if not database_url.startswith("postgresql"):
         command.upgrade(alembic_config(database_url), "head")
         return
@@ -93,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     if not url:
         print("QUESTIONNAIRE_DATABASE_URL is not set", file=sys.stderr)
         return 2
+    url = normalize_database_url(url)
     cmd = argv[0] if argv else "upgrade"
     cfg = alembic_config(url)
     if cmd == "upgrade":
