@@ -6,10 +6,11 @@ import AddIcon from '@mui/icons-material/Add'
 import AddSourceCard from '../components/AddSourceCard.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import SourceDetail from '../components/SourceDetail.jsx'
-import StatusChip, { ToneChip } from '../components/StatusChip.jsx'
+import { ToneChip } from '../components/StatusChip.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatLabel } from '../lib/format.js'
 import { syncPayload } from '../lib/oauthTokens.js'
+import { isSyncStillRunning } from '../lib/syncState.js'
 
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
 const POLL_MS = 5000
@@ -25,12 +26,12 @@ const LINE_CHIPS = {
   error: { label: 'Error', tone: 'red' },
 }
 
-function SourceStatus({ source }) {
+function SourceStatus({ source, requesting }) {
   const line = LINE_CHIPS[source.status_line] || { label: 'Unknown', tone: 'neutral' }
   return (
     <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
       <ToneChip label={line.label} tone={line.tone} />
-      {isSyncing(source) && <StatusChip status="syncing" />}
+      {(requesting || isSyncing(source)) && <ToneChip label="Sync running" tone="blue" spin />}
     </Box>
   )
 }
@@ -40,6 +41,8 @@ export default function SourcesPage({ me }) {
   const [selectedId, setSelectedId] = useState(null)
   const [adding, setAdding] = useState(false)
   const [actionError, setActionError] = useState(null)
+  // Sources whose sync request is still open: the row reads "Sync running" before the list shows the flag.
+  const [posting, setPosting] = useState(() => new Set())
 
   const load = useCallback(signal => apiGet('/sources', { signal })
     .then(data => setState({ status: 'ready', items: data.items || [], error: null }))
@@ -68,11 +71,13 @@ export default function SourcesPage({ me }) {
 
   async function sync(id) {
     setActionError(null)
+    setPosting(prev => new Set(prev).add(id))
     try {
       await apiPost(`/sources/${id}/sync`, await syncPayload(state.items.find(source => source.id === id)))
     } catch (error) {
-      setActionError(error.message)
+      if (!isSyncStillRunning(error)) setActionError(error.message)
     }
+    setPosting(prev => { const next = new Set(prev); next.delete(id); return next })
     load()
   }
 
@@ -131,7 +136,7 @@ export default function SourcesPage({ me }) {
                       <TableCell>{formatLabel(source.role)}</TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(source.last_sync_at)}</TableCell>
                       <TableCell>{source.item_count ?? 0}</TableCell>
-                      <TableCell><SourceStatus source={source} /></TableCell>
+                      <TableCell><SourceStatus source={source} requesting={posting.has(source.id)} /></TableCell>
                       {me.can_edit && (
                         <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
                           {source.type === 'uploaded_files' && (
@@ -139,7 +144,7 @@ export default function SourcesPage({ me }) {
                               Upload files
                             </Button>
                           )}
-                          <Button size="small" variant="text" disabled={isSyncing(source)} onClick={event => { event.stopPropagation(); void sync(source.id) }}>
+                          <Button size="small" variant="text" disabled={isSyncing(source) || posting.has(source.id)} onClick={event => { event.stopPropagation(); void sync(source.id) }}>
                             Sync now
                           </Button>
                         </TableCell>

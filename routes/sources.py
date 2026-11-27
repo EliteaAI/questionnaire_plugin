@@ -35,8 +35,8 @@ from ..core.db.scoped import scoped_get, scoped_select
 from ..core.platform.errors import CredentialExpired, NotFound, PlatformError
 from ..core.runs.serialize import clamp_page
 from ..core.sources.service import (
-    SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, SyncRunning, bucket_name, search_catalog, source_to_dict,
-    upload_target, validate_catalog_query, validate_file_register, validate_mcp_tokens, validate_new_source,
+    SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, SyncRunning, bucket_name, is_syncing, search_catalog,
+    source_to_dict, upload_target, validate_catalog_query, validate_file_register, validate_mcp_tokens, validate_new_source,
     validate_source_patch,
 )
 from ..web.auth import current_actor
@@ -210,7 +210,7 @@ class Route:
                 return _error(404, "not found")
             if source.type != SOURCE_TYPE_UPLOADED_FILES:
                 return _error(400, "files are uploaded only to an Uploaded files source")
-            if source.sync_state == "indexing":
+            if is_syncing(source):
                 return _error(409, "a sync is running; wait for it to finish")
             service = _service(self, _platform(self))
             try:
@@ -281,7 +281,7 @@ class Route:
             source = scoped_get(session, Source, actor.project_id, source_id)
             if source is None or source.is_deleted:
                 return _error(404, "not found")
-            if source.sync_state == "indexing":
+            if is_syncing(source):
                 return _error(409, "a sync is running")
             source.is_deleted = True
             source.enabled = False

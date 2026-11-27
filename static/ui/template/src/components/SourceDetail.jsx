@@ -9,6 +9,7 @@ import ToolkitIndexFields from './ToolkitIndexFields.jsx'
 import { apiGet, apiPatch, apiPost, uploadToPlatform } from '../lib/api.js'
 import { formatDate, formatLabel, formatSize } from '../lib/format.js'
 import { sameTypes } from '../lib/sourceFileTypes.js'
+import { clampPage } from '../lib/syncState.js'
 
 const ACCEPT = '.pdf,.docx,.txt,.md,.xlsx,.csv,.pptx,.json'
 const HISTORY_ROWS = 10
@@ -150,6 +151,9 @@ function CatalogSearch({ source }) {
   }, [source.id, query, category, page, refreshKey])
 
   const last = Math.max(0, Math.ceil(result.total / CATALOG_PAGE) - 1)
+  const shown = clampPage(page, result.total, CATALOG_PAGE)
+  // A re-sync can shrink the catalog under the page the user is on; the effect then loads the last page.
+  useEffect(() => { if (page !== shown) setPage(shown) }, [page, shown])
 
   return (
     <>

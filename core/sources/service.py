@@ -93,6 +93,7 @@ MAX_SOURCE_NAME = 255
 MAX_FILE_NAME = 255
 ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx", ".txt", ".md", ".xlsx", ".csv", ".pptx", ".json"})
 SYNC_STATE_IDLE, SYNC_STATE_INDEXING, SYNC_STATE_ERROR = "idle", "indexing", "error"
+INDEX_OK_STATUSES = ("ok", "partial")   # the stored index still answers; a sync that never started leaves it alone
 DECISION_CLEAN, DECISION_ADD_ONLY, DECISION_UP_TO_DATE = "clean_reindex", "add_only", "up_to_date"
 _SAFE_FILE = re.compile(r"^[^/\\\x00-\x1f]{1,255}$")
 
@@ -202,7 +203,7 @@ def toolkit_config_for(source: Source, toolkit: dict[str, Any]) -> dict[str, Any
     }
 
 
-def _is_syncing(source: Source) -> bool:
+def is_syncing(source: Source) -> bool:
     """A sync runs only while its lock is alive; an expired lock (a dead worker) does not count."""
     return (source.sync_state == SYNC_STATE_INDEXING and source.sync_lock_until is not None
             and as_utc(source.sync_lock_until) > utcnow())
@@ -234,8 +235,9 @@ class SourceService:
     # ----------------------------------------------------------------- toolkit
 
     def _pgvector_reference(self, project_id: int) -> dict[str, Any]:
-        rows = self.platform.list_configurations(project_id, type="pgvector", include_shared=True)
-        own = [r for r in rows if r.get("project_id") == project_id] or rows
+        # A shared configuration belongs to another project: its toolkit would index into that project's database.
+        rows = self.platform.list_configurations(project_id, type="pgvector", include_shared=False)
+        own = [r for r in rows if r.get("project_id") == project_id]
         if not own:
             raise SourceError("the project has no PgVector configuration; create one in Configurations first")
         row = own[0]
@@ -299,7 +301,7 @@ class SourceService:
             # populate_existing only refreshes the row when the result is read.
             session.execute(select(Source).where(Source.id == source.id).with_for_update()
                             .execution_options(populate_existing=True)).scalar_one()
-        if _is_syncing(source):
+        if is_syncing(source):
             raise SyncRunning("a sync is already running for this source; wait for it to finish")
         settings = data.get("settings") or {}
         self._check_settings(project_id, source.type, settings, source)
@@ -414,7 +416,7 @@ class SourceService:
         if source.type == SOURCE_TYPE_SHAREPOINT:
             return self._sync_sharepoint(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
                                          mcp_tokens=mcp_tokens)
-        if _is_syncing(source):
+        if is_syncing(source):
             raise SyncRunning("a sync is already running for this source")
         self._close_stopped_syncs(session, project_id, source.id)
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
@@ -505,11 +507,12 @@ class SourceService:
             if invocation.success is False:
                 raise PlatformError(invocation.error or "index_data refused", kind="tool_failed")
         except Exception as exc:
-            self._release_failed(session, project_id, source_id, _error_text(exc))
+            self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True)
             raise
         sync.report = {**(sync.report or {}), "task_id": invocation.task_id}
         source.sync_lock_owner = f"sync:{invocation.task_id}"
         source.sync_lock_until = now + dt.timedelta(hours=6)
+        source.error = None   # the claim keeps the old error, so a failed start can leave it in place
         if clean_marked:
             # Only an accepted index start settles the marker; a failed start keeps it for the next try.
             source.scope = {k: v for k, v in (source.scope or {}).items() if k != CLEAN_NEXT_SYNC}
@@ -525,7 +528,7 @@ class SourceService:
                                  or_(Source.sync_state != SYNC_STATE_INDEXING, Source.sync_lock_until.is_(None),
                                      Source.sync_lock_until <= now))
             .values(sync_state=SYNC_STATE_INDEXING, sync_lock_owner=f"listing:{uuid.uuid4().hex}",
-                    sync_lock_until=now + LISTING_LOCK, error=None)
+                    sync_lock_until=now + LISTING_LOCK)
             .execution_options(synchronize_session=False))
         if result.rowcount != 1:
             session.rollback()
@@ -548,13 +551,23 @@ class SourceService:
             row.status, row.finished_at = "failed", now
             row.report = {**(row.report or {}), "error": STOPPED_SYNC_MESSAGE}
 
-    def _release_failed(self, session: Session, project_id: int, source_id: int, message: str) -> None:
-        """Store the error of a sync that never started and free the slot (own commit, see above)."""
+    def _release_failed(self, session: Session, project_id: int, source_id: int, message: str, *,
+                        keep_index_status: bool = False) -> None:
+        """Free the slot of a sync that never started (own commit, see above).
+
+        The error is stored on the source, except with ``keep_index_status`` for a source whose old
+        index is fine: the sync did not touch that index, so the row keeps its status and error and
+        the caller gets the message from the exception.
+        """
         session.rollback()
+        current = session.execute(select(Source.status).where(Source.id == source_id, Source.project_id == project_id)).scalar()
+        if keep_index_status and current in INDEX_OK_STATUSES:
+            values: dict[str, Any] = {"sync_state": SYNC_STATE_IDLE}
+        else:
+            values = {"sync_state": SYNC_STATE_ERROR, "status": "error", "error": message[:500]}
         session.execute(
             update(Source).where(Source.id == source_id, Source.project_id == project_id)
-            .values(sync_state=SYNC_STATE_ERROR, sync_lock_owner=None, sync_lock_until=None, status="error",
-                    error=message[:500])
+            .values(sync_lock_owner=None, sync_lock_until=None, **values)
             .execution_options(synchronize_session="fetch"))
         session.commit()
 
@@ -885,7 +898,7 @@ def source_to_dict(source: Source) -> dict[str, Any]:
         "last_sync_at": source.last_sync_at.isoformat() if source.last_sync_at else None,
         "last_sync_report": source.last_sync_report, "bucket": (source.scope or {}).get("bucket"),
         "created_at": source.created_at.isoformat() if source.created_at else None,
-        "status_line": status_line(source), "syncing": _is_syncing(source), "settings": _settings_view(source),
+        "status_line": status_line(source), "syncing": is_syncing(source), "settings": _settings_view(source),
         "toolkit_indexed_at": (source.last_sync_report or {}).get("index_updated_at"),
         "credential": ({"elitea_title": source.credential_ref, "label": source.credential_ref}
                        if source.credential_ref else None),

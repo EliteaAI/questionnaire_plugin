@@ -98,6 +98,13 @@ def test_cache_ttl_and_failure_not_cached():
     ("GET", "/backend/chat/sessions", ["editor"], True),
     ("GET", "/backend/chat", ["admin"], True),
     ("GET", "/backend/chatter", ["viewer"], True),
+    ("GET", "/backend/sources/credentials", ["viewer"], False),
+    ("GET", "/backend/sources/toolkits", ["viewer"], False),
+    ("GET", "/backend/sources/toolkits/4/indexes", ["viewer"], False),
+    ("GET", "/backend/sources/toolkits/4/indexes", ["editor"], True),
+    ("GET", "/backend/sources/credentials", ["admin"], True),
+    ("GET", "/backend/sources/4", ["viewer"], True),
+    ("GET", "/backend/sources/credentials_x", ["viewer"], True),
 ])
 def test_policy_matrix(method, path, roles, allowed):
     assert decide(method, path, RoleSet.of(roles)).allowed is allowed

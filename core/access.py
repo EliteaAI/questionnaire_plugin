@@ -14,7 +14,8 @@ READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # Server-side admin-only areas (hidden in the UI as well, but enforced here).
 ADMIN_PREFIXES = ("/backend/settings", "/backend/gold-sets", "/backend/evaluations")
 # Editor-only areas: a viewer is refused even to read them (the UI hides Chat from viewers too).
-EDITOR_PREFIXES = ("/backend/chat",)
+# The source pickers list credentials and toolkits; only a user who adds or edits a source needs them.
+EDITOR_PREFIXES = ("/backend/chat", "/backend/sources/credentials", "/backend/sources/toolkits")
 API_PREFIX = "/backend/"
 
 

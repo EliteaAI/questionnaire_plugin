@@ -208,6 +208,30 @@ def test_sharepoint_listing_failure_stores_the_error_and_frees_the_claim(session
         SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")   # the slot is free again
 
 
+def test_sign_in_failure_keeps_the_status_and_error_of_a_source_with_a_good_index(session_factory):
+    fake = _fake(tool_results={"get_files_list": ToolInvocation(success=False, requires_authorization=True)})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid, status="partial", error="the listing stopped at 5000 files; narrow the folder or library")
+    with session_factory() as s, pytest.raises(SourceError, match="sign in"):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        assert (src.status, src.sync_state, src.sync_lock_until) == ("partial", "idle", None)
+        assert src.error and "5000 files" in src.error and status_line(src) == "ok"
+    fake.tool_results["get_files_list"] = FILES
+    with session_factory() as s:
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")   # the slot is free again
+
+
+def test_a_failed_start_of_a_source_never_synced_still_stores_the_error(session_factory):
+    fake = _fake(tool_results={"get_files_list": ToolInvocation(success=False, requires_authorization=True)})
+    sid = _sharepoint(session_factory, fake)
+    with session_factory() as s, pytest.raises(SourceError):
+        SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+    with session_factory() as s:
+        assert (s.get(Source, sid).status, s.get(Source, sid).sync_state) == ("error", "error")
+
+
 def test_expired_listing_claim_does_not_block_patch_or_sync(session_factory):
     fake = _fake(tool_results={"get_files_list": FILES})
     sid = _sharepoint(session_factory, fake)
@@ -409,6 +433,42 @@ def test_credential_picker_offers_project_and_shared_rows_only():
         {"type": "sharepoint", "elitea_title": "personal", "label": "Mine", "project_id": 999, "shared": False}]
     titles = [c["elitea_title"] for c in SourceService(fake).offered_credentials(P)]
     assert titles == ["sp-cred", "shared-cred"]
+
+
+def test_toolkit_vector_store_comes_only_from_the_current_project(session_factory):
+    shared_only = FakePlatformClient(configurations=[
+        {"id": 9, "type": "pgvector", "elitea_title": "other-project-db", "label": "x", "project_id": 7, "shared": True}])
+    with session_factory() as s, pytest.raises(SourceError, match="no PgVector configuration"):
+        SourceService(shared_only).create_source(s, P, validate_new_source({"name": "Files"}))
+    mixed = FakePlatformClient(configurations=[
+        {"id": 9, "type": "pgvector", "elitea_title": "other-project-db", "label": "x", "project_id": 7, "shared": True},
+        {"id": 1, "type": "pgvector", "elitea_title": "own-db", "label": "own", "project_id": P, "shared": False}])
+    with session_factory() as s:
+        SourceService(mixed).create_source(s, P, validate_new_source({"name": "Files"}))
+        s.commit()
+    assert mixed.toolkits[1]["settings"]["pgvector_configuration"] == {"elitea_title": "own-db", "private": False}
+    assert [c[1]["include_shared"] for c in mixed.calls if c[0] == "list_configurations"] == [False]
+
+
+def test_patch_with_one_toolkit_field_checks_the_pair_against_the_stored_other_half(session_factory):
+    fake = _fake()
+    first = _own_toolkit(fake, IndexMeta(state="completed", index_name="idx"))
+    second = _own_toolkit(fake, IndexMeta(state="completed", index_name="other"))
+    sid = _other(session_factory, fake, first)
+    service = SourceService(fake)
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        with pytest.raises(SourceError, match="no index with this name"):
+            service.patch_source(P, source, {"settings": {"toolkit_id": second}})   # stored index_name "idx" is not in it
+        with pytest.raises(SourceError, match="no index with this name"):
+            service.patch_source(P, source, {"settings": {"index_name": "other"}})   # stored toolkit has no "other"
+        assert (source.toolkit_id, source.index_name) == (first, "idx")
+        service.patch_source(P, source, {"settings": {"index_name": "idx"}})
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        fake.index_states[second] = [IndexMeta(state="completed", index_name="idx")]
+        service.patch_source(P, source, {"settings": {"toolkit_id": second}})
+        assert source.toolkit_id == second and source.index_name == "idx"
 
 
 def test_a_credential_the_picker_would_not_offer_is_refused(session_factory):

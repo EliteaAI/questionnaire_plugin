@@ -88,8 +88,9 @@ def test_sources_table_chip_shows_the_status_line_and_the_running_flag():
     page = ui_source("pages/SourcesPage.jsx")
     for line, label, tone in (("ok", "OK", "green"), ("needs_sync", "Needs sync", "orange"), ("error", "Error", "red")):
         assert f"{line}: {{ label: '{label}', tone: '{tone}' }}" in page
-    assert 'isSyncing(source) && <StatusChip status="syncing" />' in page
-    assert "<SourceStatus source={source} />" in page and "chipStatus" not in page
+    assert '(requesting || isSyncing(source)) && <ToneChip label="Sync running"' in page
+    assert "<SourceStatus source={source} requesting={posting.has(source.id)} />" in page and "chipStatus" not in page
+    assert "isSyncStillRunning(error)" in page
     assert "export function ToneChip" in ui_source("components/StatusChip.jsx")
     detail = ui_source("components/SourceDetail.jsx")
     assert "syncing: 'Syncing now.'" not in detail and "indexing ? SYNCING_LINE" in detail

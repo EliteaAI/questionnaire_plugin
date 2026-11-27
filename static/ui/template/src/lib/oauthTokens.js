@@ -5,7 +5,10 @@ import { apiGet } from './api.js'
 // of one credential and send them with a SharePoint sync. They are never stored by the app.
 export const TOKENS_STORAGE_KEY = 'elitea_mcp_tokens_v1'
 
-export function tokensForCredential(configurationUuid, storage = window.sessionStorage) {
+// The platform treats a token as expired when its expiry time (ms since epoch) has passed; an entry with no expiry stays valid.
+const isExpired = (entry, now) => Boolean(entry?.expires_at) && now > Number(entry.expires_at)
+
+export function tokensForCredential(configurationUuid, storage = window.sessionStorage, now = Date.now()) {
   if (!configurationUuid) return {}
   let stored
   try {
@@ -16,7 +19,7 @@ export function tokensForCredential(configurationUuid, storage = window.sessionS
   const prefix = `${configurationUuid}:`
   const tokens = {}
   for (const [key, entry] of Object.entries(stored || {})) {
-    if (key.startsWith(prefix) && typeof entry?.access_token === 'string' && entry.access_token) {
+    if (key.startsWith(prefix) && typeof entry?.access_token === 'string' && entry.access_token && !isExpired(entry, now)) {
       tokens[key] = { access_token: entry.access_token }
     }
   }

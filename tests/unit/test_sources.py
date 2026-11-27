@@ -1,5 +1,6 @@
 """Sources service and API over the fake platform (PLAN.md §5.1 minimal, #7356/#7357)."""
 
+import datetime as dt
 import io
 
 import pytest
@@ -519,7 +520,7 @@ def test_catalog_search_treats_wildcards_as_text(app, session_factory):
 
 def test_credential_picker_lists_project_and_shared_rows_without_secrets(app):
     c = _sharepoint_client(app)
-    items = c.get("/backend/sources/credentials", headers=hdr(VIEWER)).get_json()["items"]
+    items = c.get("/backend/sources/credentials", headers=hdr(EDITOR)).get_json()["items"]
     assert [i["elitea_title"] for i in items] == ["sp-cred", "shared-cred"]
     assert [set(i) for i in items] == [{"elitea_title", "label", "shared", "configuration_uuid"},
                                        {"elitea_title", "label", "shared"}]
@@ -562,11 +563,44 @@ def test_toolkit_pickers_hide_app_toolkits_and_list_indexes(app):
     c.post("/backend/sources", json={"name": "Lib"}, headers=hdr(EDITOR))      # the app makes its own toolkit
     mine = app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
     app.platform.index_states[mine["id"]] = [IndexMeta(state="completed", indexed=4, index_name="wiki")]
-    items = c.get("/backend/sources/toolkits", headers=hdr(VIEWER)).get_json()["items"]
+    items = c.get("/backend/sources/toolkits", headers=hdr(EDITOR)).get_json()["items"]
     assert [t["name"] for t in items] == ["Wiki"]
-    indexes = c.get(f"/backend/sources/toolkits/{mine['id']}/indexes", headers=hdr(VIEWER)).get_json()["items"]
+    indexes = c.get(f"/backend/sources/toolkits/{mine['id']}/indexes", headers=hdr(EDITOR)).get_json()["items"]
     assert indexes == [{"index_name": "wiki", "state": "completed", "indexed": 4}]
-    assert c.get("/backend/sources/toolkits/999/indexes", headers=hdr(VIEWER)).status_code == 404
+    assert c.get("/backend/sources/toolkits/999/indexes", headers=hdr(EDITOR)).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["/backend/sources/credentials", "/backend/sources/toolkits", "/backend/sources/toolkits/1/indexes"])
+def test_source_pickers_refuse_a_viewer_and_serve_editor_and_admin(app, path):
+    c = app.test_client()
+    app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    assert c.get(path, headers=hdr(VIEWER)).status_code == 403
+    assert c.get(path, headers=hdr(EDITOR)).status_code == 200
+    assert c.get(path, headers=hdr(ADMIN)).status_code == 200
+    assert c.get("/backend/sources", headers=hdr(VIEWER)).status_code == 200   # the list stays readable
+
+
+def test_files_register_is_not_refused_by_an_expired_lock(app, session_factory):
+    c = app.test_client()
+    sid = c.post("/backend/sources", json={"name": "Lib"}, headers=hdr(EDITOR)).get_json()["id"]
+    app.platform.upload_artifact(P, bucket_name(P, sid), "a.pdf", b"x", "application/pdf", overwrite=True)
+    past = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", past
+        s.commit()
+    body = {"files": [{"name": "a.pdf"}]}
+    assert c.post(f"/backend/sources/{sid}/files", json=body, headers=hdr(EDITOR)).status_code == 201
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)
+        s.commit()
+    assert c.post(f"/backend/sources/{sid}/files", json=body, headers=hdr(EDITOR)).status_code == 409
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 409
+    with session_factory() as s:
+        s.get(Source, sid).sync_lock_until = past
+        s.commit()
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 200
 
 
 def test_files_cannot_be_registered_on_a_toolkit_source(app):
