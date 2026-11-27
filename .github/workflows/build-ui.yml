@@ -1,0 +1,78 @@
+name: Build Questionnaire Plugin UI
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'static/ui/template/**'
+      - '.github/workflows/build-ui.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'static/ui/template/**'
+      - '.github/workflows/build-ui.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ui-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.x'
+          cache: 'npm'
+          cache-dependency-path: static/ui/template/package-lock.json
+
+      - name: Install dependencies
+        working-directory: static/ui/template
+        run: npm ci
+
+      - name: Build UI
+        working-directory: static/ui/template
+        run: npm run build
+
+      - name: Check build output
+        working-directory: static/ui/template
+        run: |
+          if [ ! -d "../dist" ]; then
+            echo "Error: Build output directory ../dist does not exist"
+            exit 1
+          fi
+          if [ ! -f "../dist/index.html" ]; then
+            echo "Error: index.html not found in build output"
+            exit 1
+          fi
+          echo "Build successful! Output in static/ui/dist/"
+          ls -la ../dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: questionnaire-ui-dist
+          path: static/ui/dist/
+          retention-days: 7
+
+      - name: Commit and push build artifacts (main branch only)
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add -A static/ui/dist/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update UI build artifacts [skip ci]"
+            git push origin HEAD:main
+          fi

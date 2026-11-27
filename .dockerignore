@@ -4,6 +4,7 @@
 Dockerfile*
 docker-compose*
 .dockerignore
+README.md
 __pycache__
 *.pyc
 *.pyo
@@ -14,6 +15,6 @@ venv
 .env.*
 tests
 .pytest_cache
-static/ui/template/node_modules
+static/ui
 .vscode
 .idea
