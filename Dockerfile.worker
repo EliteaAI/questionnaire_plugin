@@ -22,7 +22,7 @@
 #   docker buildx build \
 #       --platform linux/amd64 \
 #       -f Dockerfile.worker \
-#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.2 \
+#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.3 \
 #       --push \
 #       .
 #
@@ -30,14 +30,14 @@
 #   docker buildx build \
 #       --platform linux/amd64,linux/arm64 \
 #       -f Dockerfile.worker \
-#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.2 \
+#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.3 \
 #       --push \
 #       .
 #
 # Run:
 #   docker run --rm -e WORKER_MODE=1 -e QUESTIONNAIRE_DATABASE_URL=... \
 #       -e PLATFORM_API_URL=... -e QUESTIONNAIRE_CREDENTIAL_KEY=... \
-#       ghcr.io/eliteaai/questionnaire-worker:1.0.2
+#       ghcr.io/eliteaai/questionnaire-worker:1.0.3
 #
 # Marker: /opt/questionnaire/.prebaked records the build timestamp and base image.
 # ================================================================

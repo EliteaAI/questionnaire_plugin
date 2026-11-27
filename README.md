@@ -62,7 +62,7 @@ Run from the root of the plugin repository (where `Dockerfile.worker` and `requi
 docker buildx build \
   --platform linux/amd64 \
   -f Dockerfile.worker \
-  -t ghcr.io/eliteaai/questionnaire-worker:1.0.2 \
+  -t ghcr.io/eliteaai/questionnaire-worker:1.0.3 \
   --push \
   .
 ```
@@ -73,7 +73,7 @@ If testing on Apple Silicon / ARM64 minikube in addition to `amd64`, publish a m
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f Dockerfile.worker \
-  -t ghcr.io/eliteaai/questionnaire-worker:1.0.2 \
+  -t ghcr.io/eliteaai/questionnaire-worker:1.0.3 \
   --push \
   .
 ```
@@ -87,8 +87,8 @@ docker build -f Dockerfile.worker -t questionnaire-worker:local .
 ### Verify the published image
 
 ```bash
-docker buildx imagetools inspect ghcr.io/eliteaai/questionnaire-worker:1.0.2
-docker run --rm --platform linux/amd64 ghcr.io/eliteaai/questionnaire-worker:1.0.2 \
+docker buildx imagetools inspect ghcr.io/eliteaai/questionnaire-worker:1.0.3
+docker run --rm --platform linux/amd64 ghcr.io/eliteaai/questionnaire-worker:1.0.3 \
   python -c "import plugins.questionnaire_plugin.worker.main as m; print(m.__file__)"
 ```
 
