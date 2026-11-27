@@ -41,3 +41,8 @@ def test_page_moves_to_the_last_page_when_a_resync_shrinks_the_catalog(answers):
 def test_only_a_gateway_timeout_counts_as_a_sync_still_running(answers):
     assert answers["stillRunning"] == [True, True, False, False, False, False]
     assert answers["stillRunningNone"] == [False, False, False]
+
+
+def test_a_gateway_error_with_a_json_body_is_a_real_failure(answers):
+    # 502 with a body is false; 502 and 504 without a body are true; 504 with a body is false
+    assert answers["stillRunningBody"] == [False, True, True, False]

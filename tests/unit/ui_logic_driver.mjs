@@ -19,5 +19,11 @@ console.log(JSON.stringify({
   noCredential: tokensForCredential('', store(entries), NOW),
   clamp: [clampPage(3, 120, 50), clampPage(3, 101, 50), clampPage(0, 0, 50), clampPage(1, 50, 50), clampPage(2, 51, 50)],
   stillRunning: [502, 504, 500, 409, 400, 0].map(status => isSyncStillRunning({ status })),
+  stillRunningBody: [
+    isSyncStillRunning({ status: 502, body: { ok: false, error: 'platform down' } }),
+    isSyncStillRunning({ status: 502, body: null }),
+    isSyncStillRunning({ status: 504, body: null }),
+    isSyncStillRunning({ status: 504, body: { ok: false, error: 'x' } }),
+  ],
   stillRunningNone: [isSyncStillRunning(null), isSyncStillRunning(undefined), isSyncStillRunning(new Error('x'))],
 }))
