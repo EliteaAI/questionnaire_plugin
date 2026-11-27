@@ -134,15 +134,8 @@ jobs:
             test -f /app/plugins/questionnaire_plugin/core/defaults/prompts/extraction.md
             test ! -e /app/plugins/questionnaire_plugin/static/ui
           '
-          docker run --rm questionnaire-worker:ci-test python -c '
-            import sqlalchemy, alembic, psycopg, httpx, pydantic, cryptography, openai, anthropic, openpyxl, docx, lxml, pypdf
-            import plugins.questionnaire_plugin.worker.main as wm
-            import plugins.questionnaire_plugin.core.pipeline.runtime
-            import plugins.questionnaire_plugin.core.extraction.docx
-            import plugins.questionnaire_plugin.core.extraction.xlsx
-            import plugins.questionnaire_plugin.core.export.xlsx
-            print("IMPORTS_OK:", wm.__file__)
-          '
+          docker run --rm questionnaire-worker:ci-test python -c 'import sqlalchemy, alembic, psycopg, httpx, pydantic, cryptography, openai, anthropic, openpyxl, docx, lxml, pypdf'
+          docker run --rm questionnaire-worker:ci-test python -c 'import plugins.questionnaire_plugin.worker.main as wm, plugins.questionnaire_plugin.core.pipeline.runtime, plugins.questionnaire_plugin.core.extraction.docx, plugins.questionnaire_plugin.core.extraction.xlsx, plugins.questionnaire_plugin.core.export.xlsx; print("IMPORTS_OK:", wm.__file__)'
           set +e
           docker run --rm questionnaire-worker:ci-test
           rc=$?
