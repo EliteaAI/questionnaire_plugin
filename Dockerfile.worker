@@ -1,7 +1,7 @@
 # ================================================================
 # Questionnaire Worker — prebaked multi-stage build
 #
-# Base: python:3.12-slim-bookworm
+# Base: python:3.12.16-slim-trixie (Debian 13 stable, digest-pinned)
 # The worker does not run Pylon. It is a plain Python process that leases runs
 # from PostgreSQL and imports the plugin's framework-free `core` package, so
 # the image contains only Python 3.12 slim, pinned requirements.txt, and the
@@ -11,6 +11,10 @@
 #   Stage 1 (builder) — pip install pinned deps into /opt/questionnaire
 #   Stage 2 (runtime) — slim Python + prebaked deps + plugin code (uid 33)
 #
+# Automated CI builds:
+#   See .github/workflows/build-worker.yml (path-filtered push builds + manual
+#   workflow_dispatch semver releases).
+#
 # Build locally (from the plugin repo root, where this file lives):
 #   docker build -f Dockerfile.worker -t questionnaire-worker:local .
 #
@@ -19,7 +23,7 @@
 #   docker buildx build \
 #       --platform linux/amd64 \
 #       -f Dockerfile.worker \
-#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.1 \
 #       --push \
 #       .
 #
@@ -27,26 +31,22 @@
 #   docker buildx build \
 #       --platform linux/amd64,linux/arm64 \
 #       -f Dockerfile.worker \
-#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+#       -t ghcr.io/eliteaai/questionnaire-worker:1.0.1 \
 #       --push \
 #       .
 #
 # Run:
 #   docker run --rm -e WORKER_MODE=1 -e QUESTIONNAIRE_DATABASE_URL=... \
 #       -e PLATFORM_API_URL=... -e QUESTIONNAIRE_CREDENTIAL_KEY=... \
-#       ghcr.io/eliteaai/questionnaire-worker:1.0.0
+#       ghcr.io/eliteaai/questionnaire-worker:1.0.1
 #
 # Marker: /opt/questionnaire/.prebaked records the build timestamp and base image.
 # ================================================================
 
 # ------------------------------------------------------------------
-# Stage 1: Builder — install pinned Python dependencies
+# Stage 1: Builder — install pinned Python dependencies (prebuilt wheels)
 # ------------------------------------------------------------------
-FROM python:3.12-slim-bookworm AS builder
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
+FROM python:3.12.16-slim-trixie@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS builder
 
 ENV PYTHONUSERBASE=/opt/questionnaire
 ENV PATH="/opt/questionnaire/bin:${PATH}"
@@ -59,11 +59,11 @@ RUN pip install --user --no-cache-dir -U --retries 3 --timeout 600 -r /tmp/requi
 # ------------------------------------------------------------------
 # Stage 2: Runtime — minimal image with prebaked deps + plugin code
 # ------------------------------------------------------------------
-FROM python:3.12-slim-bookworm
+FROM python:3.12.16-slim-trixie@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
 
 LABEL maintainer="EliteaAI" \
       description="Questionnaire worker - run executor" \
-      base="python:3.12-slim-bookworm" \
+      base="python:3.12.16-slim-trixie" \
       org.opencontainers.image.source="https://github.com/EliteaAI/questionnaire_plugin" \
       org.opencontainers.image.description="ELITEA Questionnaire plugin prebaked worker image"
 
@@ -77,7 +77,7 @@ COPY --from=builder --chown=33:33 /opt/questionnaire /opt/questionnaire
 COPY --chown=33:33 . /app/plugins/questionnaire_plugin
 
 RUN touch /app/plugins/__init__.py \
-    && echo "prebaked $(date -u +%Y-%m-%dT%H:%M:%SZ) python:3.12-slim-bookworm" \
+    && echo "prebaked $(date -u +%Y-%m-%dT%H:%M:%SZ) python:3.12.16-slim-trixie" \
         > /opt/questionnaire/.prebaked \
     && chown 33:33 /app/plugins/__init__.py /opt/questionnaire/.prebaked
 

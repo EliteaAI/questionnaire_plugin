@@ -28,15 +28,29 @@ QUESTIONNAIRE_TEST_DATABASE_URL=postgresql+psycopg://user:pass@127.0.0.1:55432/q
 
 ## Worker image (build and push)
 
-`Dockerfile.worker` builds a prebaked, self-contained worker image (`python:3.12-slim-bookworm` + pinned
+`Dockerfile.worker` builds a prebaked, self-contained worker image (digest-pinned `python:3.12.16-slim-trixie` + pinned
 `requirements.txt` + plugin code, running as uid `33`). It does not include Pylon, `elitea-sdk`, `torch`, or UI assets.
+
+### Automated CI builds (`.github/workflows/build-worker.yml`)
+
+- **Path-filtered PRs & pushes to `main`:** runs only when `worker/**`, `core/**`, `requirements.txt`,
+  `Dockerfile.worker`, `.dockerignore`, or `.github/workflows/build-worker.yml` changes (skips UI, routes, tests, docs,
+  and UI artifact bot commits).
+  - Pull requests build and smoke-test the `linux/amd64` image without pushing.
+  - Pushes to `main` smoke-test and publish `ghcr.io/eliteaai/questionnaire-worker:sha-<short-sha>`.
+- **Manual release (`workflow_dispatch` on `main`):** pass `version` (`MAJOR.MINOR.PATCH`, e.g. `1.0.2`) to smoke-test
+  and publish `ghcr.io/eliteaai/questionnaire-worker:<version>` alongside `:sha-<short-sha>` (refuses to overwrite an
+  existing release tag).
+- **GHCR permission note:** Ensure `EliteaAI/questionnaire_plugin` has **Write** access on the `questionnaire-worker`
+  package in GHCR Package Settings so `GITHUB_TOKEN` can push.
 
 ### Naming and versioning
 
 - **Repository:** `ghcr.io/eliteaai/questionnaire-worker` (matches `deepwiki-worker` and `inventory-worker`).
-- **Tags:** semantic `MAJOR.MINOR.PATCH`, starting at `1.0.0`. Bump the patch/minor version on each release; never recycle an existing tag.
+- **Tags:** semantic `MAJOR.MINOR.PATCH` (`1.0.0`, `1.0.1`, …) for releases and `sha-<short-sha>` for CI builds on
+  `main`. Bump the patch/minor version on each release; never recycle an existing tag.
 
-### Prerequisites
+### Prerequisites (manual local build/push)
 
 - Default Docker context (not `minikube` — confirm with `docker context show`).
 - Registry login with `write:packages` access to `EliteaAI`: `docker login ghcr.io`.
@@ -50,7 +64,7 @@ Run from the root of the plugin repository (where `Dockerfile.worker` and `requi
 docker buildx build \
   --platform linux/amd64 \
   -f Dockerfile.worker \
-  -t ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+  -t ghcr.io/eliteaai/questionnaire-worker:1.0.1 \
   --push \
   .
 ```
@@ -61,7 +75,7 @@ If testing on Apple Silicon / ARM64 minikube in addition to `amd64`, publish a m
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -f Dockerfile.worker \
-  -t ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+  -t ghcr.io/eliteaai/questionnaire-worker:1.0.1 \
   --push \
   .
 ```
@@ -75,8 +89,8 @@ docker build -f Dockerfile.worker -t questionnaire-worker:local .
 ### Verify the published image
 
 ```bash
-docker buildx imagetools inspect ghcr.io/eliteaai/questionnaire-worker:1.0.0
-docker run --rm --platform linux/amd64 ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+docker buildx imagetools inspect ghcr.io/eliteaai/questionnaire-worker:1.0.1
+docker run --rm --platform linux/amd64 ghcr.io/eliteaai/questionnaire-worker:1.0.1 \
   python -c "import plugins.questionnaire_plugin.worker.main as m; print(m.__file__)"
 ```
 

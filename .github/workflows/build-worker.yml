@@ -1,0 +1,165 @@
+name: Build Questionnaire Worker Image
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'worker/**'
+      - 'core/**'
+      - 'requirements.txt'
+      - 'Dockerfile.worker'
+      - '.dockerignore'
+      - '.github/workflows/build-worker.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'worker/**'
+      - 'core/**'
+      - 'requirements.txt'
+      - 'Dockerfile.worker'
+      - '.dockerignore'
+      - '.github/workflows/build-worker.yml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional semver release tag (e.g. 1.0.2). Leave empty to publish sha-<short-sha> only.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-worker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_NAME: ghcr.io/eliteaai/questionnaire-worker
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine tags and push mode
+        id: meta
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          FULL_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${FULL_SHA:0:7}"
+          SHOULD_PUSH="false"
+          TAGS=""
+
+          if [ -n "$RELEASE_VERSION" ]; then
+            if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "Error: version must match MAJOR.MINOR.PATCH (e.g. 1.0.2)" >&2
+              exit 1
+            fi
+            if [ "$REF_NAME" != "refs/heads/main" ]; then
+              echo "Error: semver release tags may only be published from main (current ref: $REF_NAME)" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "refs/heads/main" ]; then
+            SHOULD_PUSH="true"
+            TAGS="${IMAGE_NAME}:sha-${SHORT_SHA}"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_NAME" = "refs/heads/main" ]; then
+            SHOULD_PUSH="true"
+            TAGS="${IMAGE_NAME}:sha-${SHORT_SHA}"
+            if [ -n "$RELEASE_VERSION" ]; then
+              TAGS="${TAGS},${IMAGE_NAME}:${RELEASE_VERSION}"
+            fi
+          fi
+
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "should_push=${SHOULD_PUSH}" >> "$GITHUB_OUTPUT"
+          echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Mode: event=${EVENT_NAME} ref=${REF_NAME} should_push=${SHOULD_PUSH} tags=${TAGS}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure release tag does not already exist
+        if: steps.meta.outputs.should_push == 'true' && steps.meta.outputs.release_version != ''
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+        run: |
+          if docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_VERSION}" >/dev/null 2>&1; then
+            echo "Error: ${IMAGE_NAME}:${RELEASE_VERSION} already exists. Bump the version instead of recycling tags." >&2
+            exit 1
+          fi
+
+      - name: Build image for smoke testing (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          platforms: linux/amd64
+          load: true
+          tags: questionnaire-worker:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test worker image
+        run: |
+          set -euo pipefail
+          docker run --rm questionnaire-worker:ci-test sh -c '
+            set -eu
+            test "$(id -u)" = "33"
+            test "$(id -g)" = "33"
+            test -f /opt/questionnaire/.prebaked
+            cat /opt/questionnaire/.prebaked
+            test -f /app/plugins/questionnaire_plugin/core/defaults/prompts/answering.md
+            test -f /app/plugins/questionnaire_plugin/core/defaults/prompts/extraction.md
+            test ! -e /app/plugins/questionnaire_plugin/static/ui
+          '
+          docker run --rm questionnaire-worker:ci-test python -c '
+            import sqlalchemy, alembic, psycopg, httpx, pydantic, cryptography, openai, anthropic, openpyxl, docx, lxml, pypdf
+            import plugins.questionnaire_plugin.worker.main as wm
+            import plugins.questionnaire_plugin.core.pipeline.runtime
+            import plugins.questionnaire_plugin.core.extraction.docx
+            import plugins.questionnaire_plugin.core.extraction.xlsx
+            import plugins.questionnaire_plugin.core.export.xlsx
+            print("IMPORTS_OK:", wm.__file__)
+          '
+          set +e
+          docker run --rm questionnaire-worker:ci-test
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+
+      - name: Push worker image to GHCR
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/EliteaAI/questionnaire_plugin
+            index:org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
