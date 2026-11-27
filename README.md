@@ -14,7 +14,7 @@ The Helm chart in `chart/` is a separate way and is not described here.
 | Service | Purpose |
 |---|---|
 | `pylon_questionnaire` | API and UI (Pylon). Applies the database migrations at start. |
-| `questionnaire_worker` | Runs the questionnaire runs. Uses `ghcr.io/eliteaai/questionnaire-worker:1.0.2` in `docker-compose.prod.yaml`, or builds locally from the plugin code in `docker-compose.yml`. |
+| `questionnaire_worker` | Runs the questionnaire runs. Uses `ghcr.io/eliteaai/questionnaire-worker:1.0.3` in `docker-compose.prod.yaml`, or builds locally from the plugin code in `docker-compose.yml`. |
 | `questionnaire_db` | PostgreSQL with pgvector. Skip it only if you use your own database server (see below). |
 | `questionnaire_ui_build` | One-shot job in `docker-compose.yml` only (profile `ui-build`) for local UI builds. Not present in `docker-compose.prod.yaml`, where `static/ui/dist/` is pre-built on `main` by GitHub Actions. |
 
@@ -24,7 +24,7 @@ No service publishes a host port. The platform reaches the app through its `ui_h
 
 Use `docker-compose.prod.yaml` for production / prebaked deployments. Unlike `docker-compose.yml` (which is for local development and builds the worker and UI from containers), `docker-compose.prod.yaml`:
 
-- Pulls the prebaked worker image (`ghcr.io/eliteaai/questionnaire-worker:1.0.2` by default; override with `QUESTIONNAIRE_WORKER_IMAGE`) instead of building from source.
+- Pulls the prebaked worker image (`ghcr.io/eliteaai/questionnaire-worker:1.0.3` by default; override with `QUESTIONNAIRE_WORKER_IMAGE`) instead of building from source.
 - Has no `questionnaire_ui_build` service — Pylon's bootstrap clones `main` with the CI-built `static/ui/dist/` bundle already committed.
 - Does not require a manual `git clone` of `main` or `docker compose --profile ui-build` on the host.
 
@@ -150,7 +150,7 @@ A variable that `override.env` sets with an empty value replaces the default, so
 | `QUESTIONNAIRE_SCHEMA_WAIT_SECONDS` | no | `3600` | no |
 | `QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS` | no | `30` | no |
 | `PYLON_IMAGE` (shell or `.env`) | no | `ghcr.io/eliteaai/pylon:1.2.31` | no |
-| `QUESTIONNAIRE_WORKER_IMAGE` (shell or `.env`, `docker-compose.prod.yaml`) | no | `ghcr.io/eliteaai/questionnaire-worker:1.0.2` | no |
+| `QUESTIONNAIRE_WORKER_IMAGE` (shell or `.env`, `docker-compose.prod.yaml`) | no | `ghcr.io/eliteaai/questionnaire-worker:1.0.3` | no |
 | `PLATFORM_NETWORK` (shell or `.env`) | no | `centry_centry` | no |
 
 Two processes read these variables. The API (`pylon_questionnaire`) reads the keys that
@@ -170,7 +170,7 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 
 ### Use your own database server
 
-1. Create an empty database and a role for the app. The server needs the `pgvector` extension available.
+1. Ensure a role exists for the app (the server needs the `pgvector` extension available). On startup, `pylon_questionnaire` automatically creates the target database if it does not exist and the configured role has `CREATEDB` permission (and login access to the `postgres` database); otherwise create an empty database manually first.
 2. Set `QUESTIONNAIRE_DATABASE_URL` in `envs/override.env` to its URL.
 3. Add the file `docker-compose.external-db.yml` to every Compose command. It keeps `questionnaire_db` out of the
    stack and removes the start order that waits for it (it needs Docker Compose 2.24 or newer). Start:
