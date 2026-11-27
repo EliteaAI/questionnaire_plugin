@@ -25,3 +25,73 @@ QUESTIONNAIRE_TEST_DATABASE_URL=postgresql+psycopg://user:pass@127.0.0.1:55432/q
   fixtures and change nothing on PostgreSQL.
 - **Platform and model:** unit tests use `core/platform/fake.py` and the scripted model in `tests/fakes.py`; nothing
   calls a real platform. The integration tests start the worker through `tests/integration/fake_worker.py`.
+
+## Worker image (build and push)
+
+`Dockerfile.worker` builds a prebaked, self-contained worker image (`python:3.12-slim-bookworm` + pinned
+`requirements.txt` + plugin code, running as uid `33`). It does not include Pylon, `elitea-sdk`, `torch`, or UI assets.
+
+### Naming and versioning
+
+- **Repository:** `ghcr.io/eliteaai/questionnaire-worker` (matches `deepwiki-worker` and `inventory-worker`).
+- **Tags:** semantic `MAJOR.MINOR.PATCH`, starting at `1.0.0`. Bump the patch/minor version on each release; never recycle an existing tag.
+
+### Prerequisites
+
+- Default Docker context (not `minikube` — confirm with `docker context show`).
+- Registry login with `write:packages` access to `EliteaAI`: `docker login ghcr.io`.
+- Clean checkout of the target commit on `main`.
+
+### Build and push (`linux/amd64` production)
+
+Run from the root of the plugin repository (where `Dockerfile.worker` and `requirements.txt` live):
+
+```bash
+docker buildx build \
+  --platform linux/amd64 \
+  -f Dockerfile.worker \
+  -t ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+  --push \
+  .
+```
+
+If testing on Apple Silicon / ARM64 minikube in addition to `amd64`, publish a multi-arch manifest:
+
+```bash
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -f Dockerfile.worker \
+  -t ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+  --push \
+  .
+```
+
+For local-only Compose development builds (used by `docker-compose.yml` on `centry`):
+
+```bash
+docker build -f Dockerfile.worker -t questionnaire-worker:local .
+```
+
+### Verify the published image
+
+```bash
+docker buildx imagetools inspect ghcr.io/eliteaai/questionnaire-worker:1.0.0
+docker run --rm --platform linux/amd64 ghcr.io/eliteaai/questionnaire-worker:1.0.0 \
+  python -c "import plugins.questionnaire_plugin.worker.main as m; print(m.__file__)"
+```
+
+After publishing a new worker version, update the default tag in the `centry` branch (`docker-compose.prod.yaml`
+`QUESTIONNAIRE_WORKER_IMAGE` default and `chart/values.yaml` `worker.image.tag`).
+
+## UI build
+
+`.github/workflows/build-ui.yml` builds `static/ui/dist/` automatically:
+
+- **Push to `main`** (when `static/ui/template/**` or `.github/workflows/build-ui.yml` changes): builds the Vite UI with
+  Node 20 (`npm ci && npm run build`) and commits/pushes updated `static/ui/dist/` artifacts to `main` with `[skip ci]`.
+- **Pull request to `main`**: validates the UI build and uploads `questionnaire-ui-dist` as a workflow artifact.
+- **Manual trigger (`workflow_dispatch`)**: run via **Actions → Build Questionnaire Plugin UI → Run workflow**; when run
+  on `main`, commits and pushes `static/ui/dist/`.
+
+For local testing only, build with `cd static/ui && ./build.sh` (or `cd static/ui/template && npm ci && npm run build`).
+Do not commit local `static/ui/dist/` changes in feature PRs so CI remains the single source of truth for hashed asset files.

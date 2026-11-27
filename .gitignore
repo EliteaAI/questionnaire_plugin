@@ -14,9 +14,8 @@
 *.pyo
 **/.pytest_cache/
 
-# Node modules and local UI build output (CI builds dist/ on main)
+# Node modules and Vite cache (static/ui/dist/ is built and committed on main by GitHub Actions)
 static/ui/template/node_modules/
 static/ui/template/.vite/
-static/ui/dist/
 
 **.env
