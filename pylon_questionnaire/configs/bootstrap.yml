@@ -1,8 +1,8 @@
 plugin_repo:
 - type: elitea_github
-  release: ${ELITEA_RELEASE}
-  license_username: ${LICENSE_USERNAME}
-  license_password: ${LICENSE_PASSWORD}
+  release: ${ELITEA_RELEASE:main}
+  license_username: ${LICENSE_USERNAME:}
+  license_password: ${LICENSE_PASSWORD:}
   add_source_data: false
   add_head_data: false
 

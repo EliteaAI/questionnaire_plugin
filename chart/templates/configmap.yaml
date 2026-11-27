@@ -41,15 +41,15 @@ data:
     #
     rpc:
       redis:
-        host: ${REDIS_HOST}
-        port: ${REDIS_PORT}
-        password: ${REDIS_PASSWORD}
-        use_ssl: ${REDIS_SSL}
-        queue: ${NAME_PREFIX}_rpc
-        hmac_key: ${RPC_HMAC_KEY}
+        host: ${REDIS_HOST:redis}
+        port: ${REDIS_PORT:6379}
+        password: ${REDIS_PASSWORD:}
+        use_ssl: ${REDIS_SSL:false}
+        queue: ${NAME_PREFIX:centry}_rpc
+        hmac_key: ${RPC_HMAC_KEY:}
         hmac_digest: sha512
         callback_workers: 4
-      id_prefix: ${NAME_PREFIX}_questionnaire_rpc_
+      id_prefix: ${NAME_PREFIX:centry}_questionnaire_rpc_
 
     #
     # Local paths to modules and config
@@ -80,27 +80,28 @@ data:
             delete_git_dir: false
             depth: null
           source: https://github.com/EliteaAI/bootstrap.git
-          branch: ${ELITEA_RELEASE}
+          branch: ${ELITEA_RELEASE:main}
 
   questionnaire_plugin.yml: |
     # Deployment configuration for the Questionnaire plugin (values come from the pod environment).
     # Defaults for everything not listed here live in plugins/questionnaire_plugin/config.yml.
-    service_location_url: ${APP_URL}
-    platform_api_url: ${PLATFORM_API_URL}
+    service_location_url: ${APP_URL:http://pylon_questionnaire:8080}
+    platform_api_url: ${PLATFORM_API_URL:http://pylon_main:8080}
+    platform_tls_verify: ${QUESTIONNAIRE_PLATFORM_TLS_VERIFY:true}
 
-    ai_run_platform_url: ${AI_RUN_PLATFORM_URL}
-    ai_run_platform_token: ${AI_RUN_PLATFORM_TOKEN}
+    ai_run_platform_url: ${AI_RUN_PLATFORM_URL:}
+    ai_run_platform_token: ${AI_RUN_PLATFORM_TOKEN:}
 
-    database_url: ${QUESTIONNAIRE_DATABASE_URL}
-    ui_host_shared_secret: ${UI_HOST_SHARED_SECRET}
-    credential_key: ${QUESTIONNAIRE_CREDENTIAL_KEY}
+    database_url: ${QUESTIONNAIRE_DATABASE_URL:}
+    ui_host_shared_secret: ${UI_HOST_SHARED_SECRET:}
+    credential_key: ${QUESTIONNAIRE_CREDENTIAL_KEY:}
 
   bootstrap.yml: |
     plugin_repo:
     - type: elitea_github
-      release: {{ .Values.config.pluginBranch | default "${ELITEA_RELEASE}" }}
-      license_username: ${LICENSE_USERNAME}
-      license_password: ${LICENSE_PASSWORD}
+      release: {{ .Values.config.pluginBranch | default "${ELITEA_RELEASE:main}" }}
+      license_username: ${LICENSE_USERNAME:}
+      license_password: ${LICENSE_PASSWORD:}
       add_source_data: false
       add_head_data: false
 

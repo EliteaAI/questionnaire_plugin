@@ -14,7 +14,7 @@ The Helm chart in `chart/` is a separate way and is not described here.
 | Service | Purpose |
 |---|---|
 | `pylon_questionnaire` | API and UI (Pylon). Applies the database migrations at start. |
-| `questionnaire_worker` | Runs the questionnaire runs. Uses `ghcr.io/eliteaai/questionnaire-worker:1.0.3` in `docker-compose.prod.yaml`, or builds locally from the plugin code in `docker-compose.yml`. |
+| `questionnaire_worker` | Runs the questionnaire runs. Uses `ghcr.io/eliteaai/questionnaire-worker:1.0.4` in `docker-compose.prod.yaml`, or builds locally from the plugin code in `docker-compose.yml`. |
 | `questionnaire_db` | PostgreSQL with pgvector. Skip it only if you use your own database server (see below). |
 | `questionnaire_ui_build` | One-shot job in `docker-compose.yml` only (profile `ui-build`) for local UI builds. Not present in `docker-compose.prod.yaml`, where `static/ui/dist/` is pre-built on `main` by GitHub Actions. |
 
@@ -24,7 +24,7 @@ No service publishes a host port. The platform reaches the app through its `ui_h
 
 Use `docker-compose.prod.yaml` for production / prebaked deployments. Unlike `docker-compose.yml` (which is for local development and builds the worker and UI from containers), `docker-compose.prod.yaml`:
 
-- Pulls the prebaked worker image (`ghcr.io/eliteaai/questionnaire-worker:1.0.3` by default; override with `QUESTIONNAIRE_WORKER_IMAGE`) instead of building from source.
+- Pulls the prebaked worker image (`ghcr.io/eliteaai/questionnaire-worker:1.0.4` by default; override with `QUESTIONNAIRE_WORKER_IMAGE`) instead of building from source.
 - Has no `questionnaire_ui_build` service — Pylon's bootstrap clones `main` with the CI-built `static/ui/dist/` bundle already committed.
 - Does not require a manual `git clone` of `main` or `docker compose --profile ui-build` on the host.
 
@@ -61,7 +61,7 @@ Steps for production:
 - An admin token of the platform and the ID of the project in which the app is registered.
 - The Redis password and the RPC HMAC key of the platform (the same values as in the platform env files).
 - The license user and password that the platform uses to fetch plugins from GitHub.
-- Read access to `https://github.com/EliteaAI/questionnaire_plugin` (a private repository).
+- Read access to `https://github.com/EliteaAI/questionnaire_plugin` (a private repository). A classic GitHub PAT needs the `repo` scope (`public_repo` returns `404`), or use a fine-grained PAT with **Contents: Read-only** on `EliteaAI/questionnaire_plugin`.
 - Internet access to pull images and npm packages.
 
 ### Local development / build-from-source steps (`docker-compose.yml`)
@@ -149,8 +149,8 @@ A variable that `override.env` sets with an empty value replaces the default, so
 | `QUESTIONNAIRE_LOG_LEVEL` | no | `INFO` | no |
 | `QUESTIONNAIRE_SCHEMA_WAIT_SECONDS` | no | `3600` | no |
 | `QUESTIONNAIRE_SHUTDOWN_GRACE_SECONDS` | no | `30` | no |
-| `PYLON_IMAGE` (shell or `.env`) | no | `ghcr.io/eliteaai/pylon:1.2.31` | no |
-| `QUESTIONNAIRE_WORKER_IMAGE` (shell or `.env`, `docker-compose.prod.yaml`) | no | `ghcr.io/eliteaai/questionnaire-worker:1.0.3` | no |
+| `PYLON_IMAGE` (shell or `.env`) | no | `ghcr.io/eliteaai/pylon:1.2.32` | no |
+| `QUESTIONNAIRE_WORKER_IMAGE` (shell or `.env`, `docker-compose.prod.yaml`) | no | `ghcr.io/eliteaai/questionnaire-worker:1.0.4` | no |
 | `PLATFORM_NETWORK` (shell or `.env`) | no | `centry_centry` | no |
 
 Two processes read these variables. The API (`pylon_questionnaire`) reads the keys that
@@ -167,6 +167,11 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 ```
 
 `AI_RUN_PLATFORM_URL` has the form `http://pylon_main:8080/api/v2/elitea_core/register_descriptor/<project_id>`.
+
+### Provider registration
+
+- **Automatic self-registration (recommended):** Set `AI_RUN_PLATFORM_URL` and `AI_RUN_PLATFORM_TOKEN` in `envs/override.env`. On startup, `pylon_questionnaire` builds the full descriptor in-process (including `X-Questionnaire-Proxy-Secret`) and POSTs it directly to `pylon_main`.
+- **External script registration:** Do **not** register the output of `GET /descriptor` — every route except `/health` requires `X-Questionnaire-Proxy-Secret` (`403` otherwise), and `/descriptor` intentionally redacts `X-Questionnaire-Proxy-Secret` to `"<redacted>"`, which would cause `ui_host` to send the redacted placeholder and fail with `403`. External scripts should invoke `plugins.questionnaire_plugin.methods.descriptor.build_descriptor(...)` inside the `pylon_questionnaire` container and pipe directly to `POST /api/v2/elitea_core/register_descriptor/<project_id>` (without logging the payload).
 
 ### Use your own database server
 
