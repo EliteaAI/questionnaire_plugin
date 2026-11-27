@@ -1,0 +1,123 @@
+# Questionnaire provider — production Docker Compose example.
+#
+# Uses the prebaked worker image from GHCR and expects the plugin UI bundle
+# (static/ui/dist/) to be pre-built in the repository by GitHub Actions (no local
+# worker image build and no UI build container). For local development with
+# container-based worker/UI builds, use docker-compose.yml instead.
+#
+# Usage:
+#   Bundled PostgreSQL:
+#     docker compose -f docker-compose.prod.yaml up -d
+#   External PostgreSQL:
+#     docker compose -f docker-compose.prod.yaml -f docker-compose.external-db.yml up -d
+#
+# The API and the worker join the platform's compose network, so pylon_main can reach
+# the provider and the provider can reach the platform. The database joins only the
+# private network questionnaire_internal, so no other container of the platform can
+# reach it. No service publishes a port on the host: the UI and API are reached only
+# through the platform's ui_host proxy, which injects the identity headers and the
+# shared secret (see README).
+services:
+  pylon_questionnaire:
+    # The tag follows the Pylon image that the platform stack runs.
+    image: ${PYLON_IMAGE:-ghcr.io/eliteaai/pylon:1.2.31}
+    user: "33:33"
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    env_file:
+      - ./envs/default.env
+      - ./envs/override.env
+    environment:
+      - NAME=pylon-questionnaire
+      - PYLON_WEB_RUNTIME=gevent
+      - PYLON_CONFIG_SEED=file:/data/pylon.yml
+    volumes:
+      - ./pylon_questionnaire:/data
+    expose:
+      - "8080"
+    # The first start installs the plugin requirements, which takes about 20 minutes,
+    # so the start period is long. A failed probe inside the period does not count.
+    healthcheck:
+      # /health of the plugin (routes/health.py): 404 until the plugin is loaded, 503 while the database is
+      # unreachable, and the body says "migrating" until the schema is at head. Only UP and at_head pass.
+      test: ["CMD", "python3", "-c", "import json, urllib.request as u; d = json.load(u.urlopen('http://127.0.0.1:8080/health', timeout=5)); raise SystemExit(0 if d.get('status') == 'UP' and d.get('database') == 'at_head' else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30m
+    depends_on:
+      questionnaire_db:
+        condition: service_healthy
+    networks:
+      - platform
+      - questionnaire_internal
+
+  questionnaire_worker:
+    # Prebaked worker image published to GHCR (built from Dockerfile.worker on main).
+    image: ${QUESTIONNAIRE_WORKER_IMAGE:-ghcr.io/eliteaai/questionnaire-worker:1.0.0}
+    user: "33:33"
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    env_file:
+      - ./envs/default.env
+      - ./envs/override.env
+    environment:
+      - WORKER_MODE=1
+    command: ["python", "-m", "plugins.questionnaire_plugin.worker.main"]
+    # The worker waits for the database only. It does not wait for a healthy API: `up -d` would then
+    # block for the whole first start of the API (about 20 minutes). The worker waits for the
+    # migrations itself, up to QUESTIONNAIRE_SCHEMA_WAIT_SECONDS (envs/default.env).
+    depends_on:
+      questionnaire_db:
+        condition: service_healthy
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 2g
+        reservations:
+          memory: 1g
+    networks:
+      - platform
+      - questionnaire_internal
+
+  # The plugin needs its own PostgreSQL with pgvector. To use an existing server instead,
+  # add docker-compose.external-db.yml to the command (see README).
+  questionnaire_db:
+    image: docker.io/pgvector/pgvector:0.8.1-pg18
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    env_file:
+      - ./envs/db.env
+    volumes:
+      - questionnaire_pgdata:/var/lib/postgresql
+    networks:
+      - questionnaire_internal
+    healthcheck:
+      # $$ keeps Compose from expanding the variables: the shell in the container reads them from db.env.
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+networks:
+  platform:
+    external: true
+    name: ${PLATFORM_NETWORK:-centry_centry}
+  # Private to this stack: only the database, the API and the worker join it.
+  questionnaire_internal: {}
+
+volumes:
+  questionnaire_pgdata: {}
