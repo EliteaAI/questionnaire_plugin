@@ -31,18 +31,16 @@ QUESTIONNAIRE_TEST_DATABASE_URL=postgresql+psycopg://user:pass@127.0.0.1:55432/q
 `Dockerfile.worker` builds a prebaked, self-contained worker image (digest-pinned `python:3.12.16-slim-trixie` + pinned
 `requirements.txt` + plugin code, running as uid `33`). It does not include Pylon, `elitea-sdk`, `torch`, or UI assets.
 
-### Automated CI builds (`.github/workflows/build-worker.yml`)
+### Manual CI build and release (`.github/workflows/build-worker.yml`)
 
-- **Path-filtered PRs & pushes to `main`:** runs only when `worker/**`, `core/**`, `requirements.txt`,
-  `Dockerfile.worker`, `.dockerignore`, or `.github/workflows/build-worker.yml` changes (skips UI, routes, tests, docs,
-  and UI artifact bot commits).
-  - Pull requests build and smoke-test the `linux/amd64` image without pushing.
-  - Pushes to `main` smoke-test and publish `ghcr.io/eliteaai/questionnaire-worker:sha-<short-sha>`.
-- **Manual release (`workflow_dispatch` on `main`):** pass `version` (`MAJOR.MINOR.PATCH`, e.g. `1.0.2`) to smoke-test
-  and publish `ghcr.io/eliteaai/questionnaire-worker:<version>` alongside `:sha-<short-sha>` (refuses to overwrite an
-  existing release tag).
-- **GHCR permission note:** Ensure `EliteaAI/questionnaire_plugin` has **Write** access on the `questionnaire-worker`
-  package in GHCR Package Settings so `GITHUB_TOKEN` can push.
+- Triggered manually via **Actions → Build Questionnaire Worker Image → Run workflow** (`workflow_dispatch`, no automatic push/PR builds):
+  - `version` (optional, `MAJOR.MINOR.PATCH`, e.g. `1.0.2`): publishes `ghcr.io/eliteaai/questionnaire-worker:<version>` alongside `:sha-<short-sha>` from `main` (refuses to overwrite an existing release tag).
+  - `push` (boolean, default `true`): pushes to GHCR after the smoke test (only allowed on `main`; uncheck for a dry-run build and smoke test).
+- **One-time GHCR setup for Actions push:** Because the package was initially created from a workstation, open
+  https://github.com/orgs/EliteaAI/packages/container/questionnaire-worker/settings → **Manage Actions access** →
+  **Add Repository** → `EliteaAI/questionnaire_plugin` with **Write** role so `GITHUB_TOKEN` can push. Without this,
+  the workflow fails with `denied: permission_denied: read_package`, and you can still build and push manually from a
+  workstation with `write:packages` access.
 
 ### Naming and versioning
 
