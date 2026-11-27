@@ -20,7 +20,7 @@
 services:
   pylon_questionnaire:
     # The tag follows the Pylon image that the platform stack runs.
-    image: ${PYLON_IMAGE:-ghcr.io/eliteaai/pylon:1.2.31}
+    image: ${PYLON_IMAGE:-ghcr.io/eliteaai/pylon:1.2.32}
     user: "33:33"
     restart: unless-stopped
     logging:
@@ -58,7 +58,7 @@ services:
 
   questionnaire_worker:
     # Prebaked worker image published to GHCR (built from Dockerfile.worker on main).
-    image: ${QUESTIONNAIRE_WORKER_IMAGE:-ghcr.io/eliteaai/questionnaire-worker:1.0.3}
+    image: ${QUESTIONNAIRE_WORKER_IMAGE:-ghcr.io/eliteaai/questionnaire-worker:1.0.4}
     user: "33:33"
     restart: unless-stopped
     logging:

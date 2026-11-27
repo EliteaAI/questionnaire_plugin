@@ -10,7 +10,7 @@
 services:
   pylon_questionnaire:
     # The tag follows the Pylon image that the platform stack runs.
-    image: ${PYLON_IMAGE:-ghcr.io/eliteaai/pylon:1.2.31}
+    image: ${PYLON_IMAGE:-ghcr.io/eliteaai/pylon:1.2.32}
     user: "33:33"
     restart: unless-stopped
     logging:

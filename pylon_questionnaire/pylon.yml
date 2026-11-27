@@ -32,15 +32,15 @@ pylon_db:
 #
 rpc:
   redis:
-    host: ${REDIS_HOST}
-    port: ${REDIS_PORT}
-    password: ${REDIS_PASSWORD}
-    use_ssl: ${REDIS_SSL}
-    queue: ${NAME_PREFIX}_rpc
-    hmac_key: ${RPC_HMAC_KEY}
+    host: ${REDIS_HOST:redis}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    use_ssl: ${REDIS_SSL:false}
+    queue: ${NAME_PREFIX:centry}_rpc
+    hmac_key: ${RPC_HMAC_KEY:}
     hmac_digest: sha512
     callback_workers: 4
-  id_prefix: ${NAME_PREFIX}_questionnaire_rpc_
+  id_prefix: ${NAME_PREFIX:centry}_questionnaire_rpc_
 
 #
 # Local paths to modules and config
@@ -71,4 +71,4 @@ modules:
         delete_git_dir: false
         depth: null
       source: https://github.com/EliteaAI/bootstrap.git
-      branch: ${ELITEA_RELEASE}
+      branch: ${ELITEA_RELEASE:main}
