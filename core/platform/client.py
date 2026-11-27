@@ -204,21 +204,7 @@ def _data_size(data: bytes | IO[bytes]) -> int | None:
         return None
 
 
-def parse_index_meta_rows(payload: Any, index_name: str | None = None) -> IndexMeta:
-    """Pick one ``index_meta`` row from the list the platform returns.
-
-    The platform returns a list of ``{id, metadata, stale, ...}`` sorted by update time,
-    newest first, or ``[]`` when nothing was indexed. With ``index_name`` the row whose
-    ``metadata.collection`` matches is used. No row gives ``state="not_found"``.
-    """
-    if not isinstance(payload, list):
-        raise PlatformError("index_meta payload is not a list", kind="bad_payload", retryable=True)
-    rows = [r for r in payload if isinstance(r, dict) and isinstance(r.get("metadata"), dict)]
-    if index_name is not None:
-        rows = [r for r in rows if r["metadata"].get("collection") == index_name]
-    if not rows:
-        return IndexMeta(state="not_found", index_name=index_name)
-    row = rows[0]
+def _index_meta_of(row: dict[str, Any], fallback_name: str | None = None) -> IndexMeta:
     meta = row["metadata"]
     return IndexMeta(
         state=str(meta.get("state") or "unknown").lower(),
@@ -226,11 +212,32 @@ def parse_index_meta_rows(payload: Any, index_name: str | None = None) -> IndexM
         total=_opt_int(meta.get("total")),
         indexed_chunks=_opt_int(meta.get("indexed_chunks")),
         report=meta.get("report"),
-        index_name=meta.get("collection") if isinstance(meta.get("collection"), str) else index_name,
+        index_name=meta.get("collection") if isinstance(meta.get("collection"), str) else fallback_name,
         meta_id=str(row["id"]) if row.get("id") is not None else None,
         stale=bool(row.get("stale", False)),
         raw=row,
     )
+
+
+def _index_meta_rows(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise PlatformError("index_meta payload is not a list", kind="bad_payload", retryable=True)
+    return [r for r in payload if isinstance(r, dict) and isinstance(r.get("metadata"), dict)]
+
+
+def parse_index_meta_rows(payload: Any, index_name: str | None = None) -> IndexMeta:
+    """Pick one ``index_meta`` row from the list the platform returns.
+
+    The platform returns a list of ``{id, metadata, stale, ...}`` sorted by update time,
+    newest first, or ``[]`` when nothing was indexed. With ``index_name`` the row whose
+    ``metadata.collection`` matches is used. No row gives ``state="not_found"``.
+    """
+    rows = _index_meta_rows(payload)
+    if index_name is not None:
+        rows = [r for r in rows if r["metadata"].get("collection") == index_name]
+    if not rows:
+        return IndexMeta(state="not_found", index_name=index_name)
+    return _index_meta_of(rows[0], index_name)
 
 
 def wait_for_terminal(
@@ -505,6 +512,24 @@ class PlatformClient:
                 raise NotFound(exc.detail, status=400) from exc
             raise
 
+    def update_toolkit(self, project_id: int, toolkit_id: int, *, current: dict, settings: dict) -> dict:
+        """PUT elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>; returns the updated toolkit.
+
+        The platform validates the body as a whole toolkit and overwrites ``meta``, so the PUT
+        repeats the type, the author, the description and the meta of ``current`` (the row of
+        ``get_toolkit``) and changes only ``settings``.
+        """
+        _int_id(toolkit_id, "toolkit_id")
+        toolkit_type, author_id, name = current.get("type"), current.get("author_id"), current.get("name")
+        if not toolkit_type or not name or not isinstance(author_id, int) or isinstance(author_id, bool):
+            raise PlatformError("the toolkit row has no type, name or author", kind="bad_payload")
+        body = {"type": toolkit_type, "name": name, "author_id": author_id, "description": current.get("description"),
+                "meta": current.get("meta") or {}, "settings": settings}
+        return self._exchange(
+            "PUT", self._url("elitea_core", "tool", "prompt_lib", project_id, toolkit_id),
+            project_id=project_id, json_body=body,
+        ).json_dict()
+
     def delete_toolkit(self, project_id: int, toolkit_id: int) -> None:
         """DELETE elitea_core/tool/prompt_lib/<project_id>/<toolkit_id>."""
         _int_id(toolkit_id, "toolkit_id")
@@ -513,8 +538,12 @@ class PlatformClient:
         )
 
     def list_configurations(self, project_id: int, *, type: str | None = None, include_shared: bool = True) -> list[dict]:
-        """GET configurations/configurations/<project_id>?type=...&include_shared=... (``items``)."""
-        params: dict[str, Any] = {"include_shared": _flag(include_shared), "limit": 100}
+        """GET configurations/configurations/<project_id>?type=...&include_shared=...
+
+        The project's rows come under ``items`` and the shared rows of the public project under
+        ``shared.items`` (the platform caps each block, 20 by default, so both limits are sent).
+        The result is the project rows, then the shared rows."""
+        params: dict[str, Any] = {"include_shared": _flag(include_shared), "limit": 100, "shared_limit": 100}
         if type:
             params["type"] = type
         data = self._exchange(
@@ -523,7 +552,10 @@ class PlatformClient:
         items = data.get("items")
         if not isinstance(items, list):
             raise PlatformError("configuration list has no items", kind="bad_payload", retryable=True)
-        return [i for i in items if isinstance(i, dict)]
+        shared = data.get("shared")
+        shared_items = shared.get("items") if isinstance(shared, dict) else None
+        rows = list(items) + (shared_items if isinstance(shared_items, list) else [])
+        return [i for i in rows if isinstance(i, dict)]
 
     def default_embedding_model(self, project_id: int) -> str | None:
         """Name of the project's default embedding model (``configurations/models?section=embedding``)."""
@@ -552,13 +584,17 @@ class PlatformClient:
         await_response: bool = False,
         llm_model: str | None = None,
         llm_settings: dict | None = None,
+        mcp_tokens: dict | None = None,
     ) -> ToolInvocation:
         """POST elitea_core/test_toolkit_tool/prompt_lib/<project_id>?await_response=...
 
         Async: ``{"task_id"}``. Sync: ``{"result": {"success", "result", "error", ...}}``.
         A failed tool is returned (``success=False``), not raised; HTTP errors are raised.
+        ``mcp_tokens`` are the caller's browser OAuth tokens for this one call; they are never kept here.
         """
         body: dict[str, Any] = {"toolkit_config": toolkit_config, "tool_name": tool_name, "tool_params": tool_params}
+        if mcp_tokens:
+            body["mcp_tokens"] = mcp_tokens
         if llm_model is not None:
             body["llm_model"] = llm_model
         if llm_settings is not None:
@@ -607,6 +643,14 @@ class PlatformClient:
             "GET", self._url("elitea_core", "index_meta", "prompt_lib", project_id, toolkit_id), project_id=project_id
         )
         return parse_index_meta_rows(reply.json(), index_name)
+
+    def list_index_metas(self, project_id: int, toolkit_id: int) -> list[IndexMeta]:
+        """Every index row of a toolkit (the same route as ``index_meta``), newest first."""
+        _int_id(toolkit_id, "toolkit_id")
+        reply = self._exchange(
+            "GET", self._url("elitea_core", "index_meta", "prompt_lib", project_id, toolkit_id), project_id=project_id
+        )
+        return [_index_meta_of(row) for row in _index_meta_rows(reply.json())]
 
     def wait_for_index(
         self,

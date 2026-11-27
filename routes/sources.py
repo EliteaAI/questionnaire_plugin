@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # coding=utf-8
 
-"""Sources API (M1: uploaded files over an app-owned artifact toolkit).
+"""Sources API: uploaded files, SharePoint and an existing toolkit.
 
 Files do not pass through this API: ``ui_host`` re-encodes multipart bodies with a new
 boundary but forwards the browser's original ``Content-Type`` header, so no multipart
@@ -10,10 +10,16 @@ request survives the proxy. The browser uploads straight to the platform's artif
 registers the names here; the provider verifies them against the bucket listing.
 
 GET  /backend/sources                      list (refreshes running syncs)
-POST /backend/sources                      create {name, type?, role?}
+POST /backend/sources                      create {name, type?, role?, settings?}
+PATCH /backend/sources/<id>                edit {name?, role?, enabled?, settings?}
+GET  /backend/sources/<id>/catalog         search items: q, category, limit, offset
+GET  /backend/sources/credentials          SharePoint credentials of the project and shared ones
+GET  /backend/sources/toolkits             toolkits a source can read
+GET  /backend/sources/toolkits/<id>/indexes  indexes of one toolkit
 GET  /backend/sources/<id>                 detail with files
 POST /backend/sources/<id>/files           register files the browser uploaded to the source bucket
-POST /backend/sources/<id>/sync            start index_data; returns at once
+POST /backend/sources/<id>/sync            start index_data; returns at once ({clean?, mcp_tokens?}: the
+                                           signed-in user's Microsoft tokens, passed on and never stored)
 GET  /backend/sources/<id>/syncs           sync history
 DELETE /backend/sources/<id>               admin: soft delete (toolkit and bucket kept)
 """
@@ -25,12 +31,13 @@ from pylon.core.tools import log, web
 
 from ..core.db.base import utcnow
 from ..core.db.models import Source, SourceSync
-from ..core.db.scoped import new_scoped, scoped_get, scoped_select
-from ..core.platform.errors import CredentialExpired, PlatformError
+from ..core.db.scoped import scoped_get, scoped_select
+from ..core.platform.errors import CredentialExpired, NotFound, PlatformError
 from ..core.runs.serialize import clamp_page
 from ..core.sources.service import (
-    SourceError, SourceService, bucket_name, source_to_dict, upload_target, validate_file_register,
-    validate_new_source,
+    SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, SyncRunning, bucket_name, is_syncing, search_catalog,
+    source_to_dict, upload_target, validate_catalog_query, validate_file_register, validate_mcp_tokens, validate_new_source,
+    validate_source_patch,
 )
 from ..web.auth import current_actor
 from ..web.platform import NoSession
@@ -52,7 +59,9 @@ def _service(module, platform) -> SourceService:
 
 
 def _with_upload(body: dict, project_id: int) -> dict:
-    body["upload"] = upload_target(project_id, body["id"])
+    """Only an Uploaded files source takes browser uploads."""
+    if body["type"] == SOURCE_TYPE_UPLOADED_FILES:
+        body["upload"] = upload_target(project_id, body["id"])
     return body
 
 
@@ -88,17 +97,12 @@ class Route:
     def api_sources_create(self):
         actor = current_actor()
         try:
-            data = validate_new_source(_json_body())
+            data = validate_new_source(_json_body(), self.settings.sharepoint_extra_hosts)
         except SourceError as exc:
             return _error(400, str(exc))
         with self.session_factory() as session:
-            source = new_scoped(Source, actor.project_id, name=data["name"], type=data["type"], role=data["role"],
-                                scope={}, sync_state="idle", status="new")
-            session.add(source)
-            session.flush()
             try:
-                # bucket and toolkit exist from the start, so the browser can upload right away
-                _service(self, _platform(self)).ensure_toolkit(actor.project_id, source)
+                source = _service(self, _platform(self)).create_source(session, actor.project_id, data)
             except (SourceError, PlatformError) as exc:
                 session.rollback()
                 return _error(400, str(exc)) if isinstance(exc, SourceError) else _platform_error(exc)
@@ -116,13 +120,80 @@ class Route:
                 return _error(404, "not found")
             body = _with_upload(source_to_dict(source), actor.project_id)
             files = []
-            if source.toolkit_id or (source.scope or {}).get("bucket"):
+            if source.type == SOURCE_TYPE_UPLOADED_FILES and (source.toolkit_id or (source.scope or {}).get("bucket")):
                 try:
                     files = _service(self, _platform(self)).list_files(actor.project_id, source)
                 except PlatformError as exc:
                     return _platform_error(exc)
             body["files"] = [{"name": f.get("name"), "size": f.get("size"), "modified": f.get("modified")} for f in files]
         return body
+
+    @web.route("/backend/sources/<int:source_id>", methods=["PATCH"])
+    def api_source_patch(self, source_id):
+        """Edit name, role, enabled and the settings of the source's own type."""
+        actor = current_actor()
+        payload = _json_body()
+        with self.session_factory() as session:
+            source = scoped_get(session, Source, actor.project_id, source_id)
+            if source is None or source.is_deleted:
+                return _error(404, "not found")
+            try:
+                data = validate_source_patch(payload, source.type, self.settings.sharepoint_extra_hosts)
+                _service(self, _platform(self)).patch_source(actor.project_id, source, data)
+                session.commit()
+            except SourceError as exc:
+                session.rollback()
+                return _error(409 if isinstance(exc, SyncRunning) else 400, str(exc))
+            except PlatformError as exc:
+                session.rollback()
+                return _platform_error(exc)
+            body = _with_upload(source_to_dict(source), actor.project_id)
+        log.info("project %s: source %s changed by user %s", actor.project_id, source_id, actor.user_id)
+        return body
+
+    @web.route("/backend/sources/<int:source_id>/catalog", methods=["GET"])
+    def api_source_catalog(self, source_id):
+        """Search the items a source lists: ``q`` (name fragment), ``category``, ``limit``, ``offset``."""
+        actor = current_actor()
+        limit, offset = clamp_page(flask.request.args.get("limit"), flask.request.args.get("offset"))
+        try:
+            q, category = validate_catalog_query(flask.request.args)
+        except SourceError as exc:
+            return _error(400, str(exc))
+        with self.session_factory() as session:
+            source = scoped_get(session, Source, actor.project_id, source_id)
+            if source is None or source.is_deleted:
+                return _error(404, "not found")
+            body = search_catalog(session, actor.project_id, source, q=q, category=category, limit=limit, offset=offset)
+        return {**body, "limit": limit, "offset": offset}
+
+    @web.route("/backend/sources/credentials", methods=["GET"])
+    def api_source_credentials(self):
+        """SharePoint credentials the project may use: its own and the shared ones."""
+        actor = current_actor()
+        try:
+            return {"items": _service(self, _platform(self)).offered_credentials(actor.project_id)}
+        except PlatformError as exc:
+            return _platform_error(exc)
+
+    @web.route("/backend/sources/toolkits", methods=["GET"])
+    def api_source_toolkits(self):
+        """Toolkits of the project a source can read (the app's own source toolkits are left out)."""
+        actor = current_actor()
+        try:
+            return {"items": _service(self, _platform(self)).list_toolkit_choices(actor.project_id)}
+        except PlatformError as exc:
+            return _platform_error(exc)
+
+    @web.route("/backend/sources/toolkits/<int:toolkit_id>/indexes", methods=["GET"])
+    def api_source_toolkit_indexes(self, toolkit_id):
+        actor = current_actor()
+        try:
+            return {"items": _service(self, _platform(self)).list_toolkit_indexes(actor.project_id, toolkit_id)}
+        except NotFound:
+            return _error(404, "not found")
+        except PlatformError as exc:
+            return _platform_error(exc)
 
     @web.route("/backend/sources/<int:source_id>/files", methods=["POST"])
     def api_source_files(self, source_id):
@@ -137,7 +208,9 @@ class Route:
             source = scoped_get(session, Source, actor.project_id, source_id)
             if source is None or source.is_deleted:
                 return _error(404, "not found")
-            if source.sync_state == "indexing":
+            if source.type != SOURCE_TYPE_UPLOADED_FILES:
+                return _error(400, "files are uploaded only to an Uploaded files source")
+            if is_syncing(source):
                 return _error(409, "a sync is running; wait for it to finish")
             service = _service(self, _platform(self))
             try:
@@ -157,17 +230,22 @@ class Route:
         actor = current_actor()
         payload = flask.request.get_json(silent=True) or {}
         clean = bool(payload.get("clean", False)) if isinstance(payload, dict) else False
+        try:
+            mcp_tokens = validate_mcp_tokens(payload.get("mcp_tokens") if isinstance(payload, dict) else None)
+        except SourceError as exc:
+            return _error(400, str(exc))
         with self.session_factory() as session:
             source = scoped_get(session, Source, actor.project_id, source_id)
             if source is None or source.is_deleted:
                 return _error(404, "not found")
             service = _service(self, _platform(self))
             try:
-                outcome = service.start_sync(session, actor.project_id, source, trigger="manual", clean=clean)
+                outcome = service.start_sync(session, actor.project_id, source, trigger="manual", clean=clean,
+                                             mcp_tokens=mcp_tokens)
                 session.commit()
             except SourceError as exc:
                 session.rollback()
-                return _error(409 if "already running" in str(exc) else 400, str(exc))
+                return _error(409 if isinstance(exc, SyncRunning) else 400, str(exc))
             except PlatformError as exc:
                 session.rollback()
                 return _platform_error(exc)
@@ -203,7 +281,7 @@ class Route:
             source = scoped_get(session, Source, actor.project_id, source_id)
             if source is None or source.is_deleted:
                 return _error(404, "not found")
-            if source.sync_state == "indexing":
+            if is_syncing(source):
                 return _error(409, "a sync is running")
             source.is_deleted = True
             source.enabled = False

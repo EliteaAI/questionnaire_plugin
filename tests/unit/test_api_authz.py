@@ -169,12 +169,14 @@ def m1(session_factory, sqlite_url):
 M1_OBJECT_READS = [
     ("GET", "/backend/sources/{sid}", None),
     ("GET", "/backend/sources/{sid}/syncs", None),
+    ("GET", "/backend/sources/{sid}/catalog", None),
     ("GET", "/backend/runs/{rid}/answers", None),
     ("GET", "/backend/runs/{rid}/exports", None),
     ("GET", "/backend/runs/{rid}/exports/{eid}/download", None),
 ]
 M1_OBJECT_WRITES = [
     ("POST", "/backend/sources/{sid}/files", {"files": [{"name": "a.pdf"}]}),
+    ("PATCH", "/backend/sources/{sid}", {"name": "renamed"}),
     ("POST", "/backend/sources/{sid}/sync", {}),
     ("POST", "/backend/runs/{rid}/files", {"files": [{"name": "a.xlsx"}]}),
     ("POST", "/backend/runs/{rid}/start", None),
@@ -289,3 +291,14 @@ def test_context_routes_follow_the_role_rules(app):
     assert c.delete(f"/backend/contexts/{cid}", headers=hdr(EDITOR)).status_code == 403
     assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN)).status_code == 200
+
+
+def test_viewer_is_refused_to_set_a_category_column_or_file_types(app):
+    c = app.test_client()
+    settings = {"site_url": "https://example.sharepoint.com/sites/team", "credential": "sp-cred", "library": "Docs",
+                "category_field": "_Category", "file_types": [".pdf"]}
+    body = {"name": "Team", "type": "sharepoint", "settings": settings}
+    assert c.post("/backend/sources", json=body, headers=hdr(VIEWER)).status_code == 403
+    assert c.post("/backend/sources", json=body, headers=hdr(STRANGER)).status_code == 403
+    assert c.patch("/backend/sources/1", json={"settings": {"category_field": "_Category"}}, headers=hdr(VIEWER)).status_code == 403
+    assert c.patch("/backend/sources/1", json={"settings": {"file_types": [".pdf"]}}, headers=hdr(VIEWER)).status_code == 403

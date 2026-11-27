@@ -1,0 +1,48 @@
+"""The pure helpers of the Sources page, run in node: token expiry, page clamp and the gateway-timeout rule.
+
+The UI has no JavaScript test runner, so a small driver runs the helper modules and prints their answers."""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+DRIVER = Path(__file__).with_name("ui_logic_driver.mjs")
+HELPERS = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src" / "lib" / "syncState.js"
+
+
+@pytest.fixture(scope="module")
+def answers():
+    node = shutil.which("node")
+    if node is None or not HELPERS.exists():
+        pytest.skip("node or the UI source is not part of this deployment")
+    done = subprocess.run([node, str(DRIVER)], capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_expired_microsoft_tokens_are_not_sent(answers):
+    # fresh, no expiry and a text expiry stay; a past expiry and an empty token go; another credential is left alone
+    assert answers["tokens"] == ["u1:auth", "u1:none", "u1:text"]
+    assert answers["noCredential"] == {}
+
+
+def test_a_token_is_still_sent_at_the_exact_expiry_time(answers):
+    assert answers["atExpiry"] == ["u1:a"]
+
+
+def test_page_moves_to_the_last_page_when_a_resync_shrinks_the_catalog(answers):
+    # 120 rows is 3 pages (last index 2); 101 rows is 3 pages; no rows is page 0; 50 rows is one page; 51 rows is two
+    assert answers["clamp"] == [2, 2, 0, 0, 1]
+
+
+def test_only_a_gateway_timeout_counts_as_a_sync_still_running(answers):
+    assert answers["stillRunning"] == [True, True, False, False, False, False]
+    assert answers["stillRunningNone"] == [False, False, False]
+
+
+def test_a_gateway_error_with_a_json_body_is_a_real_failure(answers):
+    # 502 with a body is false; 502 and 504 without a body are true; 504 with a body is false
+    assert answers["stillRunningBody"] == [False, True, True, False]

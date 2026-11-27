@@ -1,5 +1,6 @@
 """Sources service and API over the fake platform (PLAN.md §5.1 minimal, #7356/#7357)."""
 
+import datetime as dt
 import io
 
 import pytest
@@ -33,7 +34,8 @@ def test_names_and_validation():
     for bad in ("../x.pdf", "a/b.pdf", "x.exe", "", "evil\x00.pdf"):
         with pytest.raises(SourceError):
             validate_file_name(bad)
-    assert validate_new_source({"name": " Lib "}) == {"name": "Lib", "type": "uploaded_files", "role": "primary"}
+    assert validate_new_source({"name": " Lib "}) == {"name": "Lib", "type": "uploaded_files", "role": "primary",
+                                                      "settings": {}}
     for bad in ({"name": ""}, {"name": "x", "type": "sharepoint_site"}, {"name": "x", "bogus": 1}, {"name": "x", "role": "boss"}, []):
         with pytest.raises(SourceError):
             validate_new_source(bad)
@@ -124,9 +126,52 @@ def test_failed_index_is_a_typed_error_not_silence(session_factory):
         service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
         service.start_sync(s, P, src, trigger="manual")
         out = service.refresh_sync(s, P, src)
-        assert out.status == "failed" and "loader crashed" in out.message
-        assert src.sync_state == "error" and src.status == "error" and "loader crashed" in src.error
+        assert out.status == "failed" and out.message == "index failed"
+        assert src.sync_state == "error" and src.status == "error" and src.error == "index failed"
         assert s.query(SourceSync).one().status == "failed"
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+def test_failed_index_keeps_the_indexer_text_out_of_the_stored_error(session_factory, caplog, state):
+    from plugins.questionnaire_plugin.core.sources.service import source_to_dict
+    secret_text = "loader crashed at https://tenant.example/sites/hr token=abc123"
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state=state, report={"error": secret_text})]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual")
+        with caplog.at_level("WARNING"):
+            out = service.refresh_sync(s, P, src)
+        s.commit()
+        sync = s.query(SourceSync).one()
+        stored = [out.message, src.error, repr(sync.report), repr(source_to_dict(src))]
+        assert all(secret_text not in text and "abc123" not in text for text in stored), stored
+        assert src.error == f"index {state}" and sync.report["error"] == f"index {state}"
+    assert "abc123" in caplog.text    # the detail is kept in the log
+
+
+def test_status_check_refusal_keeps_the_platform_text_out_of_the_stored_error(session_factory, caplog):
+    fake = FakePlatformClient(index_states={1: ["in_progress"]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+    fake.fail_with = PlatformError("internal host db-7.cluster token=abc123", status=400, kind="bad_request")
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        with caplog.at_level("WARNING"):
+            out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        src = s.get(Source, sid)
+        sync = s.query(SourceSync).one()
+        assert out.status == "failed" and sync.status == "failed"
+        for text in (out.message, src.error, repr(sync.report)):
+            assert "abc123" not in text and "db-7" not in text, text
+        assert src.error == "the platform refused the index status check (bad_request)"
+    assert "abc123" in caplog.text
 
 
 def test_index_data_refusal_raises(session_factory):
@@ -185,6 +230,52 @@ def test_takeover_with_transient_platform_error_keeps_the_sync_alive(session_fac
         out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
         assert out.status == "finished"
         assert s.get(Source, sid).status == "ok"
+
+
+def test_status_check_timeout_keeps_the_sync_running(session_factory):
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformTimeout
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+    fake.fail_with = PlatformTimeout("ReadTimeout calling the platform")
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "running"
+        assert s.query(SourceSync).one().status == "running"
+        assert s.get(Source, sid).status != "error"
+    fake.fail_on = set()
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "finished"
+        assert s.get(Source, sid).status == "ok"
+
+
+def test_takeover_with_status_check_timeout_hands_the_sync_back(session_factory):
+    import datetime as dt
+
+    from plugins.questionnaire_plugin.core.db.base import utcnow
+    from plugins.questionnaire_plugin.core.platform.errors import PlatformTimeout
+    from plugins.questionnaire_plugin.core.sources import service as svc
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=3)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual"); s.commit()
+        sync = s.query(SourceSync).one()
+        sync.status = "finalising"; sync.claimed_at = utcnow() - dt.timedelta(seconds=svc.STALL_SECONDS + 5); s.commit()
+    fake.fail_with = PlatformTimeout("ReadTimeout calling the platform")
+    fake.fail_on = {"index_meta"}
+    with session_factory() as s:
+        out = service.refresh_sync(s, P, s.get(Source, sid)); s.commit()
+        assert out.status == "running"
+        assert s.query(SourceSync).one().status == "running"
 
 
 def test_wait_for_sync_timeout_while_another_process_finalises_says_timed_out(session_factory):
@@ -341,3 +432,233 @@ def test_stale_claim_is_taken_over_by_exactly_one_poller(session_factory):
         assert out is None or out.status in ("finished", "running")
     finally:
         first.close(); second.close()
+
+
+SP_BODY = {"name": "Team", "type": "sharepoint",
+           "settings": {"site_url": "https://example.sharepoint.com/sites/team", "credential": "sp-cred"}}
+
+
+def _sharepoint_client(app):
+    app.platform.configurations += [
+        {"type": "sharepoint", "elitea_title": "sp-cred", "label": "SP cred", "project_id": 1, "shared": False,
+         "uuid": "cred-uuid"},
+        {"type": "sharepoint", "elitea_title": "shared-cred", "label": "Shared", "project_id": 7, "shared": True},
+        {"type": "sharepoint", "elitea_title": "personal", "label": "Mine", "project_id": 999, "shared": False}]
+    app.platform.tool_results["get_files_list"] = [{"Name": "A.docx", "Path": "/a/A.docx"}]
+    return app.test_client()
+
+
+def _catalog(sf, source_id, items):
+    with sf() as s:
+        s.add_all([CatalogItem(project_id=P, source_id=source_id, item_key=f"k{i}", kind="file", name=n,
+                               metadata_={"category": c} if c else {}) for i, (n, c) in enumerate(items)])
+        s.commit()
+
+
+def test_patch_is_refused_while_a_sync_runs_and_for_a_type_change(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR)).status_code == 202
+    running = c.patch(f"/backend/sources/{sid}", json={"settings": {"path": "Docs"}}, headers=hdr(EDITOR))
+    assert running.status_code == 409, running.data
+    assert c.patch(f"/backend/sources/{sid}", json={"type": "other_toolkit"}, headers=hdr(EDITOR)).status_code == 400
+    assert c.patch(f"/backend/sources/{sid}", json={"name": "x"}, headers=hdr(VIEWER)).status_code == 403
+
+
+def test_patch_stores_new_settings_and_asks_for_a_new_sync(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    response = c.patch(f"/backend/sources/{sid}", json={"name": "Renamed", "settings": {"path": "Docs"}}, headers=hdr(EDITOR))
+    assert response.status_code == 200, response.data
+    data = response.get_json()
+    assert data["name"] == "Renamed" and data["settings"]["path"] == "Docs" and data["status_line"] == "needs_sync"
+    assert "upload" not in data
+    plain = c.patch(f"/backend/sources/{sid}", json={"settings": {"site_url": "http://plain.example"}}, headers=hdr(EDITOR))
+    assert plain.status_code == 400
+    other_host = c.patch(f"/backend/sources/{sid}", json={"settings": {"site_url": "https://evil.example/sites/a"}}, headers=hdr(EDITOR))
+    assert other_host.status_code == 400 and "SharePoint" in other_host.get_json()["error"], other_host.data
+    other_create = c.post("/backend/sources", json={**SP_BODY, "settings": {**SP_BODY["settings"], "site_url": "https://evil.example/s"}},
+                          headers=hdr(EDITOR))
+    assert other_create.status_code == 400, other_create.data
+
+
+def test_catalog_search_filters_by_name_and_category_and_pages(app, session_factory):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    _catalog(session_factory, sid, [(f"Doc {i:04d}", "Legal" if i % 2 else "HR") for i in range(2000)])
+    url = f"/backend/sources/{sid}/catalog"
+    page = c.get(url + "?limit=50&offset=1950", headers=hdr(VIEWER)).get_json()
+    assert page["total"] == 2000 and len(page["items"]) == 50 and page["categories"] == ["HR", "Legal"]
+    assert page["items"][0]["name"] == "Doc 1950"
+    found = c.get(url, query_string={"q": "DOC 0007"}, headers=hdr(VIEWER)).get_json()
+    assert [i["name"] for i in found["items"]] == ["Doc 0007"]
+    assert c.get(url + "?category=Legal", headers=hdr(VIEWER)).get_json()["total"] == 1000
+    assert c.get(url, query_string={"q": "x" * 201}, headers=hdr(VIEWER)).status_code == 400
+
+
+def test_catalog_search_names_the_field_that_is_too_long(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    url = f"/backend/sources/{sid}/catalog"
+    long_q = c.get(url, query_string={"q": "x" * 201}, headers=hdr(VIEWER))
+    long_category = c.get(url, query_string={"category": "x" * 256}, headers=hdr(VIEWER))
+    assert long_q.status_code == 400 and "q is at most 200" in long_q.get_json()["error"], long_q.data
+    assert long_category.status_code == 400 and "category is at most 255" in long_category.get_json()["error"], long_category.data
+
+
+def test_catalog_search_treats_wildcards_as_text(app, session_factory):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    _catalog(session_factory, sid, [("100% done", None), ("under_score", None), ("plain", None), ("back\\slash", None)])
+
+    def names(q):
+        body = c.get(f"/backend/sources/{sid}/catalog", query_string={"q": q}, headers=hdr(VIEWER)).get_json()
+        return [i["name"] for i in body["items"]]
+
+    assert names("%") == ["100% done"] and names("_") == ["under_score"] and names("\\") == ["back\\slash"]
+
+
+def test_credential_picker_lists_project_and_shared_rows_without_secrets(app):
+    c = _sharepoint_client(app)
+    items = c.get("/backend/sources/credentials", headers=hdr(EDITOR)).get_json()["items"]
+    assert [i["elitea_title"] for i in items] == ["sp-cred", "shared-cred"]
+    assert [set(i) for i in items] == [{"elitea_title", "label", "shared", "configuration_uuid"},
+                                       {"elitea_title", "label", "shared"}]
+    assert items[0]["configuration_uuid"] == "cred-uuid"
+    personal = {**SP_BODY, "settings": {**SP_BODY["settings"], "credential": "personal"}}
+    assert c.post("/backend/sources", json=personal, headers=hdr(EDITOR)).status_code == 400
+
+
+def test_sharepoint_source_made_by_one_editor_syncs_for_another(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    response = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(ADMIN))
+    assert response.status_code == 202, response.data
+    assert response.get_json()["syncing"] is True and response.get_json()["status_line"] == "needs_sync"
+
+
+def test_sync_passes_the_browser_tokens_on_and_never_returns_them(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    tokens = {"cred-uuid:https://login.microsoftonline.com/t/v2.0": {"access_token": "browser-token", "refresh_token": "r"}}
+    response = c.post(f"/backend/sources/{sid}/sync", json={"mcp_tokens": tokens}, headers=hdr(EDITOR))
+    assert response.status_code == 202, response.data
+    sent = [call[1]["mcp_tokens"] for call in app.platform.calls if call[0] == "test_toolkit_tool"]
+    assert sent == [{"cred-uuid:https://login.microsoftonline.com/t/v2.0": {"access_token": "browser-token"}}] * 2
+    assert b"browser-token" not in response.data
+
+
+@pytest.mark.parametrize("tokens", ["x", {"k": "plain"}, {"k": {"access_token": ""}}])
+def test_sync_refuses_malformed_tokens_before_any_platform_call(app, tokens):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    calls_before = len(app.platform.calls)
+    response = c.post(f"/backend/sources/{sid}/sync", json={"mcp_tokens": tokens}, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.data
+    assert len(app.platform.calls) == calls_before
+
+
+def test_toolkit_pickers_hide_app_toolkits_and_list_indexes(app):
+    c = _sharepoint_client(app)
+    c.post("/backend/sources", json={"name": "Lib"}, headers=hdr(EDITOR))      # the app makes its own toolkit
+    mine = app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    app.platform.index_states[mine["id"]] = [IndexMeta(state="completed", indexed=4, index_name="wiki")]
+    items = c.get("/backend/sources/toolkits", headers=hdr(EDITOR)).get_json()["items"]
+    assert [t["name"] for t in items] == ["Wiki"]
+    indexes = c.get(f"/backend/sources/toolkits/{mine['id']}/indexes", headers=hdr(EDITOR)).get_json()["items"]
+    assert indexes == [{"index_name": "wiki", "state": "completed", "indexed": 4}]
+    assert c.get("/backend/sources/toolkits/999/indexes", headers=hdr(EDITOR)).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["/backend/sources/credentials", "/backend/sources/toolkits", "/backend/sources/toolkits/1/indexes"])
+def test_source_pickers_refuse_a_viewer_and_serve_editor_and_admin(app, path):
+    c = app.test_client()
+    app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    assert c.get(path, headers=hdr(VIEWER)).status_code == 403
+    assert c.get(path, headers=hdr(EDITOR)).status_code == 200
+    assert c.get(path, headers=hdr(ADMIN)).status_code == 200
+    assert c.get("/backend/sources", headers=hdr(VIEWER)).status_code == 200   # the list stays readable
+
+
+def test_files_register_is_not_refused_by_an_expired_lock(app, session_factory):
+    c = app.test_client()
+    sid = c.post("/backend/sources", json={"name": "Lib"}, headers=hdr(EDITOR)).get_json()["id"]
+    app.platform.upload_artifact(P, bucket_name(P, sid), "a.pdf", b"x", "application/pdf", overwrite=True)
+    past = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", past
+        s.commit()
+    body = {"files": [{"name": "a.pdf"}]}
+    assert c.post(f"/backend/sources/{sid}/files", json=body, headers=hdr(EDITOR)).status_code == 201
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)
+        s.commit()
+    assert c.post(f"/backend/sources/{sid}/files", json=body, headers=hdr(EDITOR)).status_code == 409
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 409
+    with session_factory() as s:
+        s.get(Source, sid).sync_lock_until = past
+        s.commit()
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 200
+
+
+def test_files_cannot_be_registered_on_a_toolkit_source(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    response = c.post(f"/backend/sources/{sid}/files", json={"files": [{"name": "a.pdf"}]}, headers=hdr(EDITOR))
+    assert response.status_code == 400 and "Uploaded files" in response.get_json()["error"]
+
+
+def test_create_and_patch_sharepoint_source_with_category_column_and_file_types(app):
+    c = _sharepoint_client(app)
+    settings = {**SP_BODY["settings"], "library": "Policies", "category_field": "_Category", "file_types": [".pdf", ".docx"]}
+    created = c.post("/backend/sources", json={**SP_BODY, "settings": settings}, headers=hdr(EDITOR))
+    assert created.status_code == 201, created.data
+    shown = created.get_json()["settings"]
+    assert shown["category_field"] == "_Category" and shown["file_types"] == [".pdf", ".docx"] and shown["library"] == "Policies"
+    sid = created.get_json()["id"]
+    changed = c.patch(f"/backend/sources/{sid}", json={"settings": {"path": "Other"}}, headers=hdr(EDITOR))
+    assert changed.status_code == 200 and b"clean_next_sync" not in changed.data
+    cleared = c.patch(f"/backend/sources/{sid}", json={"settings": {"category_field": ""}}, headers=hdr(EDITOR))
+    assert cleared.get_json()["settings"]["category_field"] == ""
+    for bad in ({"category_field": "a=b"}, {"file_types": [".exe"]}, {"file_types": "pdf"}):
+        assert c.patch(f"/backend/sources/{sid}", json={"settings": bad}, headers=hdr(EDITOR)).status_code == 400
+    no_library = c.post("/backend/sources", json={**SP_BODY, "settings": {**SP_BODY["settings"], "category_field": "_C"}},
+                        headers=hdr(EDITOR))
+    assert no_library.status_code == 400 and "library" in no_library.get_json()["error"]
+    plain = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["settings"]
+    assert plain["category_field"] == "" and plain["file_types"] == []
+
+
+@pytest.mark.parametrize("raw, expected", [({"metadata": {"updated_on": 1_700_000_000}}, "2023-11-14T22:13:20+00:00"), ({}, None)])
+def test_other_toolkit_source_returns_the_toolkit_index_time(app, raw, expected):
+    c = _sharepoint_client(app)
+    mine = app.platform.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    app.platform.index_states[mine["id"]] = [IndexMeta(state="completed", indexed=4, index_name="wiki", raw=raw)]
+    body = {"name": "Wiki", "type": "other_toolkit", "settings": {"toolkit_id": mine["id"], "index_name": "wiki"}}
+    sid = c.post("/backend/sources", json=body, headers=hdr(EDITOR)).get_json()["id"]
+    synced = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR))
+    assert synced.status_code == 202 and synced.get_json()["toolkit_indexed_at"] == expected
+    assert c.get(f"/backend/sources/{sid}", headers=hdr(VIEWER)).get_json()["toolkit_indexed_at"] == expected
+
+
+def test_catalog_categories_are_the_first_200_in_order(app, session_factory):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    _catalog(session_factory, sid, [(f"Doc {i}", f"Cat{i:03d}") for i in reversed(range(210))])
+    found = c.get(f"/backend/sources/{sid}/catalog", headers=hdr(VIEWER)).get_json()
+    assert found["categories"] == [f"Cat{i:03d}" for i in range(200)] and found["total"] == 210
+
+
+def test_sync_conflict_answers_409_by_error_type(app):
+    c = _sharepoint_client(app)
+    sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]
+    assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR)).status_code == 202
+    again = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR))
+    patch = c.patch(f"/backend/sources/{sid}", json={"name": "x"}, headers=hdr(EDITOR))
+    assert again.status_code == 409 and patch.status_code == 409, (again.data, patch.data)
+    empty = c.post("/backend/sources", json={"name": "Files"}, headers=hdr(EDITOR)).get_json()["id"]
+    no_files = c.post(f"/backend/sources/{empty}/sync", json={}, headers=hdr(EDITOR))
+    assert no_files.status_code == 400, no_files.data     # another source error stays a 400
+    assert c.patch(f"/backend/sources/{sid}", json={"role": "boss"}, headers=hdr(EDITOR)).status_code == 400

@@ -6,23 +6,43 @@ import AddIcon from '@mui/icons-material/Add'
 import AddSourceCard from '../components/AddSourceCard.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import SourceDetail from '../components/SourceDetail.jsx'
-import StatusChip from '../components/StatusChip.jsx'
+import { ToneChip } from '../components/StatusChip.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatLabel } from '../lib/format.js'
+import { syncPayload } from '../lib/oauthTokens.js'
+import { isSyncStillRunning } from '../lib/syncState.js'
 
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
 const POLL_MS = 5000
 const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }
-const TYPES = { uploaded_files: 'Uploaded files' }
+const TYPES = { uploaded_files: 'Uploaded files', sharepoint: 'SharePoint', other_toolkit: 'Existing toolkit' }
 
-// A running sync wins over the stored status; a failed sync reads "Sync failed", not "Error".
-const chipStatus = source => (source.sync_state === 'indexing' ? 'indexing' : source.status === 'error' ? 'sync_failed' : source.status)
+// The status line says if the index is usable; the syncing flag says if a sync runs now.
+// The backend ignores an expired lock, so a dead sync does not read as running.
+const isSyncing = source => source.syncing === true
+const LINE_CHIPS = {
+  ok: { label: 'OK', tone: 'green' },
+  needs_sync: { label: 'Needs sync', tone: 'orange' },
+  error: { label: 'Error', tone: 'red' },
+}
+
+function SourceStatus({ source, requesting }) {
+  const line = LINE_CHIPS[source.status_line] || { label: 'Unknown', tone: 'neutral' }
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+      <ToneChip label={line.label} tone={line.tone} />
+      {(requesting || isSyncing(source)) && <ToneChip label="Sync running" tone="blue" spin />}
+    </Box>
+  )
+}
 
 export default function SourcesPage({ me }) {
   const [state, setState] = useState({ status: 'loading', items: [], error: null })
   const [selectedId, setSelectedId] = useState(null)
   const [adding, setAdding] = useState(false)
   const [actionError, setActionError] = useState(null)
+  // Sources whose sync request is still open: the row reads "Sync running" before the list shows the flag.
+  const [posting, setPosting] = useState(() => new Set())
 
   const load = useCallback(signal => apiGet('/sources', { signal })
     .then(data => setState({ status: 'ready', items: data.items || [], error: null }))
@@ -41,7 +61,7 @@ export default function SourcesPage({ me }) {
     return () => controller.abort()
   }, [load])
 
-  const indexing = state.items.some(source => source.sync_state === 'indexing')
+  const indexing = state.items.some(isSyncing)
   useEffect(() => {
     if (!indexing) return undefined
     const controller = new AbortController()
@@ -51,11 +71,13 @@ export default function SourcesPage({ me }) {
 
   async function sync(id) {
     setActionError(null)
+    setPosting(prev => new Set(prev).add(id))
     try {
-      await apiPost(`/sources/${id}/sync`, {})
+      await apiPost(`/sources/${id}/sync`, await syncPayload(state.items.find(source => source.id === id)))
     } catch (error) {
-      setActionError(error.message)
+      if (!isSyncStillRunning(error)) setActionError(error.message)
     }
+    setPosting(prev => { const next = new Set(prev); next.delete(id); return next })
     load()
   }
 
@@ -85,7 +107,7 @@ export default function SourcesPage({ me }) {
         <Paper variant="outlined" sx={{ px: 4, py: 6 }}>
           <Typography component="h2" variant="h2">No sources yet</Typography>
           <Typography color="text.secondary" sx={{ mt: 1 }}>
-            {me.can_edit ? 'Add a source and upload the documents that answers should come from.' : 'An editor needs to add a source first.'}
+            {me.can_edit ? 'Add a source: upload documents, connect SharePoint or use an existing toolkit.' : 'An editor needs to add a source first.'}
           </Typography>
         </Paper>
       )}
@@ -114,13 +136,15 @@ export default function SourcesPage({ me }) {
                       <TableCell>{formatLabel(source.role)}</TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(source.last_sync_at)}</TableCell>
                       <TableCell>{source.item_count ?? 0}</TableCell>
-                      <TableCell><StatusChip status={chipStatus(source)} /></TableCell>
+                      <TableCell><SourceStatus source={source} requesting={posting.has(source.id)} /></TableCell>
                       {me.can_edit && (
                         <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
-                          <Button size="small" variant="text" onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
-                            Upload files
-                          </Button>
-                          <Button size="small" variant="text" disabled={source.sync_state === 'indexing'} onClick={event => { event.stopPropagation(); sync(source.id) }}>
+                          {source.type === 'uploaded_files' && (
+                            <Button size="small" variant="text" onClick={event => { event.stopPropagation(); setSelectedId(source.id) }}>
+                              Upload files
+                            </Button>
+                          )}
+                          <Button size="small" variant="text" disabled={isSyncing(source) || posting.has(source.id)} onClick={event => { event.stopPropagation(); void sync(source.id) }}>
                             Sync now
                           </Button>
                         </TableCell>

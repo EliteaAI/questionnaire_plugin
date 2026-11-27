@@ -8,6 +8,7 @@ end in the same ``Settings`` object so the ceilings and the database are defined
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field, fields
 from typing import Any, Mapping
 
@@ -49,6 +50,8 @@ class Settings:
     # TLS verification of calls to the platform. On by default; switch it off only where pylon_main is
     # reached over plain http inside the compose network (nothing to verify there anyway).
     platform_tls_verify: bool = True
+    # Domains a SharePoint source may use besides sharepoint.com (sovereign clouds, custom domains).
+    sharepoint_extra_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.database_url:
@@ -95,6 +98,7 @@ class Settings:
             roles_cache_seconds=_int(config.get("roles_cache_seconds"), DEFAULT_ROLES_CACHE_SECONDS),
             stage_set=_text(config.get("stage_set")) or "m1",
             platform_tls_verify=_bool(config.get("platform_tls_verify"), True),
+            sharepoint_extra_hosts=_hosts(config.get("sharepoint_extra_hosts")),
         )
 
     @classmethod
@@ -116,6 +120,7 @@ class Settings:
             roles_cache_seconds=_int(env.get("QUESTIONNAIRE_ROLES_CACHE_SECONDS"), DEFAULT_ROLES_CACHE_SECONDS),
             stage_set=_text(env.get("QUESTIONNAIRE_STAGE_SET")) or "m1",
             platform_tls_verify=_bool(env.get("QUESTIONNAIRE_PLATFORM_TLS_VERIFY"), True),
+            sharepoint_extra_hosts=_hosts(env.get("QUESTIONNAIRE_SHAREPOINT_EXTRA_HOSTS")),
         )
 
     def redacted(self) -> dict[str, Any]:
@@ -173,6 +178,23 @@ def _float(value: Any, default: float) -> float:
         return float(text)
     except ValueError as exc:
         raise SettingsError(f"expected a number, got {text!r}") from exc
+
+
+_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+
+def _hosts(value: Any) -> tuple[str, ...]:
+    """A list or a comma-separated text of domain names; a bad entry fails the start."""
+    items = value if isinstance(value, (list, tuple)) else _text(value).split(",")
+    hosts = []
+    for item in items:
+        host = _text(item).lower().lstrip(".")
+        if not host:
+            continue
+        if not _HOST.match(host):
+            raise SettingsError(f"sharepoint_extra_hosts holds a bad domain name: {host!r}")
+        hosts.append(host)
+    return tuple(dict.fromkeys(hosts))
 
 
 def _redact_url(url: str) -> str:

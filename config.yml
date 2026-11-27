@@ -28,6 +28,10 @@ credential_key: ""
 # Project roles are cached per (user, project) for this many seconds
 roles_cache_seconds: 300
 
+# A SharePoint source accepts sharepoint.com and its subdomains. List more domains here (a list or a
+# comma-separated text), for example sovereign clouds (sharepoint.us) or a custom domain.
+sharepoint_extra_hosts: []
+
 # Ceilings (PLAN.md §4.1)
 installation_max_runs: 4
 lease_seconds: 60
