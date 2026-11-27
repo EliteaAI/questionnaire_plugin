@@ -61,7 +61,7 @@ Steps for production:
 - An admin token of the platform and the ID of the project in which the app is registered.
 - The Redis password and the RPC HMAC key of the platform (the same values as in the platform env files).
 - The license user and password that the platform uses to fetch plugins from GitHub.
-- Read access to `https://github.com/EliteaAI/questionnaire_plugin` (a private repository).
+- Read access to `https://github.com/EliteaAI/questionnaire_plugin` (a private repository). A classic GitHub PAT needs the `repo` scope (`public_repo` returns `404`), or use a fine-grained PAT with **Contents: Read-only** on `EliteaAI/questionnaire_plugin`.
 - Internet access to pull images and npm packages.
 
 ### Local development / build-from-source steps (`docker-compose.yml`)
@@ -167,6 +167,11 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 ```
 
 `AI_RUN_PLATFORM_URL` has the form `http://pylon_main:8080/api/v2/elitea_core/register_descriptor/<project_id>`.
+
+### Provider registration
+
+- **Automatic self-registration (recommended):** Set `AI_RUN_PLATFORM_URL` and `AI_RUN_PLATFORM_TOKEN` in `envs/override.env`. On startup, `pylon_questionnaire` builds the full descriptor in-process (including `X-Questionnaire-Proxy-Secret`) and POSTs it directly to `pylon_main`.
+- **External script registration:** Do **not** register the output of `GET /descriptor` — every route except `/health` requires `X-Questionnaire-Proxy-Secret` (`403` otherwise), and `/descriptor` intentionally redacts `X-Questionnaire-Proxy-Secret` to `"<redacted>"`, which would cause `ui_host` to send the redacted placeholder and fail with `403`. External scripts should invoke `plugins.questionnaire_plugin.methods.descriptor.build_descriptor(...)` inside the `pylon_questionnaire` container and pipe directly to `POST /api/v2/elitea_core/register_descriptor/<project_id>` (without logging the payload).
 
 ### Use your own database server
 

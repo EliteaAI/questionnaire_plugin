@@ -61,7 +61,7 @@ config:
   # Platform API base URL, as reachable from inside the cluster
   platformApiUrl: ""
   # Descriptor registration endpoint, e.g.
-  #   http://<pylon-main>:8080/api/v2/elitea_core/register_descriptor/administration/1
+  #   http://<pylon-main>:8080/api/v2/elitea_core/register_descriptor/1
   aiRunPlatformUrl: ""
   # Bootstrap plugin branch / plugin release
   eliteaRelease: main

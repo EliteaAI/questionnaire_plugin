@@ -6,6 +6,9 @@ platform_tls_verify: ${QUESTIONNAIRE_PLATFORM_TLS_VERIFY:true}
 
 ai_run_platform_url: ${AI_RUN_PLATFORM_URL:}
 ai_run_platform_token: ${AI_RUN_PLATFORM_TOKEN:}
+ai_run_platform_verify: ${AI_RUN_PLATFORM_VERIFY:true}
+ai_run_platform_timeout: ${AI_RUN_PLATFORM_TIMEOUT:120}
+ai_run_platform_delay: ${AI_RUN_PLATFORM_DELAY:5}
 
 database_url: ${QUESTIONNAIRE_DATABASE_URL:}
 ui_host_shared_secret: ${UI_HOST_SHARED_SECRET:}
