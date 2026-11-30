@@ -26,7 +26,7 @@ from .core.descriptor import REDACTED, build_descriptor
 from .core.settings import SettingsError, _bool
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
-MIN_PROXY_SECRET_LEN = 16
+MIN_SHARED_HEADER_LEN = 16
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -188,9 +188,9 @@ def main(
         return 2
 
     proxy_secret = (env.get("UI_HOST_SHARED_SECRET") or "").strip()
-    if len(proxy_secret) < MIN_PROXY_SECRET_LEN:
+    if len(proxy_secret) < MIN_SHARED_HEADER_LEN:
         print(
-            f"Configuration error: UI_HOST_SHARED_SECRET must be at least {MIN_PROXY_SECRET_LEN} characters",
+            "Configuration error: UI_HOST_SHARED_SECRET must be at least 16 characters",
             file=stderr,
         )
         return 2
