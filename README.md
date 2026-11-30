@@ -95,6 +95,22 @@ docker run --rm --platform linux/amd64 ghcr.io/eliteaai/questionnaire-worker:1.0
 After publishing a new worker version, update the default tag in the `centry` branch (`docker-compose.prod.yaml`
 `QUESTIONNAIRE_WORKER_IMAGE` default and `chart/values.yaml` `worker.image.tag`).
 
+## Provider registration CLI
+
+`GET /descriptor` intentionally redacts `X-Questionnaire-Proxy-Secret` and is guarded like all non-health routes. For
+deployments that register from a script (Compose or Kubernetes) rather than storing a long-lived `AI_RUN_PLATFORM_TOKEN`
+in the API container, run the one-shot registration module inside the container with a platform admin PAT on stdin:
+
+```bash
+# Docker Compose (register globally for project 1)
+printf '%s' "$ADMIN_TOKEN" | docker compose exec -T -e PYTHONPATH=/data pylon_questionnaire \
+  python3 -m plugins.questionnaire_plugin.register --project-id 1
+
+# Kubernetes
+printf '%s' "$ADMIN_TOKEN" | kubectl exec -i deploy/<release>-api -- \
+  env PYTHONPATH=/data python3 -m plugins.questionnaire_plugin.register --project-id 1
+```
+
 ## UI build
 
 `.github/workflows/build-ui.yml` builds `static/ui/dist/` automatically:
