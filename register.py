@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from typing import Mapping, Sequence, TextIO
 
-from .core.descriptor import build_descriptor, redact_descriptor
+from .core.descriptor import REDACTED, build_descriptor
 from .core.settings import SettingsError, _bool
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -209,11 +209,10 @@ def main(
         print(f"Configuration error: {exc}", file=stderr)
         return 2
 
-    descriptor = build_descriptor(service_location_url=service_url, proxy_secret=proxy_secret)
-
     if args.dry_run:
+        preview = build_descriptor(service_location_url=service_url, proxy_secret=REDACTED)
         print(
-            json.dumps({"target_url": target_url, "descriptor": redact_descriptor(descriptor)}, indent=2),
+            json.dumps({"target_url": target_url, "descriptor": preview}, indent=2),
             file=stdout,
         )
         return 0
@@ -223,6 +222,8 @@ def main(
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=stderr)
         return 2
+
+    descriptor = build_descriptor(service_location_url=service_url, proxy_secret=proxy_secret)
 
     try:
         status, raw_body = _post_descriptor(
