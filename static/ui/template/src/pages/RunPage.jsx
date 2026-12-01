@@ -34,6 +34,7 @@ let releasing = Promise.resolve()
 function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const [writing, setWriting] = useState(false)
   const [review, setReview] = useState(null)
+  const [summaryRead, setSummaryRead] = useState(false)
   const [claimed, setClaimed] = useState(null)
   const [lockError, setLockError] = useState(null)
   const [loadError, setLoadError] = useState(null)
@@ -97,13 +98,16 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   }, [me.can_edit, runId, claim, onClosed])
 
   // A new holder or a new `version` means the list may have changed, so the summary and the rows are read again.
+  // `summaryRead` is false while the summary is read and after a read that failed, when `review` may be old.
   const holder = claimed?.editor_id
   useEffect(() => {
     const controller = new AbortController()
+    setSummaryRead(false)
     apiGet(`/runs/${runId}/review`, { signal: controller.signal })
       .then(data => {
         setReview(data)
         setLoadError(null)
+        setSummaryRead(true)
       })
       .catch(error => {
         if (error.name === 'AbortError') return
@@ -133,9 +137,17 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
       </Box>
       {held && <Alert severity="warning" variant="outlined">{held}</Alert>}
       {lockError && <Alert severity="error" variant="outlined">{lockError}</Alert>}
-      {loadError && <Alert severity="error" variant="outlined">{loadError}</Alert>}
+      {loadError && (
+        <Alert
+          severity="error" variant="outlined"
+          // A new `version` reads the summary and the rows again. The message comes back if the summary read fails.
+          action={<Button color="inherit" size="small" onClick={() => { setLoadError(null); setVersion(value => value + 1) }}>Retry</Button>}
+        >
+          {loadError}
+        </Alert>
+      )}
       <ReviewTable
-        runId={runId} readOnly={readOnly} heldUntil={heldUntil}
+        runId={runId} readOnly={readOnly} heldUntil={heldUntil} summaryRead={summaryRead}
         groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
         version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
         onExpired={claim} onBusy={setWriting}

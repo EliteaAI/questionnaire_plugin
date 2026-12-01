@@ -273,8 +273,10 @@ function ReviewRow({ row, readOnly, blocked, selected, onSelect, onOpen }) {
 // `onBusy` gets true when a write starts and false when it ends, so the page can hold back what must come after it.
 // `heldUntil` is a ref with the time, on the browser clock, when the lock of the last successful renewal runs out.
 // `onExpired` renews that lock when a save finds that the time has passed.
+// `summaryRead` is true when `groups`, `files` and `groupContexts` come from a read that is still current.
 export default function ReviewTable({
-  runId, readOnly, heldUntil, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused, onExpired, onBusy,
+  runId, readOnly, heldUntil, summaryRead, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused,
+  onExpired, onBusy,
 }) {
   const [query, setQuery] = useState(NO_QUERY)
   const [search, setSearch] = useState('')
@@ -428,7 +430,8 @@ export default function ReviewTable({
           ))}
           <Button variant="outlined" size="small" disabled={busy || unread || !mergeable} onClick={() => openDialog({ kind: 'merge', ids })}>Merge</Button>
           <Button variant="outlined" size="small" disabled={busy || unread || rows.length === 0} onClick={() => openDialog({ kind: 'rowContexts', ids })}>Add contexts</Button>
-          <Button variant="outlined" size="small" disabled={busy || unread || groups.length === 0} onClick={() => openDialog({ kind: 'groupContexts' })}>Group contexts</Button>
+          {/* The ticks of this dialog come from the summary, so it waits for that read too. */}
+          <Button variant="outlined" size="small" disabled={busy || unread || !summaryRead || groups.length === 0} onClick={() => openDialog({ kind: 'groupContexts' })}>Group contexts</Button>
           {rows.length > 1 && !mergeable && (
             <Typography variant="caption" color="text.secondary">Merge needs rows of one file and sheet (Word: one group).</Typography>
           )}

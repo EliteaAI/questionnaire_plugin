@@ -1174,6 +1174,67 @@ out({ failed, waiting, after, shown: field('review-text').props.value })
     assert "Could not load the questions" not in seen["after"] and seen["shown"] == "First change"
 
 
+@pytest.mark.parametrize("cause", [
+    "await click('Exclude')",
+    "world.lock = held; await tick(); world.lock = mine; await tick()",
+], ids=["after-a-write", "after-a-claim"])
+@pytest.mark.parametrize("read", ["new Promise(() => {})", "{ refused: 500, body: { error: 'boom' } }"],
+                         ids=["pending", "failed"])
+def test_group_contexts_do_not_open_until_the_summary_is_read_again(bundle, cause, read):
+    seen = bundle("""
+await open()
+const all_rows = () => change(checkbox('Select all questions on this page'), true)
+await all_rows()
+const before = button('Group contexts').props.disabled
+world.refuse['GET /runs/7/review'] = """ + read + "\n" + cause + """
+await all_rows()
+out({ before, after: button('Group contexts').props.disabled, rows: button('Add contexts').props.disabled })
+""")
+    assert seen == {"before": False, "after": True, "rows": False}
+
+
+def test_group_contexts_wait_for_a_late_summary_and_tick_what_it_holds(bundle):
+    seen = bundle("""
+await open()
+await change(checkbox('Select all questions on this page'), true)
+let answer
+world.refuse['GET /runs/7/review'] = new Promise(resolve => { answer = resolve })
+await click('Exclude')
+const waiting = button('Group contexts').props.disabled
+answer({ summary: { questions: 2, groups: 1, files: 1, language: 'hu' }, groups: ['Security'], files: ['a.xlsx'],
+  group_context_ids: { Security: [32] }, lock: world.view })
+await settle()
+await click('Group contexts')
+out({ waiting, ticks: [checkbox('Bank').props.checked, checkbox('Cloud').props.checked] })
+""")
+    assert seen == {"waiting": True, "ticks": [False, True]}
+
+
+def test_a_failed_read_of_the_summary_offers_a_retry_that_lets_the_group_contexts_open_on_fresh_ticks(bundle):
+    seen = bundle("""
+await open()
+await change(checkbox('Select all questions on this page'), true)
+world.refuse['GET /runs/7/review'] = { refused: 500, body: { error: 'boom' } }
+await click('Exclude')
+const failed = textOf()
+const reads = () => calls.filter(c => c.path === '/runs/7/review').length
+const before = reads()
+await click('Retry')
+const again = { reads: reads() - before, text: textOf(), disabled: button('Group contexts').props.disabled }
+delete world.refuse['GET /runs/7/review']
+world.contextIds = { Security: [32] }
+await click('Retry')
+const fixed = textOf()
+await click('Group contexts')
+out({ failed, again, fixed, ticks: [checkbox('Bank').props.checked, checkbox('Cloud').props.checked] })
+""")
+    said = "Could not load the review summary"
+    assert said in seen["failed"] and "Retry" in seen["failed"]
+    assert seen["again"]["reads"] == 1 and said in seen["again"]["text"] and seen["again"]["disabled"] is True
+    assert said not in seen["fixed"] and "Retry" not in seen["fixed"]
+    assert seen["ticks"] == [False, True]
+
+
 @pytest.mark.parametrize("opener, method", [("Contexts of question N1", "PUT"), ("Group contexts", "POST")],
                          ids=["question", "group"])
 def test_every_stored_context_outside_a_cut_list_has_a_tick_and_can_be_removed(bundle, opener, method):
