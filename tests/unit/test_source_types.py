@@ -7,6 +7,7 @@ import pytest
 from plugins.questionnaire_plugin.core.db.models import (
     CatalogItem,
     Run,
+    RunEvent,
     Source,
     SourceSync,
 )
@@ -1926,6 +1927,141 @@ def test_a_run_that_must_sync_a_source_in_use_fails_and_names_the_other_run(sess
     assert fake.calls == []
     with session_factory() as s:
         assert s.get(Run, run_id).sources_snapshot == {}
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_resync_is_refused_when_a_run_takes_the_source_during_the_listing(session_factory, source_type):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    listed = fake.tool_results[_listing_tool(source_type)]
+    took = []
+
+    def list_while_a_run_takes_the_source(config, params):
+        took.append(_run_holding(session_factory, P, lifecycle.EXTRACTING, sid))
+        return listed
+
+    fake.tool_results[_listing_tool(source_type)] = list_while_a_run_takes_the_source
+    with pytest.raises(SyncRunning) as refusal:
+        _sync(session_factory, fake, sid)
+    assert str(refusal.value) == (f"run #{took[0]} is using this source; sync it again when that run has finished "
+                                  "or is cancelled")
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == [_listing_tool(source_type)]
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.error, source.sync_state, source.sync_lock_until) == ("ok", None, "idle", None)
+        assert s.query(SourceSync).count() == 1
+
+
+def test_a_late_refusal_after_a_new_restriction_leaves_the_source_in_error(session_factory):
+    fake, sid = _synced_listed_source(session_factory, "confluence")
+
+    def list_a_restricted_page_while_a_run_takes_the_source(config, params):
+        _run_holding(session_factory, P, lifecycle.EXTRACTING, sid)
+        return _search_reply([_page(1, user=["u1"]), _page(2)])
+
+    fake.tool_results["execute_generic_confluence"] = list_a_restricted_page_while_a_run_takes_the_source
+    with pytest.raises(SyncRunning) as refusal:
+        _sync(session_factory, fake, sid)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == ["execute_generic_confluence"]
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.error) == ("error", str(refusal.value))
+        assert (source.sync_state, source.sync_lock_until, source.item_count) == ("error", None, 0)
+
+
+def _newest_sync(session_factory):
+    with session_factory() as s:
+        return s.query(SourceSync).order_by(SourceSync.id.desc()).first().id
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_run_waits_for_a_sync_that_starts_before_it_saves_a_reused_source(session_factory, source_type, monkeypatch):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    with session_factory() as s:   # no sync row stays open, so the run takes the index as it is
+        assert SourceService(fake).refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+        s.commit()
+    fake.calls.clear()
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    save = SyncStage._save
+    manual = []
+
+    def save_after_a_manual_sync(stage, *args):
+        if not manual:
+            manual.append(_sync(session_factory, fake, sid).sync_id)
+        return save(stage, *args)
+
+    monkeypatch.setattr(SyncStage, "_save", save_after_a_manual_sync)
+    execute()
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot[str(sid)]["sync_id"] == manual[0]
+        assert s.get(Source, sid).sync_state == "idle"
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
+        assert messages[0].endswith("waiting for the sync already running")
+        assert not any("reusing" in message for message in messages)
+    # the manual sync alone called the tools: the run waited for it
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == [_listing_tool(source_type), "remove_index", "index_data"]
+
+
+def _after_the_first_wait(monkeypatch, interfere):
+    """Call ``interfere`` between the end of the sync a run waits for and the save of the run's snapshot."""
+    wait = SourceService.wait_for_sync
+    done = []
+
+    def wait_then_interfere(service, *args, **kwargs):
+        outcome = wait(service, *args, **kwargs)
+        if not done:
+            done.append(True)
+            interfere()
+        return outcome
+
+    monkeypatch.setattr(SourceService, "wait_for_sync", wait_then_interfere)
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_run_waits_for_a_sync_that_starts_after_the_one_it_waited_for(session_factory, source_type, monkeypatch):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _sync(session_factory, fake, sid)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    manual = []
+    _after_the_first_wait(monkeypatch, lambda: manual.append(_sync(session_factory, fake, sid).sync_id))
+    execute()
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot[str(sid)]["sync_id"] == manual[0]
+        assert s.get(Source, sid).sync_state == "idle"
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_run_does_not_save_a_source_that_is_listed_again_after_its_wait(session_factory, source_type, monkeypatch):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _sync(session_factory, fake, sid)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    _after_the_first_wait(monkeypatch, lambda: _settle(
+        session_factory, sid, sync_state="indexing", sync_lock_until=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=10)))
+    with pytest.raises(SyncFailed, match="a sync is already running for this source"):
+        execute()
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot == {}
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_run_syncs_again_when_a_sync_removed_the_index_after_its_wait(session_factory, source_type, monkeypatch):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _sync(session_factory, fake, sid)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+
+    def fail_a_manual_sync_after_the_removal():
+        run_tool = fake.test_toolkit_tool
+        _refuse_index_start(fake)
+        with pytest.raises(PlatformError):
+            _sync(session_factory, fake, sid)
+        fake.test_toolkit_tool = run_tool
+
+    _after_the_first_wait(monkeypatch, fail_a_manual_sync_after_the_removal)
+    execute()
+    newest = _newest_sync(session_factory)
+    with session_factory() as s:
+        assert s.get(SourceSync, newest).trigger == "run"
+        assert s.get(Run, run_id).sources_snapshot[str(sid)]["sync_id"] == newest
+        assert s.get(Source, sid).status == "ok"
 
 
 @pytest.mark.parametrize("source_type, bad, good_key", [

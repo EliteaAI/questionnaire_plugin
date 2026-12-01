@@ -527,8 +527,10 @@ class SourceService:
                      mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
         """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
 
-        A Confluence or Jira sync is refused with ``SyncRunning``, before anything is written, while a run
-        that is neither finished nor cancelled holds the source in its sources snapshot.
+        A Confluence or Jira sync is refused with ``SyncRunning`` while a run that is neither finished nor
+        cancelled holds the source in its sources snapshot. It looks twice: before anything is written, and
+        again before it commits ``status`` as ``new`` for the removal. The second refusal frees the claim and
+        keeps the index.
 
         After the listing and the read of the index state, a Confluence or Jira sync commits ``status``
         as ``new`` and removes the index when there is one, so content that left the source stops being
@@ -545,13 +547,17 @@ class SourceService:
         sync, a PATCH or a run sees ``indexing`` at once. Every failure after the claim stores the
         error and releases the claim here, because the callers roll the session back.
         """
-        if source.type != SOURCE_TYPE_SHAREPOINT:
+
+        def refuse_while_a_run_uses_the_source() -> None:
             # A run with the source in its snapshot searches the index until it ends, and a resume skips its sync.
             open_runs = scoped_select(Run, project_id, Run.status.not_in(lifecycle.TERMINAL)).order_by(Run.id)
             for run in session.execute(open_runs.with_only_columns(Run.id, Run.sources_snapshot)):
                 if str(source.id) in (run.sources_snapshot or {}):
                     raise SyncRunning(f"run #{run.id} is using this source; sync it again when that run has "
                                       "finished or is cancelled")
+
+        if source.type != SOURCE_TYPE_SHAREPOINT:
+            refuse_while_a_run_uses_the_source()
         self._claim_listing(session, project_id, source)
         source_id = source.id
         try:
@@ -582,6 +588,9 @@ class SourceService:
             target = source.index_name or index_name(source.id)
             if source.type != SOURCE_TYPE_SHAREPOINT:
                 indexed = self.platform.index_meta(project_id, source.toolkit_id, index_name=target).state != "not_found"
+                # A run can take the source between the first look and the claim. A run takes no source that is marked
+                # as indexing, so this look, after the claim, finds every run that holds it.
+                refuse_while_a_run_uses_the_source()
                 # Committed before the removal: a run must not reuse an index that is gone or that this sync takes
                 # away, even when the removal times out or the sync fails or stops later.
                 source.status = "new"
