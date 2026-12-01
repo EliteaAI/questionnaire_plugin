@@ -314,7 +314,7 @@ class SourceService:
             raise SourceError("pick a toolkit and an index for this source")
         if source.type not in TOOLKIT_TYPE_BY_SOURCE:
             raise SourceError(UNSUPPORTED_TYPE)
-        embedding =self.embedding_model or self.platform.default_embedding_model(project_id)
+        embedding = self.embedding_model or self.platform.default_embedding_model(project_id)
         if not embedding:
             raise SourceError("no embedding model is configured for the project")
         settings: dict[str, Any] = {"pgvector_configuration": self._pgvector_reference(project_id),
