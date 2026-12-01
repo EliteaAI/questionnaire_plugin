@@ -7,8 +7,6 @@ change must also send ``?revision=`` from its last read: a missing or malformed 
 than the current one answers 409, and each accepted change adds 1. The domain rules live in
 ``core/runs/review.py``."""
 
-import re
-
 import flask
 from pylon.core.tools import log, web
 
@@ -25,18 +23,10 @@ from .runs import (
     review_editor_name,
     review_refusal,
     run_or_404,
+    seen_revision,
 )
 
 RUN = "/backend/runs/<int:run_id>/review"
-
-
-def _seen_revision() -> int | None:
-    """The ``revision`` query value as a number, or ``None`` when it is missing or is not one to ten ASCII digits.
-
-    ``re.fullmatch`` with ``[0-9]`` and not ``str.isdigit``: ``isdigit`` accepts characters such as ``²`` that
-    ``int`` cannot read, and that would end as a 500. Ten digits keep the number far from any overflow."""
-    value = flask.request.args.get("revision", "")
-    return int(value) if re.fullmatch(r"[0-9]{1,10}", value) else None
 
 
 def _write(module, run_id: int, action: str, change, status: int = 200, needs_revision: bool = True):
@@ -49,7 +39,7 @@ def _write(module, run_id: int, action: str, change, status: int = 200, needs_re
     ``change`` shapes the answer body inside the transaction. The caller reads the JSON body first, so a bad body
     costs no platform call."""
     actor = current_actor()
-    seen = _seen_revision()
+    seen = seen_revision()
     name = review_editor_name(module, actor, run_id)
     with module.session_factory() as session:
         try:

@@ -155,8 +155,21 @@ def test_confirm_is_refused_while_another_editor_holds_the_lock(session_factory)
         run = make_run(session)
         make_row(session, run, 1)
         review.claim(session, PROJECT, run.id, 7, "Ann", NOW)
-        error = refused(review.confirm_check, session, PROJECT, run, 8, NOW)
+        error = refused(review.confirm_check, session, PROJECT, run, 8, NOW, 0)
         assert (error.status, error.editor) == (409, {"id": 7, "name": "Ann"})
+
+
+@pytest.mark.parametrize("seen, status", [(None, 400), (1, 409), (0, None)], ids=["missing", "stale", "current"])
+def test_confirm_checks_the_revision_and_never_adds_to_it(session_factory, seen, status):
+    with session_factory() as session:
+        run = make_run(session)
+        make_row(session, run, 1)
+        if status is None:
+            review.confirm_check(session, PROJECT, run, 7, NOW, seen)
+        else:
+            error = refused(review.confirm_check, session, PROJECT, run, 7, NOW, seen)
+            assert (error.status, error.revision) == (status, 0 if status == 409 else None)
+        assert run.review_revision == 0
 
 
 @pytest.mark.parametrize("caller, at", [(7, NOW), (8, NOW + dt.timedelta(seconds=120))], ids=["holder", "expired"])
@@ -165,7 +178,7 @@ def test_confirm_clears_the_lock(session_factory, caller, at):
         run = make_run(session)
         make_row(session, run, 1)
         review.claim(session, PROJECT, run.id, 7, "Ann", NOW)
-        review.confirm_check(session, PROJECT, run, caller, at)
+        review.confirm_check(session, PROJECT, run, caller, at, 0)
         assert (run.review_editor_id, run.review_editor_name, run.review_lock_until) == (None, None, None)
 
 
@@ -175,7 +188,7 @@ def test_confirm_with_no_question_left_is_refused(session_factory, rows):
         run = make_run(session)
         if rows:
             make_row(session, run, 1, excluded_by_user=True)
-        error = refused(review.confirm_check, session, PROJECT, run, 7, NOW)
+        error = refused(review.confirm_check, session, PROJECT, run, 7, NOW, 0)
         assert (error.status, error.message) == (409, "no question left to answer")
 
 
@@ -346,8 +359,8 @@ def test_edit_number_is_no_longer_generated(session_factory):
     with session_factory() as session:
         run = make_run(session)
         row = make_row(session, run, 1, number="gen-1", number_generated=True)
-        review.edit_question(session, PROJECT, run, row.id, {"number": "4.1", "group": "Access"})
-        assert (row.client_number, row.number_generated, row.group) == ("4.1", False, "Access")
+        review.edit_question(session, PROJECT, run, row.id, {"number": "4.1"})
+        assert (row.client_number, row.number_generated) == ("4.1", False)
 
 
 def test_edit_keeps_a_multibyte_text_of_exactly_the_limit(session_factory):
@@ -372,12 +385,13 @@ def test_edit_keeps_a_multibyte_text_of_exactly_the_limit(session_factory):
     ({"number": ""}, "number is 1 to 64 characters"),
     ({"number": "4.\n1"}, "number is text without control characters"),
     ({"number": 4}, "number is text without control characters"),
-    ({"group": "g" * 256}, "group is 1 to 255 characters"),
-    ({"group": ""}, "group is 1 to 255 characters"),
-    ({"other": 1}, "body must be an object with group, number, text"),
-    (["text"], "body must be an object with group, number, text"),
+    ({"group": "Access"}, "body must be an object with number, text"),
+    ({"group": None}, "body must be an object with number, text"),
+    ({"text": "New?", "group": "Access"}, "body must be an object with number, text"),
+    ({"other": 1}, "body must be an object with number, text"),
+    (["text"], "body must be an object with number, text"),
 ], ids=["empty-body", "empty-text", "blank-text", "text-over-cap", "nul", "only-controls", "list-text", "null-text",
-        "number-over-cap", "empty-number", "number-control", "int-number", "group-over-cap", "empty-group",
+        "number-over-cap", "empty-number", "number-control", "int-number", "group", "null-group", "group-with-text",
         "unknown-key", "list-body"])
 def test_edit_refuses_bad_input_and_changes_nothing(session_factory, body, message):
     with session_factory() as session:
@@ -393,12 +407,10 @@ def test_edit_refuses_bad_input_and_changes_nothing(session_factory, body, messa
 @pytest.mark.parametrize("write", [
     lambda s, run, row, bad: review.edit_question(s, PROJECT, run, row.id, {"text": f"a{bad}"}),
     lambda s, run, row, bad: review.edit_question(s, PROJECT, run, row.id, {"number": f"1{bad}"}),
-    lambda s, run, row, bad: review.edit_question(s, PROJECT, run, row.id, {"group": f"G{bad}"}),
     lambda s, run, row, bad: review.add_question(s, PROJECT, run, {"after_id": row.id, "text": f"{bad}a"}),
     lambda s, run, row, bad: review.add_question(s, PROJECT, run, {"after_id": row.id, "text": "a", "number": bad}),
-    lambda s, run, row, bad: review.add_question(s, PROJECT, run, {"after_id": row.id, "text": "a", "group": bad}),
     lambda s, run, row, bad: review.split_question(s, PROJECT, run, {"id": row.id, "texts": ["a", f"b{bad}"]}),
-], ids=["edit-text", "edit-number", "edit-group", "add-text", "add-number", "add-group", "split-text"])
+], ids=["edit-text", "edit-number", "add-text", "add-number", "split-text"])
 def test_writes_refuse_characters_the_database_or_the_workbook_cannot_take(session_factory, write, bad):
     with session_factory() as session:
         run = make_run(session)
@@ -447,12 +459,12 @@ def test_edit_of_a_row_of_another_run_is_not_found(session_factory):
         assert refused(review.edit_question, session, PROJECT, run, foreign.id, {"text": "x"}).status == 404
 
 
-def test_edit_can_clear_the_group(session_factory):
+def test_edit_of_the_text_and_the_number_keeps_the_group(session_factory):
     with session_factory() as session:
         run = make_run(session)
         row = make_row(session, run, 1, group="A")
-        review.edit_question(session, PROJECT, run, row.id, {"group": None})
-        assert row.group is None
+        review.edit_question(session, PROJECT, run, row.id, {"text": "New?", "number": "9"})
+        assert row.group == "A"
 
 
 # ------------------------------------------------------------------ numbers and order
@@ -515,13 +527,22 @@ def test_add_after_a_row_copies_its_place_and_generates_a_number(session_factory
             "G", "File note", {"file": XLSX, "sheet": "Access", "row": None})
 
 
-def test_add_with_a_number_and_group_from_the_body(session_factory):
+def test_add_with_a_number_from_the_body_takes_the_group_of_the_anchor(session_factory):
     with session_factory() as session:
         run = make_run(session)
         anchor = make_row(session, run, 1, group="G")
-        added = review.add_question(session, PROJECT, run,
-                                    {"after_id": anchor.id, "text": "new", "number": "7.2", "group": "H"})
-        assert (added.client_number, added.number_generated, added.group, added.ordinal) == ("7.2", False, "H", 2)
+        added = review.add_question(session, PROJECT, run, {"after_id": anchor.id, "text": "new", "number": "7.2"})
+        assert (added.client_number, added.number_generated, added.group, added.ordinal) == ("7.2", False, "G", 2)
+
+
+@pytest.mark.parametrize("group", ["H", "", None], ids=["name", "empty", "null"])
+def test_add_refuses_a_group_in_the_body(session_factory, group):
+    with session_factory() as session:
+        run = make_run(session)
+        anchor = make_row(session, run, 1, group="G")
+        error = refused(review.add_question, session, PROJECT, run, {"after_id": anchor.id, "text": "new", "group": group})
+        assert (error.status, error.message) == (400, "body must be an object with after_id, number, text")
+        assert [r.text_original for r in rows_of(session, run)] == ["Q?"]
 
 
 @pytest.mark.parametrize("body, status", [
@@ -916,34 +937,21 @@ def test_group_contexts_match_the_stored_name_exactly(session_factory, group, st
 
 
 @pytest.mark.parametrize("group", STORED_GROUPS, ids=STORED_IDS)
-@pytest.mark.parametrize("sent", [str, str.strip], ids=["as-stored", "trimmed"])
-def test_add_keeps_the_stored_group_of_the_anchor(session_factory, group, sent):
+def test_add_keeps_the_stored_group_of_the_anchor(session_factory, group):
     with session_factory() as session:
         run = make_run(session)
         anchor = make_row(session, run, 1, file=DOCX, group=group)
-        added = review.add_question(session, PROJECT, run,
-                                    {"after_id": anchor.id, "text": "new", "group": sent(group)})
+        added = review.add_question(session, PROJECT, run, {"after_id": anchor.id, "text": "new"})
         assert added.group == group
 
 
 @pytest.mark.parametrize("group", STORED_GROUPS, ids=STORED_IDS)
-@pytest.mark.parametrize("sent", [str, str.strip], ids=["as-stored", "trimmed"])
-def test_edit_keeps_the_stored_group_when_the_name_is_unchanged(session_factory, group, sent):
+def test_edit_keeps_the_stored_group(session_factory, group):
     with session_factory() as session:
         run = make_run(session)
         row = make_row(session, run, 1, file=DOCX, group=group)
-        review.edit_question(session, PROJECT, run, row.id, {"text": "new", "group": sent(group)})
+        review.edit_question(session, PROJECT, run, row.id, {"text": "new"})
         assert row.group == group
-
-
-def test_add_refuses_a_new_group_name_with_a_line_break(session_factory):
-    with session_factory() as session:
-        run = make_run(session)
-        anchor = make_row(session, run, 1, group=STORED_GROUPS[0])
-        error = refused(review.add_question, session, PROJECT, run,
-                        {"after_id": anchor.id, "text": "new", "group": "Other\nname"})
-        assert (error.status, error.message) == (400, "group is text without control characters")
-        assert len(rows_of(session, run)) == 1
 
 
 # ------------------------------------------------------------------ merge keeps the file contexts
@@ -1150,13 +1158,11 @@ def stored_groups(session, run):
     return sorted(run.review_group_contexts)
 
 
-@pytest.mark.parametrize("row, group, left", [(2, "C", ["A"]), (2, None, ["A"]), (0, "C", ["A", "B"])],
-                         ids=["last-row-renamed", "last-row-ungrouped", "one-of-two-renamed"])
-def test_a_group_rename_drops_the_contexts_of_a_group_without_a_row(session_factory, row, group, left):
+def test_an_edit_keeps_the_contexts_of_every_group(session_factory):
     with session_factory() as session:
         run, rows, _ = grouped_run(session)
-        review.edit_question(session, PROJECT, run, rows[row].id, {"group": group})
-        assert stored_groups(session, run) == left
+        review.edit_question(session, PROJECT, run, rows[2].id, {"text": "reworded?"})
+        assert stored_groups(session, run) == ["A", "B"]
 
 
 @pytest.mark.parametrize("gone, left", [([0], ["A", "B"]), ([0, 1], ["B"]), ([0, 1, 2], [])],
@@ -1202,8 +1208,7 @@ def test_edit_of_the_text_clears_the_marks_in_both_directions(session_factory):
         assert marks(session, run) == {"one": False, "rewritten": False, "three": False, "four": False, "five": True}
 
 
-@pytest.mark.parametrize("body", [{"text": "  two  "}, {"number": "7"}, {"group": "H"}],
-                         ids=["same-text", "number", "group"])
+@pytest.mark.parametrize("body", [{"text": "  two  "}, {"number": "7"}], ids=["same-text", "number"])
 def test_edit_that_keeps_the_text_keeps_the_marks(session_factory, body):
     with session_factory() as session:
         run, rows = marked_rows(session)
@@ -1307,12 +1312,12 @@ def test_edit_of_the_first_row_to_equal_a_later_one_points_the_later_row_at_it(s
         assert targets(session, run) == {"other!": None, "Who owns it?": None, "Other": "other!"}
 
 
-def test_edit_of_a_number_or_a_group_leaves_the_marks_as_they_are(session_factory):
+def test_edit_of_a_number_leaves_the_marks_as_they_are(session_factory):
     with session_factory() as session:
         run = make_run(session)
         one = make_row(session, run, 1, text="same")
         make_row(session, run, 2, text="same", duplicate_of_id=one.id)
-        review.edit_question(session, PROJECT, run, one.id, {"number": "9", "group": "G"})
+        review.edit_question(session, PROJECT, run, one.id, {"number": "9"})
         assert [r.duplicate_of_id for r in rows_of(session, run)] == [None, one.id]
 
 

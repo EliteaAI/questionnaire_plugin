@@ -15,13 +15,12 @@ const DEBOUNCE_MS = 400
 // The limits of the server for one field, one search and one level of contexts.
 const TEXT_MAX = 4000
 const NUMBER_MAX = 64
-const GROUP_MAX = 255
 const SEARCH_MAX = 200
 const CONTEXTS_MAX = 20
 // The largest page of the contexts list.
 const CONTEXTS_PAGE = 200
 const DASH = '–'
-const NO_QUERY = { group: '', file: '', duplicates: false, excluded: false, q: '', offset: 0 }
+const NO_QUERY = { group: '', file: '', duplicates: false, q: '', offset: 0 }
 const COLUMNS = [
   { label: 'No.', minWidth: 56 }, { label: 'Question', width: '38%' }, { label: 'Group', minWidth: 100 },
   { label: 'File context', width: '18%' }, { label: 'Source location', minWidth: 140 },
@@ -45,9 +44,8 @@ const sourcePlace = location => {
 
 function startValues(kind, row) {
   if (kind === 'split') return { first: row.text_original, second: '' }
-  const group = row.group || ''
-  if (kind === 'add') return { text: '', number: '', group }
-  return { text: row.text_original, number: row.client_number || '', group }
+  if (kind === 'add') return { text: '', number: '' }
+  return { text: row.text_original, number: row.client_number || '' }
 }
 
 // The write of a question dialog as [path, body, method], or null while there is nothing the server would take.
@@ -58,16 +56,15 @@ function questionWrite(kind, row, values) {
   }
   const text = values.text.trim()
   const number = values.number.trim()
-  const group = values.group.trim() || null
   if (!text) return null
-  if (kind === 'add') return ['questions', { after_id: row.id, text, group, ...(number && { number }) }]
+  // A new row takes the group of the row it follows, and the group of a row is never edited.
+  if (kind === 'add') return ['questions', { after_id: row.id, text, ...(number && { number }) }]
   // A number can be replaced, but the server has no way to remove one.
   if (!number && row.client_number) return null
   const before = startValues(kind, row)
   const body = {}
   if (text !== before.text.trim()) body.text = text
   if (number !== before.number.trim()) body.number = number
-  if (values.group.trim() !== before.group.trim()) body.group = group
   return Object.keys(body).length > 0 ? [`questions/${row.id}`, body, apiPatch] : null
 }
 
@@ -110,7 +107,6 @@ function QuestionDialog({ kind, row, blocked, error, onSave, onClose }) {
         <>
           {input('review-text', 'Question', 'text', TEXT_MAX, true)}
           {input('review-number', kind === 'add' ? 'Number (leave empty to generate one)' : 'Number', 'number', NUMBER_MAX)}
-          {input('review-question-group', 'Group', 'group', GROUP_MAX)}
         </>
       )}
     </ReviewDialog>
@@ -271,13 +267,13 @@ function ReviewRow({ row, readOnly, blocked, selected, onSelect, onOpen }) {
 
 // The extracted questions of a run before they are confirmed. `version` changes when the rows must be read again.
 // `onBusy` gets true when a write starts and false when it ends, so the page can hold back what must come after it.
-// `heldUntil` is a ref with the time, on the browser clock, when the lock of the last successful renewal runs out.
-// `onExpired` renews that lock when a write finds that the time has passed.
 // `summaryRead` is true when `groups`, `files` and `groupContexts` come from a read that is still current.
+// `summaryRevision` is the revision of that summary read. Every write sends the revision of the read that its row
+// dialog or its bulk action came from, or `summaryRevision` for the group contexts, which come from the summary.
 // `onUnread` gets true while the rows are being read and after a read that failed, and false when they are current.
 export default function ReviewTable({
-  runId, readOnly, heldUntil, summaryRead, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused,
-  onExpired, onBusy, onUnread,
+  runId, readOnly, summaryRead, summaryRevision, groups = [], files = [], groupContexts = {}, version, onChanged,
+  onRefused, onBusy, onUnread,
 }) {
   const [query, setQuery] = useState(NO_QUERY)
   const [search, setSearch] = useState('')
@@ -298,20 +294,13 @@ export default function ReviewTable({
     return () => clearTimeout(timer)
   }, [search])
 
-  // A dialog that was open while the page had no lock can hold values from before the changes of another editor,
-  // so it never saves again: the user opens it again.
-  useEffect(() => {
-    if (readOnly) setDialog(prev => prev && { ...prev, stale: true })
-  }, [readOnly])
-
   useEffect(() => {
     const controller = new AbortController()
-    const { offset, group, file, duplicates, excluded, q } = query
+    const { offset, group, file, duplicates, q } = query
     const params = new URLSearchParams({ limit: PAGE_SIZE, offset })
     if (group) params.set('group', group)
     if (file) params.set('file', file)
     if (duplicates) params.set('duplicates', '1')
-    if (excluded) params.set('excluded', '1')
     if (q) params.set('q', q)
     setLoading(true)
     apiGet(`/runs/${runId}/review/questions?${params}`, { signal: controller.signal })
@@ -338,7 +327,7 @@ export default function ReviewTable({
   const rows = page.items.filter(row => picked.includes(row.id))
   const ids = rows.map(row => row.id)
   const mergeable = canMerge(rows)
-  const filtered = Boolean(query.group || query.file || query.duplicates || query.excluded || query.q)
+  const filtered = Boolean(query.group || query.file || query.duplicates || query.q)
   // No dialog opens and no bulk action runs while the rows are being read, or after a read that failed: the user
   // would act on old rows, and a dialog from an old row could save old values over newer ones.
   const unread = loading || Boolean(loadError)
@@ -349,33 +338,34 @@ export default function ReviewTable({
     setPicked([])
   }
   const select = (id, on) => setPicked(prev => (on ? [...prev, id] : prev.filter(item => item !== id)))
+  // A dialog keeps the revision of the read that it was opened on, so a change made after that read is refused.
   const openDialog = next => {
     setError(null)
-    setDialog(next)
+    setDialog(next && { ...next, revision: next.kind === 'groupContexts' ? summaryRevision : page.revision })
   }
 
-  // A refused write keeps the dialog open. The rows are read again after every write that was sent. No write is sent
-  // once the lock has run out: a dialog is marked as outdated, a write without a dialog says that nothing changed, and
-  // the lock is renewed at once, so that the user can try again without waiting for the next renewal of the page.
+  // A refused write keeps the dialog open. The rows are read again after every write that was sent. A 409 that
+  // carries a revision means the list changed after the read of this dialog or of the page: the dialog is marked as
+  // outdated and never saves again, and a bulk action says that nothing was changed.
   // `section` is the part of the run routes in front of `path`.
   async function save(path, body, method = apiPost, section = 'review/') {
-    // Checked at the time of the write: after a sleep it can come before any renewal, or after a late answer to a
-    // renewal that was sent before the sleep.
-    if (Date.now() > heldUntil.current) {
-      if (dialog) setDialog({ ...dialog, stale: true })
-      else setError('The edit lock was too old, so nothing was changed. Check the list and try again.')
-      onExpired()
-      return
-    }
+    const revision = dialog ? dialog.revision : page.revision
     setBusy(true)
     onBusy(true)
     setError(null)
     try {
-      await method(`/runs/${runId}/${section}${path}`, body)
+      await method(`/runs/${runId}/${section}${path}${revision == null ? '' : `?revision=${revision}`}`, body)
       setDialog(null)
       setPicked([])
     } catch (err) {
-      setError(err.message)
+      if (err.status === 409 && err.body?.revision != null) {
+        if (dialog) setDialog({ ...dialog, stale: true })
+        setError(dialog
+          ? 'The list changed since you opened this. Close it and open it again.'
+          : 'The list changed, so nothing was changed. Check the list and try again.')
+      } else {
+        setError(err.message)
+      }
       onRefused(err)
     }
     setBusy(false)
@@ -383,11 +373,8 @@ export default function ReviewTable({
     onChanged()
   }
 
-  const lost = dialog?.stale && 'The edit lock was lost while this dialog was open. Close it and open it again to save.'
-  // While the lock is gone, the refusal of a write says more than the note about the lost lock.
   const frame = {
-    blocked: readOnly || busy || Boolean(dialog?.stale), error: (readOnly && error) || lost || error,
-    onSave: save, onClose: () => openDialog(null),
+    blocked: readOnly || busy || Boolean(dialog?.stale), error, onSave: save, onClose: () => openDialog(null),
   }
 
   return (
@@ -414,10 +401,6 @@ export default function ReviewTable({
         <FormControlLabel
           label="Possible duplicates"
           control={<Checkbox size="small" checked={query.duplicates} onChange={event => show({ duplicates: event.target.checked })} />}
-        />
-        <FormControlLabel
-          label="Excluded only"
-          control={<Checkbox size="small" checked={query.excluded} onChange={event => show({ excluded: event.target.checked })} />}
         />
       </Box>
       {!readOnly && (

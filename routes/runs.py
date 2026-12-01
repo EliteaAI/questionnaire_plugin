@@ -8,6 +8,8 @@ the run (PLAN.md §9.6); the worker uses it for every platform call of that run 
 runner deletes it on a terminal state.
 """
 
+import re
+
 import flask
 from sqlalchemy import case, func, select
 
@@ -52,8 +54,21 @@ def run_or_404(session, actor, run_id):
 
 
 def review_refusal(exc: review.ReviewRefused):
-    """The answer to a refused review call; a 409 of another editor's lock names that editor."""
-    return _error(exc.status, exc.message, **({"editor": exc.editor} if exc.editor else {}))
+    """The answer to a refused review call; a 409 of another editor's lock names that editor, and a 409 of a stale
+    write carries the current revision, which may be 0, so it is tested with ``is not None``."""
+    extra = {"editor": exc.editor} if exc.editor else {}
+    if exc.revision is not None:
+        extra["revision"] = exc.revision
+    return _error(exc.status, exc.message, **extra)
+
+
+def seen_revision() -> int | None:
+    """The ``revision`` query value as a number, or ``None`` when it is missing or is not one to ten ASCII digits.
+
+    ``re.fullmatch`` with ``[0-9]`` and not ``str.isdigit``: ``isdigit`` accepts characters such as ``²`` that
+    ``int`` cannot read, and that would end as a 500. Ten digits keep the number far from any overflow."""
+    value = flask.request.args.get("revision", "")
+    return int(value) if re.fullmatch(r"[0-9]{1,10}", value) else None
 
 
 def review_editor_name(module, actor, run_id) -> str | None:
@@ -143,6 +158,8 @@ class Route:
 
     @web.route("/backend/runs/<int:run_id>/start", methods=["POST"])
     def api_run_start(self, run_id):
+        """Start a draft run, or confirm the questions of a run in review. Confirm needs the ``revision`` of the
+        caller's last read of the review, like a review write, but does not add to it. A draft start ignores it."""
         actor = current_actor()
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)
@@ -154,7 +171,7 @@ class Route:
                 return _error(409, f"run is {run.status}")
             if after_review:
                 try:
-                    review.confirm_check(session, actor.project_id, run, actor.user_id, utcnow())
+                    review.confirm_check(session, actor.project_id, run, actor.user_id, utcnow(), seen_revision())
                 except review.ReviewRefused as exc:
                     return review_refusal(exc)
             if not after_review and not run.files:
@@ -300,19 +317,27 @@ class Route:
     @web.route("/backend/runs/<int:run_id>/questions/<int:question_id>/contexts", methods=["PUT"])
     def api_run_question_contexts(self, run_id, question_id):
         """Attach contexts to one question before answering starts: ``{"context_ids": [id]}``. While the questions
-        are in review the call takes the review lock like every review write, so the one-editor rule has no side door."""
+        are in review the call takes the review lock and needs the ``revision`` of the caller's last read like every
+        review write, so the one-editor rule has no side door; an accepted change adds 1 to the revision. Outside
+        review it needs no revision. The run row is locked before the status decides which of the two applies, so
+        the worker that parks the run in review cannot slip in between."""
         actor = current_actor()
         try:
             context_ids = validate_context_ids(_json_body())
         except ContextError as exc:
             return _error(400, str(exc))
+        seen = seen_revision()
         name = review_editor_name(self, actor, run_id)
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)
-            if run.status == lifecycle.REVIEW_PENDING:
+            session.refresh(run, with_for_update=True)
+            in_review = run.status == lifecycle.REVIEW_PENDING
+            if in_review:
                 try:
                     review.claim(session, actor.project_id, run.id, actor.user_id, name, utcnow())
+                    review.check_revision(run, seen)
                 except review.ReviewRefused as exc:
+                    session.rollback()
                     return review_refusal(exc)
             question = scoped_get(session, RunQuestion, actor.project_id, question_id)
             if question is None or question.run_id != run.id:
@@ -326,6 +351,8 @@ class Route:
             except AttachRefused:
                 session.rollback()
                 return _error(409, "answering has started")
+            if in_review:
+                review.bump_revision(run)
             session.commit()
             session.refresh(question)
             body = question_dict(question)

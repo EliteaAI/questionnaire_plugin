@@ -124,8 +124,16 @@ def write_call(name, rid, ids, context):
 
 
 def send(c, call, user=EDITOR, project=P1):
+    """One review write with the revision that a read of the review gives just before, like the page does."""
     method, path, body = call
-    return c.open(path, method=method, json=body, headers=hdr(user, project=project))
+    run_path = "/".join(path.split("/")[:4]) + "/review"
+    read = c.get(run_path, headers=hdr(user, project=project)).get_json() or {}
+    return c.open(path, method=method, json=body, headers=hdr(user, project=project),
+                  query_string={"revision": read.get("revision", 0)})
+
+
+def write(c, method, path, body=None, user=EDITOR):
+    return send(c, (method, path, body), user)
 
 
 def question_rows(sf, rid):
@@ -391,8 +399,8 @@ def test_a_refused_change_by_the_holder_keeps_the_lock(env):
     c, sf, _ = env
     rid, ids = seed(sf)
     assert c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(EDITOR)).status_code == 200
-    refused = c.patch(f"/backend/runs/{rid}/review/questions/{ids['K01']}", json={"text": ""}, headers=hdr(EDITOR))
-    assert refused.status_code == 400, refused.get_json()
+    refused = write(c, "PATCH", f"/backend/runs/{rid}/review/questions/{ids['K01']}", {"text": ""})
+    assert refused.status_code == 400 and refused.get_json()["error"] != "revision is required: reload the page"
     assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
 
 
@@ -402,16 +410,14 @@ def test_a_refused_change_by_the_holder_keeps_the_lock(env):
 def test_saved_review_changes_show_after_the_user_leaves_and_comes_back(env):
     c, sf, _ = env
     rid, ids = seed(sf)
-    edited = c.patch(f"/backend/runs/{rid}/review/questions/{ids['K01']}",
-                     json={"text": "Is there a written handbook?", "number": "K-01", "group": "Policy"}, headers=hdr(EDITOR))
+    edited = write(c, "PATCH", f"/backend/runs/{rid}/review/questions/{ids['K01']}",
+                   {"text": "Is there a written handbook?", "number": "K-01"})
     assert edited.status_code == 200, edited.get_json()
     assert (edited.get_json()["client_number"], edited.get_json()["review_state"]) == ("K-01", "edited")
-    added = c.post(f"/backend/runs/{rid}/review/questions", json={"after_id": ids["K01"], "text": "Is there a deputy?"},
-                   headers=hdr(EDITOR))
+    added = write(c, "POST", f"/backend/runs/{rid}/review/questions", {"after_id": ids["K01"], "text": "Is there a deputy?"})
     assert added.status_code == 201 and added.get_json()["client_number"] == "gen-1", added.get_json()
     assert added.get_json()["number_generated"] is True and added.get_json()["review_state"] == "added"
-    split = c.post(f"/backend/runs/{rid}/review/split", json={"id": ids["W01"], "texts": ["Who approves it?", "When?"]},
-                   headers=hdr(EDITOR))
+    split = write(c, "POST", f"/backend/runs/{rid}/review/split", {"id": ids["W01"], "texts": ["Who approves it?", "When?"]})
     assert split.status_code == 200, split.get_json()
     assert [i["client_number"] for i in split.get_json()["items"]] == ["W01", "gen-2"]
     assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(EDITOR)).status_code == 204
@@ -427,15 +433,15 @@ def test_saved_review_changes_show_after_the_user_leaves_and_comes_back(env):
 def test_delete_exclude_and_include_report_how_many_rows_changed(env):
     c, sf, _ = env
     rid, ids = seed(sf)
-    excluded = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": [ids["K01"], ids["W01"]]}, headers=hdr(EDITOR))
+    excluded = write(c, "POST", f"/backend/runs/{rid}/review/exclude", {"ids": [ids["K01"], ids["W01"]]})
     assert excluded.status_code == 200 and excluded.get_json() == {"updated": 2}, excluded.get_json()
-    included = c.post(f"/backend/runs/{rid}/review/include", json={"ids": [ids["K03"]]}, headers=hdr(EDITOR))
+    included = write(c, "POST", f"/backend/runs/{rid}/review/include", {"ids": [ids["K03"]]})
     assert included.get_json() == {"updated": 1}
-    deleted = c.post(f"/backend/runs/{rid}/review/delete", json={"ids": [ids["K01"]]}, headers=hdr(EDITOR))
+    deleted = write(c, "POST", f"/backend/runs/{rid}/review/delete", {"ids": [ids["K01"]]})
     assert deleted.status_code == 200 and deleted.get_json() == {"deleted": 1}, deleted.get_json()
     assert numbers(c, rid, "?excluded=1") == ["W01"]
     assert numbers(c, rid, "?duplicates=1") == []        # K02 pointed at the deleted K01
-    missing = c.post(f"/backend/runs/{rid}/review/delete", json={"ids": [ids["K01"]]}, headers=hdr(EDITOR))
+    missing = write(c, "POST", f"/backend/runs/{rid}/review/delete", {"ids": [ids["K01"]]})
     assert missing.status_code == 404 and missing.get_json()["error"] == "question not found"
 
 
@@ -445,31 +451,31 @@ def test_delete_exclude_and_include_report_how_many_rows_changed(env):
 def test_bulk_writes_refuse_bad_ids(env, ids_of):
     c, sf, _ = env
     rid, ids = seed(sf)
-    refused = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": ids_of(ids)}, headers=hdr(EDITOR))
-    assert refused.status_code == 400, refused.get_json()
+    refused = write(c, "POST", f"/backend/runs/{rid}/review/exclude", {"ids": ids_of(ids)})
+    assert refused.status_code == 400 and refused.get_json()["error"] != "revision is required: reload the page"
 
 
 def test_bulk_write_takes_200_ids_and_refuses_an_id_of_another_run(env):
     c, sf, _ = env
     rid, ids = seed(sf)
     _other, other_ids = seed(sf)
-    refused = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": [ids["K01"], other_ids["K01"]]}, headers=hdr(EDITOR))
+    refused = write(c, "POST", f"/backend/runs/{rid}/review/exclude", {"ids": [ids["K01"], other_ids["K01"]]})
     assert refused.status_code == 404, refused.get_json()
-    at_cap = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": list(range(1, 201))}, headers=hdr(EDITOR))
+    at_cap = write(c, "POST", f"/backend/runs/{rid}/review/exclude", {"ids": list(range(1, 201))})
     assert at_cap.status_code == 404, at_cap.get_json()        # within the cap: refused only for the unknown ids
 
 
 def test_merge_joins_rows_of_one_sheet_and_refuses_two_sheets(env):
     c, sf, _ = env
     rid, ids = seed(sf)
-    refused = c.post(f"/backend/runs/{rid}/review/merge", json={"ids": [ids["K02"], ids["K03"]]}, headers=hdr(EDITOR))
+    refused = write(c, "POST", f"/backend/runs/{rid}/review/merge", {"ids": [ids["K02"], ids["K03"]]})
     assert refused.status_code == 400 and refused.get_json()["error"] == "rows must be in one file and sheet"
-    merged = c.post(f"/backend/runs/{rid}/review/merge", json={"ids": [ids["K02"], ids["K01"]]}, headers=hdr(EDITOR))
+    merged = write(c, "POST", f"/backend/runs/{rid}/review/merge", {"ids": [ids["K02"], ids["K01"]]})
     assert merged.status_code == 200, merged.get_json()
     body = merged.get_json()
     assert (body["client_number"], body["review_state"], body["note"]) == ("K01", "merged", "Merged numbers: K02")
     assert body["text_original"] == "Is there a handbook?\n\nHow often is it reviewed?"
-    docx = c.post(f"/backend/runs/{rid}/review/merge", json={"ids": [ids["W01"], ids["W02"]]}, headers=hdr(EDITOR))
+    docx = write(c, "POST", f"/backend/runs/{rid}/review/merge", {"ids": [ids["W01"], ids["W02"]]})
     assert docx.status_code == 200 and docx.get_json()["client_number"] == "W01", docx.get_json()
     assert numbers(c, rid) == ["K01", "K03", "W01"]
 
@@ -478,21 +484,18 @@ def test_row_and_group_contexts_are_saved_on_the_review(env):
     c, sf, _ = env
     rid, ids = seed(sf)
     context = context_id(c)
-    rows = c.post(f"/backend/runs/{rid}/review/contexts", json={"ids": [ids["K01"], ids["K02"]], "context_ids": [context]},
-                  headers=hdr(EDITOR))
+    rows = write(c, "POST", f"/backend/runs/{rid}/review/contexts", {"ids": [ids["K01"], ids["K02"]], "context_ids": [context]})
     assert rows.status_code == 200 and rows.get_json() == {"updated": 2}, rows.get_json()
-    group = c.post(f"/backend/runs/{rid}/review/group-contexts", json={"group": "Vendor", "context_ids": [context]},
-                   headers=hdr(EDITOR))
+    group = write(c, "POST", f"/backend/runs/{rid}/review/group-contexts", {"group": "Vendor", "context_ids": [context]})
     assert group.status_code == 200, group.get_json()
     version_ids = group.get_json()["context_version_ids"]
     assert group.get_json()["group"] == "Vendor" and len(version_ids) == 1
     assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["group_contexts"] == {"Vendor": version_ids}
     listed = c.get(f"/backend/runs/{rid}/review/questions?group=Vendor", headers=hdr(VIEWER)).get_json()["items"]
     assert [i["context_version_ids"] for i in listed] == [version_ids, version_ids]
-    unknown = c.post(f"/backend/runs/{rid}/review/group-contexts", json={"group": "Nobody", "context_ids": [context]},
-                     headers=hdr(EDITOR))
+    unknown = write(c, "POST", f"/backend/runs/{rid}/review/group-contexts", {"group": "Nobody", "context_ids": [context]})
     assert unknown.status_code == 404, unknown.get_json()
-    gone = c.post(f"/backend/runs/{rid}/review/contexts", json={"ids": [ids["K01"]], "context_ids": [999]}, headers=hdr(EDITOR))
+    gone = write(c, "POST", f"/backend/runs/{rid}/review/contexts", {"ids": [ids["K01"]], "context_ids": [999]})
     assert gone.status_code == 400, gone.get_json()
 
 
@@ -503,7 +506,7 @@ def test_question_list_names_the_contexts_of_each_row_and_keeps_the_other_fields
     before = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"]
     assert [i["context_ids"] for i in before] == [[]] * 5
     url = f"/backend/runs/{rid}/questions/{ids['K01']}/contexts"
-    saved = c.put(url, json={"context_ids": [context]}, headers=hdr(EDITOR))
+    saved = write(c, "PUT", url, {"context_ids": [context]})
     assert saved.status_code == 200, saved.get_json()
     version_ids = saved.get_json()["context_version_ids"]
     assert c.delete(f"/backend/contexts/{context}", headers=hdr(ADMIN)).status_code < 300
@@ -512,7 +515,7 @@ def test_question_list_names_the_contexts_of_each_row_and_keeps_the_other_fields
     assert set(listed[0]) == set(saved.get_json()) | {"context_ids"}
     assert listed[0] == {**before[0], "context_version_ids": version_ids, "context_ids": [context]}
     assert listed[1:] == before[1:]
-    dropped = c.put(url, json={"context_ids": []}, headers=hdr(EDITOR))
+    dropped = write(c, "PUT", url, {"context_ids": []})
     assert dropped.status_code == 200, dropped.get_json()
     again = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"]
     assert again == before
@@ -532,7 +535,7 @@ def over_limit_question(c, sf, attach, file_chars=1900):
         s.get(RunQuestion, ids["K01"]).file_context = "f" * file_chars
         s.commit()
     url = f"/backend/runs/{rid}/questions/{ids['K01']}/contexts"
-    saved = c.put(url, json={"context_ids": attach}, headers=hdr(EDITOR))
+    saved = write(c, "PUT", url, {"context_ids": attach})
     assert saved.status_code == 200, saved.get_json()
     with sf() as s:
         set_setting(s, P1, "context.max_chars_per_question", 2000, EDITOR)
@@ -544,9 +547,9 @@ def test_question_contexts_can_be_removed_while_the_joined_text_is_over_the_limi
     c, sf, _ = env
     first, second = sized_context(c, "First", 1500), sized_context(c, "Second", 1500)
     url = over_limit_question(c, sf, [first, second])
-    fewer = c.put(url, json={"context_ids": [first]}, headers=hdr(EDITOR))
+    fewer = write(c, "PUT", url, {"context_ids": [first]})
     assert fewer.status_code == 200 and len(fewer.get_json()["context_version_ids"]) == 1, fewer.get_json()
-    none = c.put(url, json={"context_ids": []}, headers=hdr(EDITOR))
+    none = write(c, "PUT", url, {"context_ids": []})
     assert none.status_code == 200 and none.get_json()["context_version_ids"] == [], none.get_json()
 
 
@@ -554,8 +557,8 @@ def test_question_contexts_swap_that_grows_over_the_limit_is_refused(env):
     c, sf, _ = env
     small, large = sized_context(c, "Small", 100), sized_context(c, "Large", 1500)
     url = over_limit_question(c, sf, [small], file_chars=1000)
-    swapped = c.put(url, json={"context_ids": [large]}, headers=hdr(EDITOR))
-    assert swapped.status_code == 400, swapped.get_json()
+    swapped = write(c, "PUT", url, {"context_ids": [large]})
+    assert swapped.status_code == 400 and swapped.get_json()["error"] != "revision is required: reload the page"
     rid = url.split("/")[3]
     stored = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"][0]
     assert stored["context_ids"] == [small]
@@ -565,8 +568,8 @@ def test_question_contexts_added_over_the_limit_are_refused(env):
     c, sf, _ = env
     large = sized_context(c, "Large", 1500)
     url = over_limit_question(c, sf, [])
-    added = c.put(url, json={"context_ids": [large]}, headers=hdr(EDITOR))
-    assert added.status_code == 400, added.get_json()
+    added = write(c, "PUT", url, {"context_ids": [large]})
+    assert added.status_code == 400 and added.get_json()["error"] != "revision is required: reload the page"
 
 
 def test_edit_of_an_unknown_question_is_not_found(env):
@@ -677,3 +680,39 @@ def test_a_new_run_reads_revision_zero(env):
     rid, _ids = seed(sf)
     assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["revision"] == 0
     assert c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["revision"] == 0
+
+
+def question_contexts_call(c, rid, ids):
+    return "PUT", f"/backend/runs/{rid}/questions/{ids['K01']}/contexts", {"context_ids": [context_id(c)]}
+
+
+def test_a_stale_write_answers_409_with_the_current_revision_even_when_it_is_zero(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    refused = send_revision(c, write_call("edit", rid, ids, 1), 5)
+    assert refused.status_code == 409 and refused.get_json()["revision"] == 0, refused.get_json()
+
+
+def test_question_contexts_in_review_need_the_current_revision_and_add_one(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=3)
+    call = question_contexts_call(c, rid, ids)
+    before = question_rows(sf, rid)
+    missing = send_revision(c, call, None)
+    assert missing.status_code == 400 and missing.get_json()["error"] == "revision is required: reload the page"
+    stale = send_revision(c, call, 2)
+    assert stale.status_code == 409 and stale.get_json()["revision"] == 3, stale.get_json()
+    # The refusals rolled back the lock they took, and nothing else changed.
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (None, None) and revision_of(sf, rid) == 3
+    done = send_revision(c, call, 3)
+    assert done.status_code == 200, done.get_json()
+    assert revision_of(sf, rid) == 4 and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+    assert send_revision(c, call, 3).status_code == 409 and revision_of(sf, rid) == 4
+
+
+def test_question_contexts_of_a_draft_run_need_no_revision_and_leave_it_as_it_is(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, status=lifecycle.DRAFT, review_revision=3)
+    done = send_revision(c, question_contexts_call(c, rid, ids), None)
+    assert done.status_code == 200, done.get_json()
+    assert revision_of(sf, rid) == 3 and stored_lock(sf, rid) == (None, None)

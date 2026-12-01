@@ -128,10 +128,14 @@ def release(session: Session, project_id: int, run_id: int, user_id: int) -> boo
     return done.rowcount == 1
 
 
-def confirm_check(session: Session, project_id: int, run: Run, user_id: int, now: dt.datetime) -> None:
-    """Refuse the start of answering, or clear the lock. The caller holds ``run`` with ``FOR UPDATE``."""
+def confirm_check(session: Session, project_id: int, run: Run, user_id: int, now: dt.datetime,
+                  seen: int | None) -> None:
+    """Refuse the start of answering, or clear the lock. The caller holds ``run`` with ``FOR UPDATE``. The checks
+    run in this order: the holder of the lock, the revision of the caller's last read (``seen``), then whether a
+    question is left. Confirm never adds to the revision: the run leaves review, so no later write can use it."""
     if lock_live(run, now) and run.review_editor_id != user_id:
         raise ReviewRefused(409, HELD, _holder(run))
+    check_revision(run, seen)
     left = session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id,
                                          RunQuestion.excluded_by_user.is_(False))
                            .with_only_columns(func.count())).scalar_one()
@@ -254,21 +258,6 @@ def _number(value: Any) -> str:
     return value
 
 
-def _group(value: Any, stored: str | None = None) -> str | None:
-    """A group name, or ``None`` for a row without a group. A value equal to ``stored``, the group of the row or of
-    its anchor, as it is or trimmed, means that stored name: extraction keeps line breaks and edge spaces."""
-    if value is None:
-        return None
-    if stored is not None and value in (stored, stored.strip()):
-        return stored
-    if not isinstance(value, str) or _has_control(value):
-        raise ReviewRefused(400, "group is text without control characters")
-    value = value.strip()
-    if not 1 <= len(value) <= MAX_GROUP_CHARS:
-        raise ReviewRefused(400, f"group is 1 to {MAX_GROUP_CHARS} characters")
-    return value
-
-
 def _id(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= MAX_ID:
         raise ReviewRefused(400, f"{field} is a question id")
@@ -343,7 +332,7 @@ def _new_row_after(session: Session, project_id: int, run: Run, anchor: RunQuest
 
 
 def _remove(session: Session, project_id: int, run: Run, ids: list[int], *, delete_rows: bool = True) -> int:
-    """Delete the rows ``ids``, or with ``delete_rows=False`` keep them because only their text or group changed.
+    """Delete the rows ``ids``, or with ``delete_rows=False`` keep them because only their text changed.
     Either way the duplicate marks that point at ``ids`` are cleared first, so no row points at a gone row or at
     another text, and a group without a row loses its review contexts. Returns how many rows went."""
     scope = (RunQuestion.project_id == project_id, RunQuestion.run_id == run.id)
@@ -381,10 +370,10 @@ def _mark_duplicates(session: Session, project_id: int, run: Run, row: RunQuesti
 
 
 def edit_question(session: Session, project_id: int, run: Run, question_id: int, payload: Any) -> RunQuestion:
-    """``{"text"?, "number"?, "group"?}``. A new text drops the translation, which no longer matches it, and the
-    duplicate marks from and to the row, then marks the row again when it equals another question of the run; a
-    typed number is the user's, so it is no longer marked generated."""
-    body = _body(payload, set(), {"text", "number", "group"})
+    """``{"text"?, "number"?}``; the group of a row is never edited. A new text drops the translation, which no
+    longer matches it, and the duplicate marks from and to the row, then marks the row again when it equals another
+    question of the run; a typed number is the user's, so it is no longer marked generated."""
+    body = _body(payload, set(), {"text", "number"})
     if not body:
         raise ReviewRefused(400, "nothing to change")
     changes: dict[str, Any] = {}
@@ -393,8 +382,6 @@ def edit_question(session: Session, project_id: int, run: Run, question_id: int,
     if "number" in body:
         changes.update(client_number=_number(body["number"]), number_generated=False)
     [row] = _rows(session, project_id, run, [_id(question_id, "id")])
-    if "group" in body:
-        changes["group"] = _group(body["group"], row.group)
     reworded = changes.get("text_original", row.text_original) != row.text_original
     for key, value in changes.items():
         setattr(row, key, value)
@@ -407,19 +394,18 @@ def edit_question(session: Session, project_id: int, run: Run, question_id: int,
 
 
 def add_question(session: Session, project_id: int, run: Run, payload: Any) -> RunQuestion:
-    """``{"after_id", "text", "number"?, "group"?}``: a new row after the anchor row; no number gives a generated one.
-    A text that equals another question of the run marks the new row as a possible duplicate."""
-    body = _body(payload, {"after_id", "text"}, {"number", "group"})
+    """``{"after_id", "text", "number"?}``: a new row after the anchor row, in the group of the anchor; no number
+    gives a generated one. A text that equals another question of the run marks the new row as a possible duplicate."""
+    body = _body(payload, {"after_id", "text"}, {"number"})
     text = _text(body["text"])
     number = _number(body["number"]) if body.get("number") is not None else None
     [anchor] = _rows(session, project_id, run, [_id(body["after_id"], "after_id")])
-    values: dict[str, Any] = {"group": _group(body["group"], anchor.group)} if "group" in body else {}
     if number is None:
         number, generated = next_generated_number(session, project_id, run), True
     else:
         generated = False
     row = _new_row_after(session, project_id, run, anchor, text_original=text, client_number=number,
-                         number_generated=generated, review_state="added", **values)
+                         number_generated=generated, review_state="added")
     _mark_duplicates(session, project_id, run, row)
     return row
 

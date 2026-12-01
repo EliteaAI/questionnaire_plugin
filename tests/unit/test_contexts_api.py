@@ -268,10 +268,12 @@ def test_question_attach_in_review_takes_the_review_lock(env, holder):
     rid, qid = new_run_with_question(c, sf, status="review_pending")
     if holder:
         _hold_review(sf, rid, *holder)
-    response = c.put(f"/backend/runs/{rid}/questions/{qid}/contexts", json={"context_ids": [created["id"]]}, headers=hdr(EDITOR))
+    response = c.put(f"/backend/runs/{rid}/questions/{qid}/contexts", json={"context_ids": [created["id"]]}, headers=hdr(EDITOR),
+                     query_string={"revision": 0})
     assert response.status_code == 200, response.get_json()
     with sf() as s:
         run = s.get(Run, rid)
+        assert run.review_revision == 1
         assert run.review_editor_id == EDITOR
         assert run.review_editor_name == ("Ada" if holder == (EDITOR, 60) else f"User {EDITOR}")
         assert as_utc(run.review_lock_until) > utcnow() + dt.timedelta(seconds=100)
@@ -432,7 +434,7 @@ def test_start_after_review_keeps_the_pinned_version_when_the_config_or_a_contex
     assert c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": [second["id"]]},
                  headers=hdr(EDITOR)).status_code == 200
     assert c.delete(f"/backend/contexts/{first['id']}?confirm=true", headers=hdr(ADMIN)).status_code == 200
-    resumed = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    resumed = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0})
     assert resumed.status_code == 202 and resumed.get_json()["status"] == "checking_config"
     with sf() as s:
         assert s.get(Run, rid).config_version_id == version_one

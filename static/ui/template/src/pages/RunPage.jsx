@@ -21,9 +21,7 @@ import {
 
 const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
-// The server frees a review lock that nobody renewed for this long (REVIEW_LOCK_SECONDS in core/runs/review.py).
-const LOCK_LIFETIME_MS = 120000
-// Well inside the lifetime of the lock.
+// Well inside the lifetime of the lock (REVIEW_LOCK_SECONDS in core/runs/review.py).
 const LOCK_MS = 45000
 // The release by the review that was left last. It outlives the page, because the next claim must reach the server
 // after it: a release that arrived later would free the new lock.
@@ -31,8 +29,9 @@ let releasing = Promise.resolve()
 
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
 // lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change, and
-// while the summary or the rows are not read. `onNotSent` gets the reason when a confirm is not sent.
-function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClosed }) {
+// while the summary or the rows are not read. It sends the revision of the summary read; the server refuses a
+// revision that is not the current one, so a list that changed after the read is never confirmed.
+function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const [writing, setWriting] = useState(false)
   const [rowsUnread, setRowsUnread] = useState(true)
   const [review, setReview] = useState(null)
@@ -42,25 +41,15 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClos
   const [loadError, setLoadError] = useState(null)
   const [version, setVersion] = useState(0)
   const claiming = useRef(null)
-  // When the lock of the last successful renewal runs out, on this clock. A refused or failed renewal clears it,
-  // because the page is then read-only anyway. A release by another tab sets it to the past.
-  const heldUntil = useRef(Infinity)
 
   const claim = useCallback(() => {
-    // A tab that slept runs no timer, so its lock can run out unnoticed and the next renewal can take it again. Another
-    // tab can also release the lock. The page is therefore read-only until that renewal answers, which reads the review
-    // again and marks an open dialog as outdated: it may hold values from before the changes of another editor.
-    const sent = Date.now()
-    if (sent > heldUntil.current) setClaimed(null)
     claiming.current = releasing
       .then(() => apiPost(`/runs/${runId}/review/lock`))
       .then(lock => {
-        heldUntil.current = sent + LOCK_LIFETIME_MS
         setClaimed(lock)
         setLockError(null)
       })
       .catch(error => {
-        heldUntil.current = Infinity
         const editor = error.body?.editor
         if (editor) {
           setClaimed({ editor_id: editor.id, editor_name: editor.name, mine: false })
@@ -99,7 +88,6 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClos
       tabs.onmessage = () => {
         // A review that was left must not take the lock again.
         if (left) return
-        heldUntil.current = 0
         claim()
       }
     })
@@ -142,16 +130,16 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClos
   const lock = me.can_edit ? claimed : review?.lock
   const readOnly = isReadOnly(me, lock)
   const held = lockText(lock)
-  const afterRefusal = error => { if (error.status === 409) claim() }
+  // A 409 means another editor holds the lock or the list changed: the lock is claimed again, and a stale revision
+  // also reads the summary and the rows again, so the next confirm carries the current revision.
+  const afterRefusal = error => {
+    if (error.status !== 409) return
+    claim()
+    if (error.body?.revision != null) setVersion(value => value + 1)
+  }
 
   async function confirmQuestions() {
-    // After a sleep the list on screen can be old, and another editor may have changed it. The renewal reads it again.
-    if (Date.now() > heldUntil.current) {
-      onNotSent('The edit lock was too old, so the run was not started. Check the list and confirm again.')
-      claim()
-      return
-    }
-    const refused = await onConfirm()
+    const refused = await onConfirm(review.revision)
     if (refused) afterRefusal(refused)
   }
 
@@ -176,10 +164,10 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClos
         </Alert>
       )}
       <ReviewTable
-        runId={runId} readOnly={readOnly} heldUntil={heldUntil} summaryRead={summaryRead}
+        runId={runId} readOnly={readOnly} summaryRead={summaryRead} summaryRevision={review?.revision}
         groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
         version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
-        onExpired={claim} onBusy={setWriting} onUnread={setRowsUnread}
+        onBusy={setWriting} onUnread={setRowsUnread}
       />
     </Box>
   )
@@ -217,12 +205,13 @@ export default function RunPage({ id, me }) {
     return () => { clearInterval(timer); controller.abort() }
   }, [polling, load])
 
-  async function act(name) {
+  // `query` is the query string of the call, for example the revision that a confirm sends.
+  async function act(name, query = '') {
     setBusy(true)
     setActionError(null)
     let refused = null
     try {
-      const updated = await apiPost(`/runs/${id}/${name}`)
+      const updated = await apiPost(`/runs/${id}/${name}${query}`)
       setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))
       setNotice(NOTICES[name] || null)
     } catch (error) {
@@ -337,7 +326,7 @@ export default function RunPage({ id, me }) {
         {run.status === 'review_pending' && (
           <ReviewSection
             key={run.id} runId={run.id} me={me} language={run.language} busy={busy} onClosed={load}
-            onConfirm={() => act('start')} onNotSent={setActionError}
+            onConfirm={revision => act('start', revision == null ? '' : `?revision=${revision}`)}
           />
         )}
         {hasQuestions && run.status !== 'review_pending' && <ResultsSection run={run} />}

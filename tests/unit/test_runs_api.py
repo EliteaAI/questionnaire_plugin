@@ -105,20 +105,55 @@ def test_confirm_is_refused_while_another_editor_holds_the_review(env):
                          ids=["free", "own_live", "other_expired", "other_ends_now"])
 def test_confirm_starts_answering_and_clears_the_review_lock(env, holder):
     c, fake, sf = env
-    rid = _review_pending_run(c, fake, sf, excluded=(True, False), **(_lock(*holder) if holder else {}))
-    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    rid = _review_pending_run(c, fake, sf, excluded=(True, False), review_revision=4, **(_lock(*holder) if holder else {}))
+    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 4})
     assert started.status_code == 202, started.get_json()
     with sf() as s:
         run = s.get(Run, rid)
         assert run.status == lifecycle.CHECKING_CONFIG
         assert (run.review_editor_id, run.review_editor_name, run.review_lock_until) == (None, None, None)
+        assert run.review_revision == 4     # Confirm adds nothing: the run leaves review
+
+
+@pytest.mark.parametrize("seen, status, error", [
+    (None, 400, "revision is required: reload the page"), ("²", 400, "revision is required: reload the page"),
+    (3, 409, None), (5, 409, None)], ids=["missing", "malformed", "older", "newer"])
+def test_confirm_with_a_missing_or_stale_revision_is_refused_and_changes_nothing(env, seen, status, error):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf, review_revision=4, **_lock(EDITOR, 60))
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={} if seen is None else {"revision": seen})
+    assert refused.status_code == status, refused.get_json()
+    if error:
+        assert refused.get_json()["error"] == error
+    else:
+        assert refused.get_json()["revision"] == 4
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.status, run.review_editor_id, run.review_revision) == (lifecycle.REVIEW_PENDING, EDITOR, 4)
+        assert run.worker_credential is None
+
+
+def test_confirm_of_a_run_that_never_changed_accepts_revision_zero_and_refuses_one(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 1}).status_code == 409
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 1})
+    assert refused.get_json()["revision"] == 0
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0}).status_code == 202
+
+
+def test_a_draft_start_needs_no_revision(env):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.QUEUED
 
 
 @pytest.mark.parametrize("excluded", [(), (True,), (True, True)], ids=["no_rows", "one_excluded", "all_excluded"])
 def test_confirm_is_refused_when_no_question_is_left_to_answer(env, excluded):
     c, fake, sf = env
     rid = _review_pending_run(c, fake, sf, excluded=excluded, **_lock(EDITOR, 60))
-    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0})
     assert refused.status_code == 409 and refused.get_json()["error"] == "no question left to answer", refused.get_json()
     with sf() as s:
         run = s.get(Run, rid)
@@ -130,9 +165,9 @@ def test_start_from_review_pending_sets_status_and_stage_and_a_new_credential(en
     rid = _review_pending_run(c, fake, sf)
     assert c.post(f"/backend/runs/{rid}/start", headers=hdr(VIEWER)).status_code == 403
     without_session(c)
-    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 401
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0}).status_code == 401
     with_session(c)
-    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0})
     assert started.status_code == 202 and started.get_json()["status"] == "checking_config"
     with sf() as s:
         run = s.get(Run, rid)
