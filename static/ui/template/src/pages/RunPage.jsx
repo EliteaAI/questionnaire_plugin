@@ -30,8 +30,9 @@ const LOCK_MS = 45000
 let releasing = Promise.resolve()
 
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
-// lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change.
-function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
+// lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change, and
+// while the summary is not read. `onNotSent` gets the reason when a confirm is not sent.
+function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClosed }) {
   const [writing, setWriting] = useState(false)
   const [review, setReview] = useState(null)
   const [summaryRead, setSummaryRead] = useState(false)
@@ -41,13 +42,13 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const [version, setVersion] = useState(0)
   const claiming = useRef(null)
   // When the lock of the last successful renewal runs out, on this clock. A refused or failed renewal clears it,
-  // because the page is then read-only anyway.
+  // because the page is then read-only anyway. A release by another tab sets it to the past.
   const heldUntil = useRef(Infinity)
 
   const claim = useCallback(() => {
-    // A tab that slept runs no timer, so its lock can run out unnoticed and the next renewal can take it again. The
-    // page is therefore read-only until that renewal answers, which marks an open dialog as outdated: it may hold
-    // values from before the changes of another editor.
+    // A tab that slept runs no timer, so its lock can run out unnoticed and the next renewal can take it again. Another
+    // tab can also release the lock. The page is therefore read-only until that renewal answers, which reads the review
+    // again and marks an open dialog as outdated: it may hold values from before the changes of another editor.
     const sent = Date.now()
     if (sent > heldUntil.current) setClaimed(null)
     claiming.current = releasing
@@ -86,14 +87,35 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
     }
     claim()
     const timer = setInterval(claim, LOCK_MS)
+    // The tabs of one browser share the user, so a release by one tab also frees the lock that another tab shows as
+    // its own. The channel opens after the earlier releases of this tab, which would otherwise reach this review too.
+    // Not every browser has the channel.
+    let tabs = null
+    let left = false
+    const opened = releasing.then(() => {
+      if (typeof BroadcastChannel === 'undefined') return
+      tabs = new BroadcastChannel(`questionnaire-review-${runId}`)
+      tabs.onmessage = () => {
+        // A review that was left must not take the lock again.
+        if (left) return
+        heldUntil.current = 0
+        claim()
+      }
+    })
     // keepalive lets the request finish while the page closes. A failed unlock needs no action: the lock runs out.
-    const release = () => apiPost(`/runs/${runId}/review/unlock`, {}, { keepalive: true }).catch(() => {})
+    // The other tabs are told after the answer, so that their claim cannot reach the server before the release.
+    const release = () => apiPost(`/runs/${runId}/review/unlock`, {}, { keepalive: true })
+      .catch(() => {})
+      .then(() => opened)
+      .then(() => tabs?.postMessage('released'))
     window.addEventListener('pagehide', release)
     return () => {
+      left = true
       clearInterval(timer)
       window.removeEventListener('pagehide', release)
-      // Released after the claim in flight, which would otherwise take the lock again.
-      releasing = claiming.current.then(release)
+      // Released after the claim in flight, which would otherwise take the lock again. The channel closes after it has
+      // told the other tabs.
+      releasing = claiming.current.then(release).then(() => tabs?.close())
     }
   }, [me.can_edit, runId, claim, onClosed])
 
@@ -122,6 +144,12 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const afterRefusal = error => { if (error.status === 409) claim() }
 
   async function confirmQuestions() {
+    // After a sleep the list on screen can be old, and another editor may have changed it. The renewal reads it again.
+    if (Date.now() > heldUntil.current) {
+      onNotSent('The edit lock was too old, so the run was not started. Check the list and confirm again.')
+      claim()
+      return
+    }
     const refused = await onConfirm()
     if (refused) afterRefusal(refused)
   }
@@ -133,7 +161,7 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
           <Typography id="review-h" component="h2" variant="h2">Review questions</Typography>
           <Typography color="text.secondary">{summaryText(review?.summary)}</Typography>
         </Box>
-        {me.can_edit && <Button variant="contained" disabled={busy || writing || readOnly} onClick={confirmQuestions}>Confirm and start answering</Button>}
+        {me.can_edit && <Button variant="contained" disabled={busy || writing || readOnly || !summaryRead} onClick={confirmQuestions}>Confirm and start answering</Button>}
       </Box>
       {held && <Alert severity="warning" variant="outlined">{held}</Alert>}
       {lockError && <Alert severity="error" variant="outlined">{lockError}</Alert>}
@@ -306,7 +334,10 @@ export default function RunPage({ id, me }) {
           <LanguagePicker runId={id} language={run.language} onChanged={updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))} />
         )}
         {run.status === 'review_pending' && (
-          <ReviewSection key={run.id} runId={run.id} me={me} language={run.language} busy={busy} onConfirm={() => act('start')} onClosed={load} />
+          <ReviewSection
+            key={run.id} runId={run.id} me={me} language={run.language} busy={busy} onClosed={load}
+            onConfirm={() => act('start')} onNotSent={setActionError}
+          />
         )}
         {hasQuestions && run.status !== 'review_pending' && <ResultsSection run={run} />}
         {!hasQuestions && ['finished', 'cancelled'].includes(run.status) && (

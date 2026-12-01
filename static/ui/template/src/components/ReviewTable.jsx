@@ -272,7 +272,7 @@ function ReviewRow({ row, readOnly, blocked, selected, onSelect, onOpen }) {
 // The extracted questions of a run before they are confirmed. `version` changes when the rows must be read again.
 // `onBusy` gets true when a write starts and false when it ends, so the page can hold back what must come after it.
 // `heldUntil` is a ref with the time, on the browser clock, when the lock of the last successful renewal runs out.
-// `onExpired` renews that lock when a save finds that the time has passed.
+// `onExpired` renews that lock when a write finds that the time has passed.
 // `summaryRead` is true when `groups`, `files` and `groupContexts` come from a read that is still current.
 export default function ReviewTable({
   runId, readOnly, heldUntil, summaryRead, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused,
@@ -338,8 +338,8 @@ export default function ReviewTable({
   const ids = rows.map(row => row.id)
   const mergeable = canMerge(rows)
   const filtered = Boolean(query.group || query.file || query.duplicates || query.excluded || query.q)
-  // No dialog opens while the rows are being read, or after a read that failed: from an old row it could save old
-  // values over newer ones.
+  // No dialog opens and no bulk action runs while the rows are being read, or after a read that failed: the user
+  // would act on old rows, and a dialog from an old row could save old values over newer ones.
   const unread = loading || Boolean(loadError)
 
   const show = change => {
@@ -352,15 +352,16 @@ export default function ReviewTable({
     setDialog(next)
   }
 
-  // A refused write keeps the dialog open. The rows are read again either way. The save of a dialog is not sent at
-  // all once the lock has run out: it marks the dialog as outdated and renews the lock at once, so that the dialog can
-  // be opened again without waiting for the next renewal of the page.
+  // A refused write keeps the dialog open. The rows are read again after every write that was sent. No write is sent
+  // once the lock has run out: a dialog is marked as outdated, a write without a dialog says that nothing changed, and
+  // the lock is renewed at once, so that the user can try again without waiting for the next renewal of the page.
   // `section` is the part of the run routes in front of `path`.
   async function save(path, body, method = apiPost, section = 'review/') {
-    // Checked at the time of the save: after a sleep it can come before any renewal, or after a late answer to a
+    // Checked at the time of the write: after a sleep it can come before any renewal, or after a late answer to a
     // renewal that was sent before the sleep.
-    if (dialog && Date.now() > heldUntil.current) {
-      setDialog({ ...dialog, stale: true })
+    if (Date.now() > heldUntil.current) {
+      if (dialog) setDialog({ ...dialog, stale: true })
+      else setError('The edit lock was too old, so nothing was changed. Check the list and try again.')
       onExpired()
       return
     }
@@ -422,7 +423,7 @@ export default function ReviewTable({
           <Typography variant="body2" aria-live="polite">{rows.length} selected</Typography>
           {BULK_ACTIONS.map(([path, label]) => (
             <Button
-              key={path} variant="outlined" size="small" disabled={busy || rows.length === 0 || (path === 'delete' && unread)}
+              key={path} variant="outlined" size="small" disabled={busy || unread || rows.length === 0}
               onClick={() => (path === 'delete' ? openDialog({ kind: path, ids }) : save(path, { ids }))}
             >
               {label}

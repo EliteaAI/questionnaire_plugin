@@ -163,6 +163,19 @@ globalThis.setInterval = (fn, ms) => { timers.set(++timerId, { fn, ms }); return
 globalThis.clearInterval = id => timers.delete(id)
 const listeners = {}
 globalThis.window = { location: { hash: '' }, addEventListener: (n, f) => { listeners[n] = f }, removeEventListener: n => delete listeners[n] }
+// The channel between the tabs of one browser: a message reaches every other open channel of the same name, later.
+// The one of node would keep the process alive while a page stays open.
+const channels = []
+globalThis.BroadcastChannel = class {
+  constructor(name) { this.name = name; this.closed = false; channels.push(this) }
+  postMessage(data) {
+    if (this.closed) throw new Error('the channel is closed')
+    for (const other of channels) {
+      if (other !== this && other.name === this.name) setImmediate(() => !other.closed && other.onmessage?.({ data }))
+    }
+  }
+  close() { this.closed = true }
+}
 const tick = async () => { for (const timer of [...timers.values()]) timer.fn(); await settle() }
 const row = (id, extra) => ({
   id, ordinal: id, client_number: `N${id}`, number_generated: false, text_original: `Question ${id}`, text_english: null,
@@ -176,7 +189,7 @@ const world = {
   groups: ['Security', 'constructor'], versionIds: { Security: [105, 106] }, contextIds: { Security: [31, 32] },
   refuse: {}, contexts: { items: [{ id: 31, name: 'Bank' }, { id: 32, name: 'Cloud' }], total: 2 },
 }
-serve((method, path) => {
+const scripted = (method, path) => {
   const route = path.split('?')[0]
   if (world.refuse[`${method} ${route}`]) return world.refuse[`${method} ${route}`]
   if (route === '/runs/7') return { id: 7, name: 'Run', status: world.status, language: 'hu', progress: { total: 2 }, exports: [] }
@@ -191,7 +204,8 @@ serve((method, path) => {
   if (route === '/runs') return { id: 7, upload: { path: '/upload', prefix: '' } }
   if (route === '/contexts') return world.contexts
   return {}
-})
+}
+serve(scripted)
 const editor = { can_edit: true }
 const open = (me = editor) => mount(RunPage, { id: '7', me })
 const sent = method => calls.filter(c => c.method === method && !/\\/(un)?lock$/.test(c.path)).map(c => [c.path, c.body])
@@ -1142,11 +1156,12 @@ await all_rows()
 const before = openers.map(name => button(name).props.disabled)
 world.refuse['GET /runs/7/review/questions'] = """ + read + "\n" + cause + """
 await all_rows()
-out({ before, after: openers.map(name => button(name).props.disabled), direct: button('Exclude').props.disabled })
+out({ before, after: openers.map(name => button(name).props.disabled),
+  direct: ['Exclude', 'Include'].map(name => button(name).props.disabled) })
 """)
     assert seen["before"] == [False] * len(OPENERS)
     assert seen["after"] == [True] * len(OPENERS)
-    assert seen["direct"] is False
+    assert seen["direct"] == [True, True]
 
 
 def test_a_failed_read_of_the_rows_offers_a_retry_that_lets_the_dialogs_open_on_fresh_rows(bundle):
@@ -1290,6 +1305,286 @@ const waiting = await renewAfter(3600000)
 out({ waiting, after: textOf() })
 """)
     assert "Ann" in seen["waiting"] and "Ann" in seen["after"]
+
+
+@pytest.mark.parametrize("action", ["Exclude", "Include"])
+@pytest.mark.parametrize("picked", ["Select question N1", "Select all questions on this page"], ids=["one", "bulk"])
+@pytest.mark.parametrize("slept, writes", [(120000, 1), (120001, 0), (3600000, 0)],
+                         ids=["the-lifetime", "one-past", "an-hour"])
+def test_a_write_without_a_dialog_is_sent_only_while_the_last_renewal_is_within_the_lock_lifetime(bundle, action,
+                                                                                                picked, slept, writes):
+    seen = bundle(f"const [action, picked, slept] = ['{action}', '{picked}', {slept}]\n" + SLEEP + """
+await open()
+await change(checkbox(picked), true)
+now += slept
+const locks = posts('lock').length
+const reads = lists().length
+let answer
+world.lock = new Promise(resolve => { answer = resolve })
+await click(action)
+const during = { asked: posts('lock').length - locks, buttons: Boolean(button(action)), text: textOf() }
+world.rows = [row(1, { text_original: 'Changed by Ann' }), row(2)]
+let read
+if (!button(action)) world.refuse['GET /runs/7/review/questions'] = new Promise(resolve => { read = resolve })
+answer(mine)
+await settle()
+const unread = button(action)?.props.disabled
+delete world.refuse['GET /runs/7/review/questions']
+read?.({ items: world.rows, total: 2 })
+await settle()
+const fresh = { sent: posts(action.toLowerCase()).length, reread: lists().length > reads, text: textOf() }
+if (!fresh.sent) await click(action)
+out({ during, unread, fresh, sent: posts(action.toLowerCase()).map(c => c.body.ids), text: textOf() })
+""")
+    said = "The edit lock was too old, so nothing was changed. Check the list and try again."
+    ids = [1] if picked == "Select question N1" else [1, 2]
+    assert seen["fresh"]["sent"] == writes and seen["sent"] == [ids]
+    assert (said in seen["fresh"]["text"]) is (not writes) and said not in seen["text"]
+    if not writes:
+        assert seen["during"]["asked"] == 1 and seen["during"]["buttons"] is False and said in seen["during"]["text"]
+        assert seen["unread"] is True
+        assert seen["fresh"]["reread"] is True and "Changed by Ann" in seen["fresh"]["text"]
+
+
+def test_a_write_without_a_dialog_after_a_renewal_that_slept_before_its_answer_sends_nothing(bundle):
+    seen = bundle(SLEEP + """
+await open()
+await change(checkbox('Select question N1'), true)
+let answer
+world.lock = new Promise(resolve => { answer = resolve })
+await tick()
+now += 3600000
+answer(mine)
+await settle()
+const locks = posts('lock').length
+world.lock = held
+await click('Exclude')
+out({ sent: posts('exclude').length, asked: posts('lock').length - locks, text: textOf() })
+""")
+    assert seen["sent"] == 0 and seen["asked"] == 1
+    assert "Ann is editing" in seen["text"] and "so nothing was changed" in seen["text"]
+
+
+STALE_CONFIRM = "The edit lock was too old, so the run was not started. Check the list and confirm again."
+CONFIRM = "Confirm and start answering"
+
+
+@pytest.mark.parametrize("slept, starts", [(0, 1), (120000, 1), (120001, 0), (3600000, 0)],
+                         ids=["at-once", "the-lifetime", "one-past", "an-hour"])
+def test_confirm_is_sent_only_while_the_last_renewal_is_within_the_lock_lifetime(bundle, slept, starts):
+    seen = bundle(f"const [slept, confirm] = [{slept}, '{CONFIRM}']\n" + SLEEP + """
+await open()
+now += slept
+const counts = () => [posts('lock').length, lists().length, calls.filter(c => c.path === '/runs/7/review').length]
+const before = counts()
+const started = () => calls.filter(c => c.path === '/runs/7/start').length
+let answer
+world.lock = new Promise(resolve => { answer = resolve })
+await click(confirm)
+const during = { starts: started(), disabled: button(confirm).props.disabled, text: textOf(),
+  asked: posts('lock').length - before[0] }
+world.rows = [row(1, { text_original: 'Changed by Ann' }), row(2)]
+const waiting = counts()
+answer(mine)
+await settle()
+const after = { starts: started(), text: textOf(), disabled: button(confirm).props.disabled,
+  reread: counts().slice(1).map((count, i) => count - waiting[i + 1]) }
+if (!after.starts) await click(confirm)
+out({ during, after, starts: started(), text: textOf() })
+""")
+    assert seen["during"]["starts"] == starts and seen["starts"] == 1
+    assert (STALE_CONFIRM in seen["after"]["text"]) is (not starts) and STALE_CONFIRM not in seen["text"]
+    if not starts:
+        assert seen["during"]["asked"] == 1 and seen["during"]["disabled"] is True
+        assert STALE_CONFIRM in seen["during"]["text"]
+        assert seen["after"]["disabled"] is False and seen["after"]["reread"] == [1, 1]
+        assert "Changed by Ann" in seen["after"]["text"]
+
+
+@pytest.mark.parametrize("lock, said", [
+    ("held", "Ann is editing"), ("{ refused: 500, body: { error: 'boom' } }", "Could not take the edit lock"),
+], ids=["taken", "renewal-failed"])
+def test_confirm_after_a_wake_stays_unsent_when_the_lock_does_not_come_back(bundle, lock, said):
+    seen = bundle(SLEEP + """
+await open()
+now += 3600000
+world.lock = """ + lock + f"""
+await click('{CONFIRM}')
+""" + f"""
+out({{ starts: calls.filter(c => c.path === '/runs/7/start').length, text: textOf(),
+  disabled: button('{CONFIRM}').props.disabled }})
+""")
+    assert seen["starts"] == 0 and seen["disabled"] is True
+    assert said in seen["text"] and STALE_CONFIRM in seen["text"]
+
+
+def test_confirm_after_a_renewal_that_slept_before_its_answer_sends_nothing(bundle):
+    seen = bundle(SLEEP + f"""
+await open()
+let answer
+world.lock = new Promise(resolve => {{ answer = resolve }})
+await tick()
+now += 3600000
+answer(mine)
+await settle()
+world.lock = mine
+await click('{CONFIRM}')
+out({{ starts: calls.filter(c => c.path === '/runs/7/start').length, text: textOf() }})
+""")
+    assert seen["starts"] == 0 and STALE_CONFIRM in seen["text"]
+
+
+@pytest.mark.parametrize("read", ["new Promise(() => {})", "{ refused: 500, body: { error: 'boom' } }"],
+                         ids=["pending", "failed"])
+def test_confirm_waits_until_the_summary_is_read_again(bundle, read):
+    seen = bundle(f"""
+await open()
+const confirm = () => button('{CONFIRM}').props.disabled
+const before = confirm()
+world.refuse['GET /runs/7/review'] = {read}
+await change(checkbox('Select question N1'), true)
+await click('Exclude')
+out({{ before, after: confirm() }})
+""")
+    assert seen == {"before": False, "after": True}
+
+
+# A second tab of the same browser on the same server.
+SECOND = f"""
+const second = await import('./bundle.mjs?second')
+second.serve(scripted)
+const openSecond = (id = '7') => second.mount(second.RunPage, {{ id, me: editor }})
+const claims = () => second.calls.filter(c => c.path.endsWith('/review/lock')).length
+const reread = () => [second.calls.filter(c => c.path.startsWith('/runs/7/review/questions?')).length,
+  second.calls.filter(c => c.path === '/runs/7/review').length]
+const confirm = () => second.button('{CONFIRM}').props.disabled
+const leave = async () => {{ await unmount(); await second.settle() }}
+"""
+
+
+@pytest.mark.parametrize("answer", ["{}", "{ refused: 500, body: { error: 'boom' } }"], ids=["released", "failed"])
+def test_a_tab_takes_the_lock_again_and_reads_the_review_after_another_tab_left(bundle, answer):
+    seen = bundle(f"const answer = {answer}\n" + SECOND + """
+await open()
+await openSecond()
+const first = claims()
+let free
+world.refuse['POST /runs/7/review/unlock'] = new Promise(resolve => { free = resolve })
+await leave()
+const early = claims() - first
+delete world.refuse['POST /runs/7/review/unlock']
+let take
+world.lock = new Promise(resolve => { take = resolve })
+free(answer)
+await settle()
+await second.settle()
+const waiting = { claims: claims() - first, disabled: confirm(), edit: Boolean(second.button('Edit question N1')) }
+// Someone changed the list while the lock was free, so only a read after the claim shows it.
+world.rows = [row(1, { text_original: 'Changed by Ann' }), row(2)]
+const before = reread()
+let summary
+world.refuse['GET /runs/7/review'] = new Promise(resolve => { summary = resolve })
+take(mine)
+await second.settle()
+const unread = confirm()
+summary({ summary: { questions: 2, groups: 1, files: 1, language: 'hu' }, groups: ['Security'], files: ['a.xlsx'] })
+await second.settle()
+out({ early, waiting, unread, reread: reread().map((count, i) => count - before[i]), disabled: confirm(),
+  text: second.textOf(), claims: claims() - first, open: channels.map(c => !c.closed) })
+""")
+    assert seen["early"] == 0
+    assert seen["waiting"] == {"claims": 1, "disabled": True, "edit": False}
+    assert seen["unread"] is True and seen["reread"] == [1, 1] and seen["disabled"] is False
+    assert "Changed by Ann" in seen["text"] and seen["claims"] == 1
+    assert seen["open"] == [False, True]
+
+
+def test_a_dialog_of_a_tab_is_outdated_after_another_tab_released_the_lock(bundle):
+    seen = bundle(SECOND + """
+await open()
+await openSecond()
+await second.click('Edit question N1')
+await second.change(second.field('review-text'), 'My wording')
+const before = second.button('Save').props.disabled
+// The renewal answers after the page has rendered, like a request does.
+let take
+world.lock = new Promise(resolve => { take = resolve })
+await leave()
+take(mine)
+await second.settle()
+out({ before, text: second.textOf(), save: second.button('Save').props.disabled })
+""")
+    assert seen["before"] is False and seen["save"] is True
+    assert "The edit lock was lost while this dialog was open." in seen["text"]
+
+
+def test_a_tab_names_the_editor_who_took_the_lock_after_another_tab_left(bundle):
+    seen = bundle(SECOND + """
+await open()
+await openSecond()
+world.lock = held
+await leave()
+out({ text: second.textOf(), disabled: confirm(), edit: Boolean(second.button('Edit question N1')) })
+""")
+    assert "Ann is editing" in seen["text"] and seen["disabled"] is True and seen["edit"] is False
+
+
+def test_a_closing_page_tells_the_other_tabs_and_not_itself(bundle):
+    seen = bundle(SECOND + """
+await openSecond()
+await open()
+const first = [claims(), posts('lock').length]
+listeners.pagehide()
+await settle()
+await second.settle()
+out([claims() - first[0], posts('lock').length - first[1]])
+""")
+    assert seen == [1, 0]
+
+
+def test_a_tab_that_left_takes_no_lock_when_another_tab_leaves(bundle):
+    seen = bundle(SECOND + """
+await open()
+await openSecond()
+const first = posts('lock').length
+let free
+world.refuse['POST /runs/7/review/unlock'] = new Promise(resolve => { free = resolve })
+await unmount()
+delete world.refuse['POST /runs/7/review/unlock']
+await second.unmount()
+await settle()
+const left = posts('lock').length - first
+free({})
+await settle()
+await second.settle()
+out({ left, after: posts('lock').length - first, open: channels.map(c => !c.closed) })
+""")
+    assert seen == {"left": 0, "after": 0, "open": [False, False]}
+
+
+def test_the_tabs_of_another_run_do_not_take_their_lock_again(bundle):
+    seen = bundle(SECOND + """
+second.serve((method, path) => (path === '/runs/8'
+  ? { ...scripted(method, '/runs/7'), id: 8 } : scripted(method, path.replace('/runs/8', '/runs/7'))))
+await open()
+await openSecond('8')
+const first = claims()
+await leave()
+out({ first, after: claims(), channels: channels.length })
+""")
+    assert seen == {"first": 1, "after": 1, "channels": 2}
+
+
+def test_the_review_works_in_a_browser_without_a_channel_between_tabs(bundle):
+    seen = bundle("""
+delete globalThis.BroadcastChannel
+await open()
+listeners.pagehide()
+await unmount()
+await settle()
+out({ locks: posts('lock').length, unlocks: posts('unlock').length })
+""")
+    assert seen == {"locks": 1, "unlocks": 2}
 
 
 def test_the_new_run_page_has_no_review_option_and_sends_none(bundle):
