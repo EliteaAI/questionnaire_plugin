@@ -317,6 +317,9 @@ class Run(ProjectScoped, Timestamped, Base):
     # {question group: [context version id, ...]} chosen in the review. Assign a new dict to change it:
     # a change inside the stored one is not saved.
     review_group_contexts: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
+    # Accepted changes to the questions under review. A write must name the value of its last read; the lock and
+    # Confirm leave it as it is.
+    review_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
     questions: Mapped[list["RunQuestion"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)
     events: Mapped[list["RunEvent"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)

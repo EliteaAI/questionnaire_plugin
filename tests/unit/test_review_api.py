@@ -572,5 +572,108 @@ def test_question_contexts_added_over_the_limit_are_refused(env):
 def test_edit_of_an_unknown_question_is_not_found(env):
     c, sf, _ = env
     rid, _ids = seed(sf)
-    missing = c.patch(f"/backend/runs/{rid}/review/questions/9999", json={"text": "Q?"}, headers=hdr(EDITOR))
+    missing = c.patch(f"/backend/runs/{rid}/review/questions/9999", json={"text": "Q?"}, headers=hdr(EDITOR),
+                      query_string={"revision": 0})
     assert missing.status_code == 404 and missing.get_json()["error"] == "question not found", missing.get_json()
+
+
+# ------------------------------------------------------------------ the revision
+
+REVISION_WRITES = [name for name in WRITES if name != "lock"]
+MALFORMED = ["", "²", "٣", "１", " 1", "1 ", "1\n", "-1", "+1", "1.0", "1e3", "0x1", "1\x00", "12345678901"]
+
+
+def revision_of(sf, rid):
+    with sf() as s:
+        return s.get(Run, rid).review_revision
+
+
+def send_revision(c, call, revision, user=EDITOR):
+    """``send`` with ``?revision=``; ``None`` sends no query at all."""
+    method, path, body = call
+    query = {} if revision is None else {"revision": revision}
+    return c.open(path, method=method, json=body, headers=hdr(user), query_string=query)
+
+
+@pytest.mark.parametrize("name", REVISION_WRITES)
+def test_every_review_write_needs_the_current_revision_and_adds_one(env, name):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=3)
+    call = write_call(name, rid, ids, context_id(c))
+    before = question_rows(sf, rid)
+    missing = send_revision(c, call, None)
+    assert missing.status_code == 400 and missing.get_json()["error"] == "revision is required: reload the page"
+    for stale in (0, 2, 4):
+        refused = send_revision(c, call, stale)
+        assert refused.status_code == 409, (stale, refused.get_json())
+    # Each refusal rolled back the lock it took, and nothing else changed.
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (None, None) and revision_of(sf, rid) == 3
+    done = send_revision(c, call, 3)
+    assert done.status_code == (201 if name == "add" else 200), done.get_json()
+    assert revision_of(sf, rid) == 4 and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+    again = send_revision(c, call, 3)
+    assert again.status_code == 409 and revision_of(sf, rid) == 4, again.get_json()
+
+
+@pytest.mark.parametrize("value", MALFORMED, ids=[f"malformed-{i}" for i in range(len(MALFORMED))])
+def test_a_malformed_revision_answers_400_and_takes_no_lock(env, value):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=1)
+    call = write_call("edit", rid, ids, 1)
+    before = question_rows(sf, rid)
+    refused = send_revision(c, call, value)
+    assert refused.status_code == 400, (value, refused.get_json())
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (None, None) and revision_of(sf, rid) == 1
+
+
+def test_a_revision_of_ten_digits_is_read_and_one_of_leading_zeros_equals_the_number(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=1)
+    call = write_call("edit", rid, ids, 1)
+    assert send_revision(c, call, "9999999999").status_code == 409
+    assert revision_of(sf, rid) == 1
+    assert send_revision(c, call, "0000000001").status_code == 200
+    assert revision_of(sf, rid) == 2
+
+
+def test_a_revision_of_zero_is_a_value_and_not_a_missing_one(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    done = send_revision(c, write_call("edit", rid, ids, 1), 0)
+    assert done.status_code == 200 and revision_of(sf, rid) == 1, done.get_json()
+
+
+def test_a_body_that_the_rules_refuse_leaves_the_revision_and_the_lock_as_they_were(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=2)
+    method, path, _good = write_call("edit", rid, ids, 1)
+    refused = c.open(path, method=method, json={"text": ""}, headers=hdr(EDITOR), query_string={"revision": 2})
+    assert refused.status_code == 400, refused.get_json()
+    assert revision_of(sf, rid) == 2 and stored_lock(sf, rid) == (None, None)
+
+
+def test_lock_and_unlock_never_change_the_revision_and_ignore_a_bad_one(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=7)
+    lock = write_call("lock", rid, ids, 1)
+    assert send(c, lock).status_code == 200
+    assert send_revision(c, lock, "²").status_code == 200
+    assert send_revision(c, lock, 99).status_code == 200
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(EDITOR)).status_code == 204
+    assert revision_of(sf, rid) == 7
+
+
+@pytest.mark.parametrize("status", [lifecycle.REVIEW_PENDING, lifecycle.FINISHED])
+def test_both_reads_return_the_revision_at_the_top_level(env, status):
+    c, sf, _ = env
+    rid, _ids = seed(sf, status=status, review_revision=5)
+    summary = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()
+    assert summary["revision"] == 5 and "revision" not in summary["summary"]
+    assert c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["revision"] == 5
+
+
+def test_a_new_run_reads_revision_zero(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["revision"] == 0
+    assert c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["revision"] == 0
