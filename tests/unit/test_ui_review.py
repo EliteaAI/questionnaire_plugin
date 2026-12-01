@@ -995,12 +995,12 @@ Date.now = () => now
 const renewAfter = async ms => {
   now += ms
   let answer
-  const held = world.lock
+  const next = world.lock
   world.lock = new Promise(resolve => { answer = resolve })
   await tick()
   const waiting = textOf()
-  world.lock = held
-  answer(held)
+  world.lock = next
+  answer(next)
   await settle()
   return waiting
 }
@@ -1037,17 +1037,19 @@ def test_a_renewal_that_slept_before_its_answer_leaves_the_dialog_outdated_at_th
     seen = bundle(SLEEP + """
 await open()
 await click('Edit question N1')
+await change(field('review-text'), 'My wording')
 let answer
 world.lock = new Promise(resolve => { answer = resolve })
 await tick()
 now += 3600000
 answer(mine)
 await settle()
+const answered = button('Save').props.disabled
 world.lock = mine
 await renewAfter(45000)
-out({ save: button('Save').props.disabled })
+out({ answered, next: button('Save').props.disabled })
 """)
-    assert seen == {"save": True}
+    assert seen == {"answered": False, "next": True}
 
 
 def test_a_renewal_long_after_a_refused_one_keeps_naming_the_holder_while_it_waits(bundle):
