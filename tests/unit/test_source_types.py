@@ -1114,9 +1114,14 @@ def _change(sf, fake, sid, settings):
         s.commit()
 
 
-def _page(number):
+def _read_rules(user=(), group=()):
+    """The read restrictions of a page as the search reply expands them; two empty lists are an open page."""
+    return {"read": {"restrictions": {"user": {"results": list(user)}, "group": {"results": list(group)}}}}
+
+
+def _page(number, **restricted_to):
     return {"id": str(number), "title": f"Page {number}", "version": {"number": 3},
-            "_links": {"webui": f"/spaces/DOCS/pages/{number}"}}
+            "_links": {"webui": f"/spaces/DOCS/pages/{number}"}, "restrictions": _read_rules(**restricted_to)}
 
 
 def _search_reply(results, next_link=None, status="200OK"):
@@ -1291,7 +1296,8 @@ def test_personal_credentials_are_never_offered_for_confluence_or_jira(session_f
 
 def test_confluence_space_sync_lists_pages_into_the_catalog_then_indexes(session_factory):
     rows = [_page(1), _page(2), _page(2), "junk", {"id": "3"}, {"title": "no id"},
-            {"id": "4", "title": "Zażółć" * 300, "_links": {"webui": "javascript:alert(1)"}, "version": "x"}]
+            {"id": "4", "title": "Zażółć" * 300, "_links": {"webui": "javascript:alert(1)"}, "version": "x",
+             "restrictions": _read_rules()}]
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply(rows)})
     sid = _add(session_factory, fake, "confluence")
     with session_factory() as s:
@@ -1303,7 +1309,8 @@ def test_confluence_space_sync_lists_pages_into_the_catalog_then_indexes(session
     assert listing["tool_params"]["method"] == "GET"
     assert listing["tool_params"]["relative_url"] == "rest/api/content/search"
     assert json.loads(listing["tool_params"]["params"]) == {
-        "cql": 'space = "DOCS" AND type = page', "limit": 100, "expand": "version"}
+        "cql": 'space = "DOCS" AND type = page', "limit": 100,
+        "expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}
     assert index["tool_name"] == "index_data" and index["tool_params"] == {
         "index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10, "space_key": "DOCS", "max_pages": 1000}
     assert listing["mcp_tokens"] is None and index["mcp_tokens"] is None
@@ -1341,7 +1348,8 @@ def test_confluence_listing_follows_the_next_link_until_it_is_absent(session_fac
     sid = _add(session_factory, fake, "confluence")
     outcome = _sync(session_factory, fake, sid)
     sent = [json.loads(c["tool_params"]["params"]) for c in _toolkit_calls(fake)[:-1]]
-    first = {"cql": 'space = "DOCS" AND type = page', "limit": 100, "expand": "version"}
+    first = {"cql": 'space = "DOCS" AND type = page', "limit": 100,
+             "expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}
     assert sent == [first, {**first, **paging}] and outcome.item_count == 2
     with session_factory() as s:
         assert s.query(SourceSync).one().report.get("capped") is None
@@ -1368,6 +1376,7 @@ def test_confluence_listing_that_does_not_advance_fails_instead_of_looping(sessi
     (ToolInvocation(success=False, error="private-body"), "tool_failed"),
     (ToolInvocation(requires_authorization=True), "sign in to this credential"),
     (_search_reply([]), "no pages to index"),
+    (_search_reply([_page(1, user=["private-body"])]), "no pages to index"),
 ])
 def test_confluence_listing_error_fails_the_sync_and_frees_the_source(session_factory, reply, stored):
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": reply})
@@ -1382,6 +1391,64 @@ def test_confluence_listing_error_fails_the_sync_and_frees_the_source(session_fa
         assert stored in source.error and "private-body" not in source.error
         assert source.sync_state == "error" and source.sync_lock_until is None
         assert s.query(CatalogItem).count() == 0
+
+
+@pytest.mark.parametrize("restrictions", [
+    _read_rules(user=[{"accountId": "u1"}]),
+    _read_rules(group=[{"name": "staff"}]),
+    # a reply that does not show both lists as empty does not show an open page
+    None, "none", {}, {"read": {"restrictions": {"user": {"results": []}}}},
+    {"read": {"restrictions": {"user": {"results": None}, "group": {"results": []}}}},
+])
+def test_confluence_page_not_shown_as_open_to_read_stays_out_of_the_items(session_factory, restrictions):
+    reply = _search_reply([_page(1), {**_page(2), "restrictions": restrictions}])
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": reply})
+    sid = _add(session_factory, fake, "confluence")
+    outcome = _sync(session_factory, fake, sid)
+    assert outcome.item_count == 1 and outcome.message == "indexing 1 pages"
+    with session_factory() as s:
+        assert [i.item_key for i in s.query(CatalogItem).filter_by(source_id=sid)] == ["1"]
+    assert "include_restricted_content" not in _toolkit_calls(fake)[-1]["tool_params"]
+
+
+def test_confluence_page_restricted_after_a_sync_leaves_the_items(session_factory):
+    replies = [_search_reply([_page(1), _page(2)]), _search_reply([_page(1), _page(2, group=["staff"])])]
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": lambda config, params: replies.pop(0)})
+    sid = _add(session_factory, fake, "confluence")
+    _sync(session_factory, fake, sid)
+    assert _live(session_factory, sid, "2")
+    _settle(session_factory, sid)
+    assert _sync(session_factory, fake, sid).item_count == 1
+    assert _live(session_factory, sid, "1") and not _live(session_factory, sid, "2")
+
+
+def test_restricted_confluence_pages_still_count_toward_the_listing_limit(session_factory):
+    def confluence(config, params):
+        start = int(json.loads(params["params"]).get("start", 0))
+        rows = [_page(n, user=["u1"] if n == 0 else []) for n in range(start, start + 100)]
+        return _search_reply(rows, f"/search?start={start + 100}")
+
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": confluence})
+    sid = _add(session_factory, fake, "confluence")
+    assert _sync(session_factory, fake, sid).item_count == 999
+    assert len(_toolkit_calls(fake)) == 11
+    with session_factory() as s:
+        assert s.query(SourceSync).one().report["capped"] is True
+
+
+@pytest.mark.parametrize("sent, cleans", [
+    (["22", "11"], False), (["11", "22"], False), (["11", "33"], True), (["11"], True),
+])
+def test_only_another_set_of_page_ids_cleans_the_next_index(session_factory, sent, cleans):
+    fake = _atlassian_fake()
+    sid = _add(session_factory, fake, "confluence", credential="conf-cred", page_ids=["11", "22"])
+    _settle(session_factory, sid)
+    _change(session_factory, fake, sid, {"page_ids": sent})
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert ("clean_next_sync" in source.scope) is cleans
+        assert (source.status == "ok") is not cleans
+        assert source.scope["page_ids"] == sent
 
 
 def test_jira_sync_lists_issues_into_the_catalog_then_indexes(session_factory):

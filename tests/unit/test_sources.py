@@ -2,6 +2,7 @@
 
 import datetime as dt
 import io
+import json
 
 import pytest
 
@@ -663,8 +664,10 @@ def _atlassian_client(app):
          "data": {"token": "hidden-confluence-token"}},
         {"type": "jira", "elitea_title": "jira-cred", "label": "Jira", "project_id": 1, "shared": False,
          "data": {"token": "hidden-jira-token"}}]
+    open_page = {"id": "1", "title": "Home", "restrictions": {"read": {"restrictions": {
+        "user": {"results": []}, "group": {"results": []}}}}}
     app.platform.tool_results["execute_generic_confluence"] = (
-        'HTTP: GETrest/api/content/search -> 200OK{"results": [{"id": "1", "title": "Home"}]}')
+        f'HTTP: GETrest/api/content/search -> 200OK{json.dumps({"results": [open_page]})}')
     app.platform.tool_results["search_using_jql"] = [{"key": "OPS-7", "summary": "Rotate the keys"}]
     return _sharepoint_client(app)
 

@@ -596,9 +596,10 @@ class SourceService:
 
     @staticmethod
     def _list_confluence(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
-        """Pages of the scope through the generic REST tool, one search reply per call."""
+        """Pages of the scope that carry no read restriction, through the generic REST tool, one search reply per call."""
         cql = _confluence_cql(scope)
-        search = {"cql": cql, "limit": CONFLUENCE_PAGE_SIZE, "expand": "version"}
+        search = {"cql": cql, "limit": CONFLUENCE_PAGE_SIZE,
+                  "expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}
         paging: dict[str, str] = {}
         seen: list[dict[str, str]] = []
         entries: list[dict[str, Any]] = []
@@ -1104,12 +1105,19 @@ def _jira_entries(rows: list[Any]) -> list[dict[str, Any]]:
 
 
 def _confluence_entries(rows: list[Any], base: Any) -> list[dict[str, Any]]:
-    """Catalog entries from the pages of one search reply; a row without an id or a title is dropped."""
+    """Catalog entries from the pages of one search reply.
+
+    A row is dropped without an id or a title, and unless it shows that no user or group restriction limits
+    who reads it: indexing leaves restricted pages out, so the items must not name them.
+    """
     entries = []
     for row in map(_as_dict, rows):
         key = str(row.get("id") or "").strip()
         name = str(row.get("title") or "").strip()
         if not key or not name:
+            continue
+        read = _as_dict(_as_dict(_as_dict(row.get("restrictions")).get("read")).get("restrictions"))
+        if any(_as_dict(read.get(kind)).get("results") != [] for kind in ("user", "group")):
             continue
         webui = _as_dict(row.get("_links")).get("webui")
         # Only a path is added to the base, so a row cannot name another host.
@@ -1219,7 +1227,10 @@ def search_catalog(session: Session, project_id: int, source: Source, *, q: str,
 
 
 def apply_settings(source: Source, settings: dict[str, Any]) -> set[str]:
-    """Store validated settings on the source; returns the names that really changed."""
+    """Store validated settings on the source; returns the names that really changed.
+
+    The same page ids in another order are no change: the order selects nothing.
+    """
     scope = dict(source.scope or {})
     changed: set[str] = set()
     for key, value in settings.items():
@@ -1232,6 +1243,8 @@ def apply_settings(source: Source, settings: dict[str, Any]) -> set[str]:
         else:
             old = scope.get(key)
             scope[key] = value
+        if key == "page_ids":
+            old, value = sorted(old or []), sorted(value)
         if (old or "") != (value or ""):   # an unset path and an empty one are the same setting
             changed.add(key)
     source.scope = scope
