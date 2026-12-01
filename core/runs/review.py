@@ -195,7 +195,12 @@ def _has_control(value: str, allowed: frozenset[str] = frozenset()) -> bool:
 
 
 def _text(value: Any, field: str = "text") -> str:
-    """1 to 4,000 characters after the trim; line breaks and tabs stay, a NUL or another control character is refused."""
+    """1 to 4,000 characters after the trim; line breaks and tabs stay. Any other control character but NUL becomes a
+    space, because extracted text can hold one that the user cannot see and so cannot remove. A NUL, which no stored
+    text holds, a lone surrogate, U+FFFE or U+FFFF is refused."""
+    if isinstance(value, str):
+        value = "".join(" " if c != "\x00" and c not in _TEXT_CONTROLS and unicodedata.category(c) == "Cc" else c
+                        for c in value)
     if not isinstance(value, str) or _has_control(value, _TEXT_CONTROLS):
         raise ReviewRefused(400, f"{field} is text without control characters")
     value = value.strip()

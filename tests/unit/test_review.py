@@ -311,6 +311,7 @@ def test_edit_keeps_a_multibyte_text_of_exactly_the_limit(session_factory):
     ({"text": "   "}, "text is 1 to 4000 characters"),
     ({"text": "x" * 4001}, "text is 1 to 4000 characters"),
     ({"text": "a\x00b"}, "text is text without control characters"),
+    ({"text": "\x01\x92"}, "text is 1 to 4000 characters"),
     ({"text": ["a"]}, "text is text without control characters"),
     ({"text": None}, "text is text without control characters"),
     ({"number": "1" * 65}, "number is 1 to 64 characters"),
@@ -321,8 +322,9 @@ def test_edit_keeps_a_multibyte_text_of_exactly_the_limit(session_factory):
     ({"group": ""}, "group is 1 to 255 characters"),
     ({"other": 1}, "body must be an object with group, number, text"),
     (["text"], "body must be an object with group, number, text"),
-], ids=["empty-body", "empty-text", "blank-text", "text-over-cap", "nul", "list-text", "null-text", "number-over-cap",
-        "empty-number", "number-control", "int-number", "group-over-cap", "empty-group", "unknown-key", "list-body"])
+], ids=["empty-body", "empty-text", "blank-text", "text-over-cap", "nul", "only-controls", "list-text", "null-text",
+        "number-over-cap", "empty-number", "number-control", "int-number", "group-over-cap", "empty-group",
+        "unknown-key", "list-body"])
 def test_edit_refuses_bad_input_and_changes_nothing(session_factory, body, message):
     with session_factory() as session:
         run = make_run(session)
@@ -366,6 +368,22 @@ def test_edit_keeps_tabs_and_line_breaks_in_the_text(session_factory):
         row = make_row(session, run, 1)
         review.edit_question(session, PROJECT, run, row.id, {"text": "a\tb\r\nc"})
         assert row.text_original == "a\tb\r\nc"
+
+
+@pytest.mark.parametrize("code", [0x01, 0x0B, 0x1F, 0x7F, 0x80, 0x92, 0x9F],
+                         ids=["first-c0", "vertical-tab", "last-c0", "delete", "first-c1", "cp1252-quote", "last-c1"])
+def test_writes_turn_a_hidden_control_character_of_the_text_into_a_space(session_factory, code):
+    stored = f"Who{chr(code)}logs?"
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text=stored)
+        review.edit_question(session, PROJECT, run, row.id, {"text": f"{stored} Why?"})
+        assert row.text_original == "Who logs? Why?"
+        added = review.add_question(session, PROJECT, run, {"after_id": row.id, "text": stored})
+        assert added.text_original == "Who logs?"
+        parts = review.split_question(session, PROJECT, run,
+                                      {"id": row.id, "texts": [stored, f"{chr(code)}Why{chr(code)}now?{chr(code)}"]})
+        assert [r.text_original for r in parts] == ["Who logs?", "Why now?"]
 
 
 def test_edit_of_a_row_of_another_run_is_not_found(session_factory):
