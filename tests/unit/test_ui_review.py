@@ -1072,18 +1072,18 @@ const attempt = async () => {
 await open()
 await change(checkbox('Select all questions on this page'), true)
 now += 3600000
+const locks = posts('lock').length
 const woken = await attempt()
+const asked = posts('lock').length - locks
 await click('Cancel')
 const again = await attempt()
-await click('Cancel')
-await tick()
-const renewed = await attempt()
-out({ woken, again, renewed })
+out({ woken, asked, again })
 """)
     said = "The edit lock was lost while this dialog was open. Close it and open it again to save."
-    for refused in (seen["woken"], seen["again"]):
-        assert (refused["writes"], refused["save"]) == (0, True) and said in refused["text"]
-    assert (seen["renewed"]["writes"], seen["renewed"]["save"]) == (1, "closed")
+    woken = seen["woken"]
+    assert (woken["writes"], woken["save"]) == (0, True) and said in woken["text"]
+    assert seen["asked"] == 1
+    assert (seen["again"]["writes"], seen["again"]["save"]) == (1, "closed")
 
 
 @pytest.mark.parametrize("slept, writes", [(0, 1), (120000, 1), (120001, 0)],
@@ -1095,10 +1095,111 @@ await click('Edit question N1')
 await change(field('review-text'), 'My wording')
 now += slept
 const reads = lists().length
+const locks = posts('lock').length
+// The renewal answers after the page has rendered, like a request does.
+let answer
+world.lock = new Promise(resolve => { answer = resolve })
 await click('Save')
-out({ writes: sent('PATCH').length, typed: field('review-text')?.props.value ?? null, reread: lists().length > reads })
+answer(mine)
+await settle()
+out({ writes: sent('PATCH').length, typed: field('review-text')?.props.value ?? null, reread: lists().length > reads,
+  asked: posts('lock').length - locks })
 """)
-    assert seen == {"writes": writes, "typed": None if writes else "My wording", "reread": bool(writes)}
+    assert seen == {"writes": writes, "typed": None if writes else "My wording", "reread": True, "asked": 1 - writes}
+
+
+def test_a_refused_save_after_a_wake_names_the_editor_who_took_the_lock(bundle):
+    seen = bundle(SLEEP + """
+await open()
+await click('Edit question N1')
+await change(field('review-text'), 'My wording')
+now += 3600000
+world.lock = held
+const locks = posts('lock').length
+await click('Save')
+out({ asked: posts('lock').length - locks, text: textOf(), sent: sent('PATCH'), edit: Boolean(button('Edit question N1')) })
+""")
+    assert seen["asked"] == 1 and "Ann is editing" in seen["text"]
+    assert seen["sent"] == [] and seen["edit"] is False
+
+
+OPENERS = ["Edit question N1", "Split question N1", "Add a question after N1", "Contexts of question N1", "Delete",
+           "Merge", "Add contexts", "Group contexts"]
+
+
+# The rows are read again after a write, and after the lock comes back from another editor.
+@pytest.mark.parametrize("cause", [
+    "await click('Exclude')",
+    "world.lock = held; await tick(); world.lock = mine; await tick()",
+], ids=["after-a-write", "after-a-claim"])
+@pytest.mark.parametrize("read", ["new Promise(() => {})", "{ refused: 500, body: { error: 'boom' } }"],
+                         ids=["pending", "failed"])
+def test_no_dialog_opens_until_the_rows_are_read_again(bundle, cause, read):
+    seen = bundle(f"const openers = {OPENERS}\n" + """
+await open()
+const all_rows = () => change(checkbox('Select all questions on this page'), true)
+await all_rows()
+const before = openers.map(name => button(name).props.disabled)
+world.refuse['GET /runs/7/review/questions'] = """ + read + "\n" + cause + """
+await all_rows()
+out({ before, after: openers.map(name => button(name).props.disabled), direct: button('Exclude').props.disabled })
+""")
+    assert seen["before"] == [False] * len(OPENERS)
+    assert seen["after"] == [True] * len(OPENERS)
+    assert seen["direct"] is False
+
+
+def test_a_failed_read_of_the_rows_offers_a_retry_that_lets_the_dialogs_open_on_fresh_rows(bundle):
+    seen = bundle("""
+await open()
+await click('Edit question N1')
+await change(field('review-text'), 'First change')
+world.refuse['GET /runs/7/review/questions'] = { refused: 500, body: { error: 'boom' } }
+await click('Save')
+const failed = textOf()
+let answer
+world.refuse['GET /runs/7/review/questions'] = new Promise(resolve => { answer = resolve })
+const reads = lists().length
+await click('Retry')
+const waiting = { reads: lists().length - reads, retry: button('Retry').props.disabled,
+  edit: button('Edit question N1').props.disabled }
+answer({ items: [row(1, { text_original: 'First change' }), row(2)], total: 2 })
+await settle()
+const after = textOf()
+await click('Edit question N1')
+out({ failed, waiting, after, shown: field('review-text').props.value })
+""")
+    assert "Could not load the questions" in seen["failed"] and "Retry" in seen["failed"]
+    assert seen["waiting"] == {"reads": 1, "retry": True, "edit": True}
+    assert "Could not load the questions" not in seen["after"] and seen["shown"] == "First change"
+
+
+@pytest.mark.parametrize("opener, method", [("Contexts of question N1", "PUT"), ("Group contexts", "POST")],
+                         ids=["question", "group"])
+def test_every_stored_context_outside_a_cut_list_has_a_tick_and_can_be_removed(bundle, opener, method):
+    seen = bundle(f"const [opener, method] = ['{opener}', '{method}']\n" + """
+world.contexts = { items: [{ id: 31, name: 'Bank' }], total: 250 }
+world.rows = [row(1, { context_ids: [31, 70, 99] })]
+world.contextIds = { Security: [31, 70, 99] }
+world.refuse['GET /contexts/70'] = { id: 70, name: 'Régi 📎' }
+world.refuse['GET /contexts/99'] = { refused: 404, body: { error: 'not found' } }
+await open()
+await click(opener)
+const ticks = () => all('FormControlLabel').slice(2).map(n => [n.props.label, n.children[0].props.checked])
+const opened = ticks()
+await change(checkbox('Régi 📎'), false)
+const unticked = ticks()
+await change(checkbox('Régi 📎'), true)
+const again = ticks()
+await change(checkbox('Régi 📎'), false)
+await change(checkbox('Bank'), false)
+await click('Save')
+out({ opened, unticked, again, sent: sent(method).map(call => call[1].context_ids) })
+""")
+    both = [["Bank", True], ["Régi 📎", True]]
+    assert seen["opened"] == both and seen["again"] == both
+    assert seen["unticked"] == [["Bank", True], ["Régi 📎", False]]
+    assert seen["sent"] == [[]]
 
 
 def test_a_save_after_a_renewal_that_slept_before_its_answer_sends_nothing(bundle):

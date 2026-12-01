@@ -137,7 +137,8 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
       <ReviewTable
         runId={runId} readOnly={readOnly} heldUntil={heldUntil}
         groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
-        version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal} onBusy={setWriting}
+        version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
+        onExpired={claim} onBusy={setWriting}
       />
     </Box>
   )

@@ -119,14 +119,15 @@ function QuestionDialog({ kind, row, blocked, error, onSave, onClose }) {
 
 // With `ids` the chosen contexts are added to those rows. With `row` they replace the contexts of that question. With
 // neither they replace the contexts of one group. `row.context_ids` and `groupContexts` (a map by group) hold the ids
-// of the contexts that a question or a group has, deleted ones included.
+// of the contexts that a question or a group has, deleted ones included. Each of them that is not deleted has a tick,
+// also when a cut list leaves it out.
 function ContextsDialog({ ids, row, groups, groupContexts, blocked, error, onSave, onClose }) {
   const [list, setList] = useState({ items: null, total: 0, error: null })
   // Null until the user changes a tick, so the ticks are the stored contexts until then.
   const [picked, setPicked] = useState(null)
   const [group, setGroup] = useState(groups[0] || '')
-  // By context id, for the contexts that a cut list does not show: true when the context was deleted.
-  const [deleted, setDeleted] = useState({})
+  // By context id, for the contexts that a cut list does not show: the context, or null when it was deleted.
+  const [asked, setAsked] = useState({})
   const failed = err => {
     if (err.name === 'AbortError') return
     setList(prev => ({ ...prev, error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load the contexts. Close this and try again.' }))
@@ -147,9 +148,10 @@ function ContextsDialog({ ids, row, groups, groupContexts, blocked, error, onSav
   // The list has live contexts only. One that a cut list does not show can still be live, so it is asked for by id.
   const unlisted = list.items ? stored.filter(id => !list.items.some(item => item.id === id)) : []
   const cut = list.total > (list.items?.length ?? 0)
-  const unchecked = cut ? unlisted.filter(id => !(id in deleted)).join() : ''
+  const unchecked = cut ? unlisted.filter(id => !(id in asked)).join() : ''
   // The server refuses a deleted context, so it is never ticked and never sent.
-  const gone = cut ? unlisted.filter(id => deleted[id]) : unlisted
+  const gone = cut ? unlisted.filter(id => asked[id] === null) : unlisted
+  const entries = [...(list.items || []), ...unlisted.filter(id => asked[id]).map(id => ({ id, name: asked[id].name }))]
   const held = stored.filter(id => !gone.includes(id))
   const chosen = (picked ?? held).filter(id => !gone.includes(id))
   // Compared with all the stored ids: a save drops a deleted context, so that alone is a change.
@@ -159,11 +161,11 @@ function ContextsDialog({ ids, row, groups, groupContexts, blocked, error, onSav
     if (!unchecked) return undefined
     const controller = new AbortController()
     Promise.all(unchecked.split(',').map(id => apiGet(`/contexts/${id}`, { signal: controller.signal })
-      .then(() => [id, false], err => {
+      .then(context => [id, context], err => {
         if (err.status !== 404) throw err
-        return [id, true]
+        return [id, null]
       })))
-      .then(found => setDeleted(prev => ({ ...prev, ...Object.fromEntries(found) })))
+      .then(found => setAsked(prev => ({ ...prev, ...Object.fromEntries(found) })))
       .catch(failed)
     return () => controller.abort()
   }, [unchecked])
@@ -205,7 +207,7 @@ function ContextsDialog({ ids, row, groups, groupContexts, blocked, error, onSav
       {(!list.items || unchecked) && !list.error && <Typography role="status" color="text.secondary">Loading contexts</Typography>}
       {list.items?.length === 0 && <Typography color="text.secondary">No contexts yet. Add them on the Contexts page.</Typography>}
       <Box sx={{ display: 'flex', flexDirection: 'column' }}>
-        {(list.items || []).map(item => (
+        {entries.map(item => (
           <FormControlLabel
             key={item.id} label={item.name}
             control={(
@@ -224,7 +226,7 @@ function ContextsDialog({ ids, row, groups, groupContexts, blocked, error, onSav
   )
 }
 
-function ReviewRow({ row, readOnly, busy, selected, onSelect, onOpen }) {
+function ReviewRow({ row, readOnly, blocked, selected, onSelect, onOpen }) {
   const number = numberOf(row)
   const contexts = row.context_version_ids?.length || 0
   return (
@@ -259,7 +261,7 @@ function ReviewRow({ row, readOnly, busy, selected, onSelect, onOpen }) {
       {!readOnly && (
         <TableCell>
           {ROW_ACTIONS.map(([kind, label, name]) => (
-            <Button key={kind} size="small" aria-label={name(number)} disabled={busy} onClick={() => onOpen({ kind, row })}>{label}</Button>
+            <Button key={kind} size="small" aria-label={name(number)} disabled={blocked} onClick={() => onOpen({ kind, row })}>{label}</Button>
           ))}
         </TableCell>
       )}
@@ -270,8 +272,9 @@ function ReviewRow({ row, readOnly, busy, selected, onSelect, onOpen }) {
 // The extracted questions of a run before they are confirmed. `version` changes when the rows must be read again.
 // `onBusy` gets true when a write starts and false when it ends, so the page can hold back what must come after it.
 // `heldUntil` is a ref with the time, on the browser clock, when the lock of the last successful renewal runs out.
+// `onExpired` renews that lock when a save finds that the time has passed.
 export default function ReviewTable({
-  runId, readOnly, heldUntil, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused, onBusy,
+  runId, readOnly, heldUntil, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused, onExpired, onBusy,
 }) {
   const [query, setQuery] = useState(NO_QUERY)
   const [search, setSearch] = useState('')
@@ -333,6 +336,9 @@ export default function ReviewTable({
   const ids = rows.map(row => row.id)
   const mergeable = canMerge(rows)
   const filtered = Boolean(query.group || query.file || query.duplicates || query.excluded || query.q)
+  // No dialog opens while the rows are being read, or after a read that failed: from an old row it could save old
+  // values over newer ones.
+  const unread = loading || Boolean(loadError)
 
   const show = change => {
     setQuery(prev => ({ ...prev, offset: 0, ...change }))
@@ -345,13 +351,15 @@ export default function ReviewTable({
   }
 
   // A refused write keeps the dialog open. The rows are read again either way. The save of a dialog is not sent at
-  // all once the lock has run out: it only marks the dialog as outdated.
+  // all once the lock has run out: it marks the dialog as outdated and renews the lock at once, so that the dialog can
+  // be opened again without waiting for the next renewal of the page.
   // `section` is the part of the run routes in front of `path`.
   async function save(path, body, method = apiPost, section = 'review/') {
     // Checked at the time of the save: after a sleep it can come before any renewal, or after a late answer to a
     // renewal that was sent before the sleep.
     if (dialog && Date.now() > heldUntil.current) {
       setDialog({ ...dialog, stale: true })
+      onExpired()
       return
     }
     setBusy(true)
@@ -412,22 +420,30 @@ export default function ReviewTable({
           <Typography variant="body2" aria-live="polite">{rows.length} selected</Typography>
           {BULK_ACTIONS.map(([path, label]) => (
             <Button
-              key={path} variant="outlined" size="small" disabled={busy || rows.length === 0}
+              key={path} variant="outlined" size="small" disabled={busy || rows.length === 0 || (path === 'delete' && unread)}
               onClick={() => (path === 'delete' ? openDialog({ kind: path, ids }) : save(path, { ids }))}
             >
               {label}
             </Button>
           ))}
-          <Button variant="outlined" size="small" disabled={busy || !mergeable} onClick={() => openDialog({ kind: 'merge', ids })}>Merge</Button>
-          <Button variant="outlined" size="small" disabled={busy || rows.length === 0} onClick={() => openDialog({ kind: 'rowContexts', ids })}>Add contexts</Button>
-          <Button variant="outlined" size="small" disabled={busy || groups.length === 0} onClick={() => openDialog({ kind: 'groupContexts' })}>Group contexts</Button>
+          <Button variant="outlined" size="small" disabled={busy || unread || !mergeable} onClick={() => openDialog({ kind: 'merge', ids })}>Merge</Button>
+          <Button variant="outlined" size="small" disabled={busy || unread || rows.length === 0} onClick={() => openDialog({ kind: 'rowContexts', ids })}>Add contexts</Button>
+          <Button variant="outlined" size="small" disabled={busy || unread || groups.length === 0} onClick={() => openDialog({ kind: 'groupContexts' })}>Group contexts</Button>
           {rows.length > 1 && !mergeable && (
             <Typography variant="caption" color="text.secondary">Merge needs rows of one file and sheet (Word: one group).</Typography>
           )}
         </Box>
       )}
       {error && !dialog && <Alert severity="error" variant="outlined" onClose={() => setError(null)}>{error}</Alert>}
-      {loadError && <Alert severity="error" variant="outlined">{loadError}</Alert>}
+      {loadError && (
+        <Alert
+          severity="error" variant="outlined"
+          // A new query object reads the same page again.
+          action={<Button color="inherit" size="small" disabled={loading} onClick={() => setQuery(prev => ({ ...prev }))}>Retry</Button>}
+        >
+          {loadError}
+        </Alert>
+      )}
       {!loadError && !loading && page.items.length === 0 && (
         <Typography color="text.secondary">{filtered ? 'No questions match these filters.' : 'No questions in this run.'}</Typography>
       )}
@@ -454,7 +470,7 @@ export default function ReviewTable({
               <TableBody>
                 {page.items.map(row => (
                   <ReviewRow
-                    key={row.id} row={row} readOnly={readOnly} busy={busy} selected={picked.includes(row.id)}
+                    key={row.id} row={row} readOnly={readOnly} blocked={busy || unread} selected={picked.includes(row.id)}
                     onSelect={select} onOpen={openDialog}
                   />
                 ))}
