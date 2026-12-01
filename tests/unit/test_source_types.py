@@ -2168,3 +2168,257 @@ def test_a_source_type_without_a_branch_never_syncs_as_uploaded_files(session_fa
             with pytest.raises(SourceError, match="not supported"):
                 call()
     assert not [c for c in fake.calls if c[0] in ("ensure_bucket", "create_toolkit", "test_toolkit_tool")]
+
+
+# ----------------------------------------------------------------------------- rows that name nothing
+
+_UNUSABLE_JIRA_ROWS = [["Error: private-body"], [{"summary": "no key"}], [{"key": "   "}], [None, 7, []],
+                       json.dumps(["Error: private-body"])]
+
+
+@pytest.mark.parametrize("reply", _UNUSABLE_JIRA_ROWS,
+                         ids=["error-string", "no-key", "blank-key", "not-objects", "json-text"])
+def test_a_jira_reply_without_one_usable_row_fails_before_the_index_is_removed(session_factory, reply):
+    fake, sid = _synced_listed_source(session_factory, "jira")
+    _settle(session_factory, sid, item_count=1)
+    fake.tool_results["search_using_jql"] = reply
+    with pytest.raises(PlatformError) as raised:
+        _sync(session_factory, fake, sid)
+    assert raised.value.kind == "bad_payload" and "private-body" not in str(raised.value)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == ["search_using_jql"] and not fake.started_tasks[1:]
+    assert _live(session_factory, sid, "OPS-1")
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.item_count, source.sync_state, source.sync_lock_until) == ("ok", 1, "idle", None)
+
+
+def test_a_jira_reply_with_one_usable_row_among_others_is_indexed(session_factory):
+    fake, sid = _synced_listed_source(session_factory, "jira")
+    fake.tool_results["search_using_jql"] = ["Error: one row", {"summary": "no key"}, _issue(2)]
+    assert _sync(session_factory, fake, sid).item_count == 1
+    assert _live(session_factory, sid, "OPS-2") and not _live(session_factory, sid, "OPS-1")
+
+
+@pytest.mark.parametrize("rows", [
+    ["Error: private-body"], [{"title": "no id"}], [{**_page(1), "title": " "}], [None, 7]],
+    ids=["error-string", "no-id", "no-title", "not-objects"])
+def test_a_confluence_reply_without_one_usable_row_fails_before_the_index_is_removed(session_factory, rows):
+    fake, sid = _synced_listed_source(session_factory, "confluence")
+    _settle(session_factory, sid, item_count=1)
+    fake.tool_results["execute_generic_confluence"] = _search_reply(rows)
+    with pytest.raises(PlatformError) as raised:
+        _sync(session_factory, fake, sid)
+    assert raised.value.kind == "bad_payload" and "private-body" not in str(raised.value)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == ["execute_generic_confluence"]
+    assert _live(session_factory, sid, "1")
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.item_count, source.sync_lock_until) == ("ok", 1, None)
+
+
+# ----------------------------------------------------------------------------- a claim that another sync took over
+
+_NEWER_UNTIL = dt.datetime(2100, 1, 1, tzinfo=dt.UTC)
+
+
+def _newer_claim():
+    """What the source row holds once an expired claim went to another sync."""
+    return {"sync_state": "indexing", "sync_lock_owner": "listing:newer", "sync_lock_until": _NEWER_UNTIL}
+
+
+def _take_over(sf, sid):
+    with sf() as s:
+        source = s.get(Source, sid)
+        for key, value in _newer_claim().items():
+            setattr(source, key, value)
+        s.commit()
+
+
+def _take_over_during(sf, sid, call):
+    """``call``, with the takeover made while it is out."""
+    def wrapped(*args, **kwargs):
+        _take_over(sf, sid)
+        return call(*args, **kwargs)
+    return wrapped
+
+
+def _claim_of(sf, sid):
+    with sf() as s:
+        source = s.get(Source, sid)
+        until = source.sync_lock_until
+        return (source.sync_state, source.sync_lock_owner, until if until.tzinfo else until.replace(tzinfo=dt.UTC),
+                source.status, source.item_count, source.error)
+
+
+def _listing_reply(source_type, *numbers):
+    if source_type == "confluence":
+        return _search_reply([_page(number) for number in numbers])
+    return [_issue(number) for number in numbers]
+
+
+def _item_key(source_type, number):
+    return str(number) if source_type == "confluence" else f"OPS-{number}"
+
+
+def _sync_rows(sf, sid):
+    with sf() as s:
+        rows = s.query(SourceSync).filter_by(source_id=sid).order_by(SourceSync.id)
+        return [(row.id, row.status) for row in rows]
+
+
+def _expire_claim(sf, sid):
+    with sf() as s:
+        s.get(Source, sid).sync_lock_until = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
+        s.commit()
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_an_overtaken_sync_leaves_the_newer_sync_its_index_and_its_rows(session_factory, source_type):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    tool, reply, newer = _listing_tool(source_type), _listing_reply(source_type, 1), {}
+
+    def slow_first_listing(config, params):
+        fake.tool_results[tool] = _listing_reply(source_type, 2)
+        _expire_claim(session_factory, sid)
+        _sync(session_factory, fake, sid)
+        newer.update(claim=_claim_of(session_factory, sid), calls=len(_toolkit_calls(fake)),
+                     syncs=_sync_rows(session_factory, sid))
+        return reply
+
+    fake.tool_results[tool] = slow_first_listing
+    with pytest.raises(SyncRunning):
+        _sync(session_factory, fake, sid)
+    assert _toolkit_calls(fake)[newer["calls"]:] == []
+    assert _claim_of(session_factory, sid) == newer["claim"]
+    assert _sync_rows(session_factory, sid) == newer["syncs"] and newer["syncs"][-1][1] == "running"
+    assert _live(session_factory, sid, _item_key(source_type, 2))
+    assert not _live(session_factory, sid, _item_key(source_type, 1))
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+@pytest.mark.parametrize("during, calls, status", [
+    ("listing", ["listing"], "ok"),
+    ("index_meta", ["listing"], "ok"),
+    ("remove_index", ["listing", "remove_index"], "new"),
+])
+def test_a_sync_that_lost_its_claim_stops_before_its_next_step(session_factory, source_type, during, calls, status):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _settle(session_factory, sid, item_count=1)
+    tool, reply = _listing_tool(source_type), _listing_reply(source_type, 2)
+    fake.tool_results[tool] = reply
+    if during == "index_meta":
+        fake.index_meta = _take_over_during(session_factory, sid, fake.index_meta)
+    else:
+        name = tool if during == "listing" else during
+        fake.tool_results[name] = _take_over_during(
+            session_factory, sid, lambda config, params: reply if during == "listing" else None)
+    syncs = _sync_rows(session_factory, sid)
+    with pytest.raises(SyncRunning):
+        _sync(session_factory, fake, sid)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == [tool if call == "listing" else call for call in calls]
+    assert _claim_of(session_factory, sid) == ("indexing", "listing:newer", _NEWER_UNTIL, status, 1, None)
+    assert _live(session_factory, sid, _item_key(source_type, 1))
+    assert len(_sync_rows(session_factory, sid)) == len(syncs)
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_sync_that_lost_its_claim_does_not_save_its_new_toolkit(session_factory, source_type):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _settle(session_factory, sid, toolkit_id=None)
+    fake.create_toolkit = _take_over_during(session_factory, sid, fake.create_toolkit)
+    with pytest.raises(SyncRunning):
+        _sync(session_factory, fake, sid)
+    assert _toolkit_calls(fake) == []
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.toolkit_id, source.sync_lock_owner) == (None, "listing:newer")
+
+
+def test_a_failed_listing_does_not_free_the_claim_of_a_newer_sync(session_factory):
+    fake, sid = _synced_listed_source(session_factory, "jira")
+    _settle(session_factory, sid, item_count=1)
+    fake.tool_results["search_using_jql"] = _take_over_during(
+        session_factory, sid, lambda config, params: ToolInvocation(success=False, error="down"))
+    with pytest.raises(PlatformError):
+        _sync(session_factory, fake, sid)
+    assert _claim_of(session_factory, sid) == ("indexing", "listing:newer", _NEWER_UNTIL, "ok", 1, None)
+
+
+def test_a_sync_that_lost_its_claim_does_not_hide_a_restricted_page(session_factory):
+    fake, sid = _synced_listed_source(session_factory, "confluence")
+    _settle(session_factory, sid, item_count=1)
+    closed = _search_reply([_page(1, user=["someone"]), _page(2)])
+    fake.tool_results["execute_generic_confluence"] = _take_over_during(
+        session_factory, sid, lambda config, params: closed)
+    with pytest.raises(SyncRunning):
+        _sync(session_factory, fake, sid)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == ["execute_generic_confluence"]
+    assert _live(session_factory, sid, "1")
+    assert _claim_of(session_factory, sid) == ("indexing", "listing:newer", _NEWER_UNTIL, "ok", 1, None)
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+@pytest.mark.parametrize("when, calls", [
+    ("before index_data", ["listing", "remove_index"]),
+    ("during index_data", ["listing", "remove_index", "index_data"]),
+])
+def test_a_sync_that_lost_its_claim_at_the_index_start_commits_nothing_more(session_factory, source_type, when, calls):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    fake.tool_results[_listing_tool(source_type)] = _listing_reply(source_type, 2)
+    service = SourceService(fake)
+    syncs = _sync_rows(session_factory, sid)
+    with session_factory() as s:
+        def take_over():
+            # The catalog write holds SQLite's one write slot, so the takeover goes through the same connection.
+            s.connection().execute(Source.__table__.update().where(Source.id == sid).values(**_newer_claim()))
+
+        if when == "before index_data":
+            write = service._write_catalog
+
+            def write_then_lose(*args, **kwargs):
+                written = write(*args, **kwargs)
+                take_over()
+                return written
+
+            service._write_catalog = write_then_lose
+        else:
+            call = fake.test_toolkit_tool
+
+            def lose_then_call(project_id, **kwargs):
+                if kwargs["tool_name"] == "index_data":
+                    take_over()
+                return call(project_id, **kwargs)
+
+            fake.test_toolkit_tool = lose_then_call
+        with pytest.raises(SyncRunning):
+            service.start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.rollback()
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == [
+        _listing_tool(source_type) if call == "listing" else call for call in calls]
+    assert len(_sync_rows(session_factory, sid)) == len(syncs)
+    with session_factory() as s:
+        assert not s.query(CatalogItem).filter_by(source_id=sid, item_key=_item_key(source_type, 2)).count()
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_sync_whose_claim_expired_but_was_not_taken_still_completes(session_factory, source_type):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    reply = _listing_reply(source_type, 2)
+
+    def expire(config, params):
+        _expire_claim(session_factory, sid)
+        return reply
+
+    fake.tool_results[_listing_tool(source_type)] = expire
+    assert _sync(session_factory, fake, sid).status == "running"
+    assert [c["tool_name"] for c in _toolkit_calls(fake)][1:] == ["remove_index", "index_data"]
+    assert _claim_of(session_factory, sid)[1].startswith("sync:fake-task-")
+
+
+def test_a_sharepoint_sync_goes_on_after_another_claim(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    fake.tool_results["get_files_list"] = _take_over_during(session_factory, sid, lambda config, params: FILES)
+    assert _sync(session_factory, fake, sid).status == "running"
+    assert _claim_of(session_factory, sid)[1].startswith("sync:fake-task-")

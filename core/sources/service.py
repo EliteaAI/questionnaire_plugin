@@ -546,6 +546,14 @@ class SourceService:
         The listing can take minutes, so the source is claimed (and committed) first: a second
         sync, a PATCH or a run sees ``indexing`` at once. Every failure after the claim stores the
         error and releases the claim here, because the callers roll the session back.
+
+        The claim is not renewed, so another sync can take the source once it expired. A Confluence or Jira
+        sync therefore reads the lock owner again before it commits, removes the index or starts
+        ``index_data``, and raises ``SyncRunning`` when the claim is no longer its own. No failure after
+        such a loss writes the source, so its lock and status stay with the other sync.
+
+        lean: a ``remove_index`` call that is already out when the claim expires still ends, even after the
+        other sync began; renew the lock when a removal can take about as long as ``LISTING_LOCK``.
         """
 
         def refuse_while_a_run_uses_the_source() -> None:
@@ -556,12 +564,28 @@ class SourceService:
                     raise SyncRunning(f"run #{run.id} is using this source; sync it again when that run has "
                                       "finished or is cancelled")
 
+        def keep_the_claim(*, lock: bool = True) -> None:
+            if owner is None:
+                return
+            held = scoped_select(Source, project_id, Source.id == source_id,
+                                 Source.sync_lock_owner == owner).with_only_columns(Source.id)
+            if lock:
+                # No other claim gets in before the next commit.
+                held = held.with_for_update(key_share=True)
+            # A pending change must not reach a row that may belong to another sync by now.
+            with session.no_autoflush:
+                if session.execute(held).first() is None:
+                    raise SyncRunning("a sync is already running for this source")
+
         if source.type != SOURCE_TYPE_SHAREPOINT:
             refuse_while_a_run_uses_the_source()
-        self._claim_listing(session, project_id, source)
+        owner: str | None = self._claim_listing(session, project_id, source)
+        if source.type == SOURCE_TYPE_SHAREPOINT:
+            owner = None   # a SharePoint sync removes no index and goes on after its claim expired
         source_id = source.id
         try:
             toolkit = self.ensure_toolkit(project_id, source)
+            keep_the_claim()
             session.commit()   # a toolkit made here must not be lost to a failed listing
             config = toolkit_config_for(source, toolkit)
             scope = source.scope or {}
@@ -578,6 +602,7 @@ class SourceService:
             hidden = scoped_query(session, CatalogItem, project_id, *listed_rows,
                                   CatalogItem.item_key.in_(restricted)).all()
             if hidden:
+                keep_the_claim()
                 for row in hidden:
                     row.removed_at = utcnow()
                 source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
@@ -591,6 +616,7 @@ class SourceService:
                 # A run can take the source between the first look and the claim. A run takes no source that is marked
                 # as indexing, so this look, after the claim, finds every run that holds it.
                 refuse_while_a_run_uses_the_source()
+                keep_the_claim()
                 # Committed before the removal: a run must not reuse an index that is gone or that this sync takes
                 # away, even when the removal times out or the sync fails or stops later.
                 source.status = "new"
@@ -603,6 +629,7 @@ class SourceService:
                 # No index holds an unlisted row now. A capped catalog write would keep such a row, and a later
                 # failure would leave it listed, so these rows go here, committed.
                 unlisted = CatalogItem.item_key.not_in([entry["key"] for entry in entries])
+                keep_the_claim()
                 gone = scoped_query(session, CatalogItem, project_id, *listed_rows, unlisted).all()
                 for row in gone:
                     row.removed_at = utcnow()
@@ -627,14 +654,17 @@ class SourceService:
             sync.removed += len(hidden)
             if source.type != SOURCE_TYPE_SHAREPOINT:
                 source.item_count = count   # the count set above lacks the new rows
+            keep_the_claim(lock=False)   # a row lock here would last as long as the platform call
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
                 tool_params={"index_name": target, "clean_index": decision == DECISION_CLEAN,
                              "progress_step": 10, **scope_params},
                 await_response=False, mcp_tokens=mcp_tokens)
             _check_invocation(invocation, "index_data refused")
+            keep_the_claim()   # holds until the caller commits what follows
         except Exception as exc:
-            self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True)
+            self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True,
+                                 owner=owner)
             raise
         sync.report = {**(sync.report or {}), "task_id": invocation.task_id}
         source.sync_lock_owner = f"sync:{invocation.task_id}"
@@ -700,6 +730,9 @@ class SourceService:
             raise PlatformError("the Confluence listing did not advance", kind="bad_payload")
         # A page that one reply shows as restricted stays out, whatever another reply says about it.
         entries = [entry for entry in entries if entry["key"] not in restricted][:ATLASSIAN_LIMIT_ITEMS]
+        # Restricted pages are a real answer. Rows that name no page at all must fail, as an error reply does.
+        if rows and not entries and not restricted:
+            raise PlatformError("the listing reply holds no usable row", kind="bad_payload")
         return (entries, rows >= ATLASSIAN_LIMIT_ITEMS,
                 {"page_ids": list(dict.fromkeys(entry["key"] for entry in entries)),
                  "max_pages": ATLASSIAN_LIMIT_ITEMS}, restricted)
@@ -708,19 +741,26 @@ class SourceService:
     def _list_jira(call: Callable,
                    scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any], set[str]]:
         jql = _effective_jql(scope)
-        # An error text in place of the rows must fail here: an empty listing costs the source its index.
+        # An error text in place of the rows, or in them, must fail here: an empty listing costs the source its index.
         rows = _listing_rows(call("search_using_jql", {"jql": jql, "limit": ATLASSIAN_LIMIT_ITEMS}), strict=True)
-        return (_jira_entries(rows)[:ATLASSIAN_LIMIT_ITEMS], len(rows) >= ATLASSIAN_LIMIT_ITEMS,
+        entries = _jira_entries(rows)
+        if rows and not entries:
+            raise PlatformError("the listing reply holds no usable row", kind="bad_payload")
+        return (entries[:ATLASSIAN_LIMIT_ITEMS], len(rows) >= ATLASSIAN_LIMIT_ITEMS,
                 {"jql": jql, "max_total_issues": ATLASSIAN_LIMIT_ITEMS}, set())
 
-    def _claim_listing(self, session: Session, project_id: int, source: Source) -> None:
-        """Take the sync slot with one conditional UPDATE, so two requests cannot both list."""
+    def _claim_listing(self, session: Session, project_id: int, source: Source) -> str:
+        """Take the sync slot with one conditional UPDATE, so two requests cannot both list.
+
+        Returns the lock owner written for this claim: the claim is the caller's while the row still holds it.
+        """
         now = utcnow()
+        owner = f"listing:{uuid.uuid4().hex}"
         result = session.execute(
             update(Source).where(Source.id == source.id, Source.project_id == project_id,
                                  or_(Source.sync_state != SYNC_STATE_INDEXING, Source.sync_lock_until.is_(None),
                                      Source.sync_lock_until <= now))
-            .values(sync_state=SYNC_STATE_INDEXING, sync_lock_owner=f"listing:{uuid.uuid4().hex}",
+            .values(sync_state=SYNC_STATE_INDEXING, sync_lock_owner=owner,
                     sync_lock_until=now + LISTING_LOCK)
             .execution_options(synchronize_session=False))
         if result.rowcount != 1:
@@ -729,6 +769,7 @@ class SourceService:
         self._close_stopped_syncs(session, project_id, source.id)
         session.commit()
         session.refresh(source)   # the UPDATE bypassed the object, so it still holds the old state
+        return owner
 
     @staticmethod
     def _close_stopped_syncs(session: Session, project_id: int, source_id: int) -> None:
@@ -745,12 +786,13 @@ class SourceService:
             row.report = {**(row.report or {}), "error": STOPPED_SYNC_MESSAGE}
 
     def _release_failed(self, session: Session, project_id: int, source_id: int, message: str, *,
-                        keep_index_status: bool = False) -> None:
+                        keep_index_status: bool = False, owner: str | None = None) -> None:
         """Free the slot of a sync that never started (own commit, see above).
 
         The error is stored on the source, except with ``keep_index_status`` for a source whose old
         index is fine: the sync did not touch that index, so the row keeps its status and error and
-        the caller gets the message from the exception.
+        the caller gets the message from the exception. With ``owner``, the source is written only while
+        its lock still holds that owner; the claim of another sync stays as it is.
         """
         session.rollback()
         current = session.execute(select(Source.status).where(Source.id == source_id, Source.project_id == project_id)).scalar()
@@ -758,8 +800,9 @@ class SourceService:
             values: dict[str, Any] = {"sync_state": SYNC_STATE_IDLE}
         else:
             values = {"sync_state": SYNC_STATE_ERROR, "status": "error", "error": message[:500]}
+        still_owned = () if owner is None else (Source.sync_lock_owner == owner,)
         session.execute(
-            update(Source).where(Source.id == source_id, Source.project_id == project_id)
+            update(Source).where(Source.id == source_id, Source.project_id == project_id, *still_owned)
             .values(sync_lock_owner=None, sync_lock_until=None, **values)
             .execution_options(synchronize_session="fetch"))
         session.commit()
