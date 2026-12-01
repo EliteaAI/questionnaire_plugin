@@ -298,6 +298,28 @@ def test_list_reads_only_rows_of_the_run_and_project(session_factory):
             == ["mine"]
 
 
+def test_list_names_the_distinct_contexts_of_each_row_old_and_deleted_ones_too(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        policy = make_context(session, "Policy")
+        old = version_of(session, policy)
+        new = edit_context(session, policy, "Policy, second text")
+        glossary = make_context(session, "Glossary")
+        gone = version_of(session, glossary)
+        contexts.soft_delete_context(session, glossary)
+        foreign = contexts.create_context(session, 2, 7, {"name": "Foreign", "text": "other project"})
+        theirs = contexts.current_version_ids(session, 2, [foreign.id])[foreign.id]
+        make_row(session, run, 1, context_version_ids=[gone, old, theirs, new, gone, 999])
+        make_row(session, run, 2, context_version_ids=[new])
+        make_row(session, run, 3)
+        make_row(session, run, 4, context_version_ids=[999])
+        assert gone != glossary.id and new != policy.id          # a version id is not a context id
+        rows = review.list_questions(session, PROJECT, run, limit=50, offset=0)["items"]
+        assert [r.context_ids for r in rows] == [[glossary.id, policy.id], [policy.id], [], []]
+        assert rows[0].context_version_ids == [gone, old, theirs, new, gone, 999]
+        assert review.list_questions(session, PROJECT, run, limit=50, offset=4)["items"] == []
+
+
 # ------------------------------------------------------------------ edit
 
 

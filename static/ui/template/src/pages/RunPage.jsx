@@ -21,7 +21,9 @@ import {
 
 const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
-// Well inside the 120 seconds after which the server frees a review lock that nobody renewed.
+// The server frees a review lock that nobody renewed for this long (REVIEW_LOCK_SECONDS in core/runs/review.py).
+const LOCK_LIFETIME_MS = 120000
+// Well inside the lifetime of the lock.
 const LOCK_MS = 45000
 // The release by the review that was left last. It outlives the page, because the next claim must reach the server
 // after it: a release that arrived later would free the new lock.
@@ -37,15 +39,25 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const [loadError, setLoadError] = useState(null)
   const [version, setVersion] = useState(0)
   const claiming = useRef(null)
+  // When the lock of the last successful renewal runs out, on this clock. A refused or failed renewal clears it,
+  // because the page is then read-only anyway.
+  const heldUntil = useRef(Infinity)
 
   const claim = useCallback(() => {
+    // A tab that slept runs no timer, so its lock can run out unnoticed and the next renewal can take it again. The
+    // page is therefore read-only until that renewal answers, which marks an open dialog as outdated: it may hold
+    // values from before the changes of another editor.
+    const sent = Date.now()
+    if (sent > heldUntil.current) setClaimed(null)
     claiming.current = releasing
       .then(() => apiPost(`/runs/${runId}/review/lock`))
       .then(lock => {
+        heldUntil.current = sent + LOCK_LIFETIME_MS
         setClaimed(lock)
         setLockError(null)
       })
       .catch(error => {
+        heldUntil.current = Infinity
         const editor = error.body?.editor
         if (editor) {
           setClaimed({ editor_id: editor.id, editor_name: editor.name, mine: false })

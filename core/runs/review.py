@@ -163,7 +163,9 @@ def list_questions(session: Session, project_id: int, run: Run, *, limit: int, o
                    file: str | None = None, duplicates: bool = False, excluded: bool = False,
                    q: str | None = None) -> dict[str, Any]:
     """One page of the rows in ordinal order. The route clamps ``limit`` and ``offset`` and bounds ``q``.
-    The search matches the text and the number; the user's ``%``, ``_`` and ``\\`` match themselves."""
+    The search matches the text and the number; the user's ``%``, ``_`` and ``\\`` match themselves.
+    Each row also gets ``context_ids``, which is not stored: the context ids of its versions, each once, deleted
+    contexts included."""
     found = scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id)
     if group:
         found = found.where(RunQuestion.group == group)
@@ -179,6 +181,10 @@ def list_questions(session: Session, project_id: int, run: Run, *, limit: int, o
                             | func.lower(RunQuestion.client_number).like(pattern, escape="\\"))
     total = session.execute(select(func.count()).select_from(found.subquery())).scalar_one()
     items = session.execute(found.order_by(RunQuestion.ordinal).limit(limit).offset(offset)).scalars().all()
+    versions = texts_of(session, project_id, {i for row in items for i in row.context_version_ids or []})
+    for row in items:
+        row.context_ids = list(dict.fromkeys(versions[str(i)]["context_id"] for i in row.context_version_ids or []
+                                             if str(i) in versions))
     return {"items": list(items), "total": int(total)}
 
 

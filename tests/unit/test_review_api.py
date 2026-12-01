@@ -494,6 +494,28 @@ def test_row_and_group_contexts_are_saved_on_the_review(env):
     assert gone.status_code == 400, gone.get_json()
 
 
+def test_question_list_names_the_contexts_of_each_row_and_keeps_the_other_fields(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    context = context_id(c)
+    before = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"]
+    assert [i["context_ids"] for i in before] == [[]] * 5
+    url = f"/backend/runs/{rid}/questions/{ids['K01']}/contexts"
+    saved = c.put(url, json={"context_ids": [context]}, headers=hdr(EDITOR))
+    assert saved.status_code == 200, saved.get_json()
+    version_ids = saved.get_json()["context_version_ids"]
+    assert c.delete(f"/backend/contexts/{context}", headers=hdr(ADMIN)).status_code < 300
+    listed = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"]
+    assert [i["context_ids"] for i in listed] == [[context], [], [], [], []]
+    assert set(listed[0]) == set(saved.get_json()) | {"context_ids"}
+    assert listed[0] == {**before[0], "context_version_ids": version_ids, "context_ids": [context]}
+    assert listed[1:] == before[1:]
+    dropped = c.put(url, json={"context_ids": []}, headers=hdr(EDITOR))
+    assert dropped.status_code == 200, dropped.get_json()
+    again = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"]
+    assert again == before
+
+
 def test_edit_of_an_unknown_question_is_not_found(env):
     c, sf, _ = env
     rid, _ids = seed(sf)

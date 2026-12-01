@@ -486,11 +486,16 @@ def _xlsx_response(data: bytes, filename: str):
 
 
 def question_dict(q: RunQuestion) -> dict:
-    return {"id": q.id, "ordinal": q.ordinal, "client_number": q.client_number, "number_generated": q.number_generated,
-            "text_original": q.text_original, "text_english": q.text_english, "group": q.group,
-            "file_context": q.file_context, "location": q.location, "excluded_by_user": q.excluded_by_user,
-            "duplicate_of_id": q.duplicate_of_id, "context_version_ids": list(q.context_version_ids or []),
-            "note": q.note, "review_state": q.review_state}
+    """The JSON of a question. A row of the review list also names the contexts of its versions (``context_ids``);
+    a row that was read another way does not have them, so the key is left out instead of being sent empty."""
+    row = {"id": q.id, "ordinal": q.ordinal, "client_number": q.client_number, "number_generated": q.number_generated,
+           "text_original": q.text_original, "text_english": q.text_english, "group": q.group,
+           "file_context": q.file_context, "location": q.location, "excluded_by_user": q.excluded_by_user,
+           "duplicate_of_id": q.duplicate_of_id, "context_version_ids": list(q.context_version_ids or []),
+           "note": q.note, "review_state": q.review_state}
+    if hasattr(q, "context_ids"):
+        row["context_ids"] = q.context_ids
+    return row
 
 
 def _answer_dict(a: RunAnswer | None) -> dict | None:

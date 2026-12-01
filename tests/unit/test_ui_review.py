@@ -987,6 +987,80 @@ out({ before, after: button(save).props.disabled })
     assert seen == {"before": False, "after": True}
 
 
+# A tab that sleeps runs no timer, so only the clock shows how old the last renewal is. The renewal waits until the
+# page has rendered, like a request does.
+SLEEP = """
+let now = 1000
+Date.now = () => now
+const renewAfter = async ms => {
+  now += ms
+  let answer
+  const held = world.lock
+  world.lock = new Promise(resolve => { answer = resolve })
+  await tick()
+  const waiting = textOf()
+  world.lock = held
+  answer(held)
+  await settle()
+  return waiting
+}
+"""
+
+
+@pytest.mark.parametrize("slept, outdated", [(45000, False), (120000, False), (120001, True), (3600000, True)],
+                         ids=["one-period", "the-lifetime", "one-past", "an-hour"])
+def test_a_dialog_left_open_past_the_lock_lifetime_saves_only_after_it_is_opened_again(bundle, slept, outdated):
+    seen = bundle(f"const slept = {slept}\n" + SLEEP + """
+await open()
+await click('Edit question N1')
+await change(field('review-text'), 'My wording')
+world.rows = [row(1, { text_original: 'Changed by Ann' }), row(2)]
+await renewAfter(slept)
+const after = { save: button('Save').props.disabled, text: textOf(), typed: field('review-text').props.value }
+await click('Cancel')
+await click('Edit question N1')
+const reopened = field('review-text').props.value
+await change(field('review-text'), 'On the new text')
+await renewAfter(45000)
+const later = button('Save').props.disabled
+await click('Save')
+out({ after, reopened, later, sent: sent('PATCH') })
+""")
+    said = "The edit lock was lost while this dialog was open. Close it and open it again to save."
+    assert seen["after"]["save"] is outdated and (said in seen["after"]["text"]) is outdated
+    assert seen["after"]["typed"] == "My wording"
+    assert seen["reopened"] == ("Changed by Ann" if outdated else "Question 1")
+    assert seen["later"] is False and len(seen["sent"]) == 1 and "On the new text" in str(seen["sent"])
+
+
+def test_a_renewal_that_slept_before_its_answer_leaves_the_dialog_outdated_at_the_next_one(bundle):
+    seen = bundle(SLEEP + """
+await open()
+await click('Edit question N1')
+let answer
+world.lock = new Promise(resolve => { answer = resolve })
+await tick()
+now += 3600000
+answer(mine)
+await settle()
+world.lock = mine
+await renewAfter(45000)
+out({ save: button('Save').props.disabled })
+""")
+    assert seen == {"save": True}
+
+
+def test_a_renewal_long_after_a_refused_one_keeps_naming_the_holder_while_it_waits(bundle):
+    seen = bundle(SLEEP + """
+await open()
+world.lock = held
+await tick()
+const waiting = await renewAfter(3600000)
+out({ waiting, after: textOf() })
+""")
+    assert "Ann" in seen["waiting"] and "Ann" in seen["after"]
+
+
 def test_the_new_run_page_has_no_review_option_and_sends_none(bundle):
     seen = bundle("""
 await mount(NewRunPage, { me: editor })
