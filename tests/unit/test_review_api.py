@@ -9,6 +9,7 @@ from plugins.questionnaire_plugin.core.db.models import Run, RunQuestion, Source
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
+from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
 from plugins.questionnaire_plugin.tests.unit.test_api_authz import (
@@ -143,7 +144,8 @@ def test_review_summary_shows_counts_filters_and_a_free_lock_to_a_viewer(env):
     response = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER))
     assert response.status_code == 200, response.get_json()
     body = response.get_json()
-    assert body["summary"] == {"questions": 5, "groups": 3, "files": 2, "excluded": 1, "duplicates": 1, "language": "de"}
+    # K03 is excluded and the only row of "Site": it is in the excluded count, not in the other counts.
+    assert body["summary"] == {"questions": 4, "groups": 2, "files": 2, "excluded": 1, "duplicates": 1, "language": "de"}
     assert (body["groups"], body["files"]) == (["Policy", "Site", "Vendor"], ["brind.xlsx", "policy.docx"])
     assert (body["lock"], body["group_contexts"]) == (FREE, {})
 
@@ -222,7 +224,7 @@ def test_question_list_accepts_a_search_at_its_bound(env):
 def test_review_reads_of_a_confirmed_run_still_answer(env):
     c, sf, _ = env
     rid, _ids = seed(sf, status=lifecycle.FINISHED)
-    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["questions"] == 5
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["questions"] == 4
     assert len(numbers(c, rid)) == 5
 
 
@@ -247,7 +249,7 @@ def test_question_list_of_3400_rows_answers_each_filter_in_under_two_seconds(env
         elapsed = time.perf_counter() - started
         assert page.status_code == 200 and elapsed < 2.0, (query, elapsed)
     assert c.get(f"/backend/runs/{rid}/review/questions?excluded=1", headers=hdr(VIEWER)).get_json()["total"] == 340
-    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["questions"] == 3400
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["questions"] == 3060
 
 
 # ------------------------------------------------------------------ who may call
@@ -514,6 +516,57 @@ def test_question_list_names_the_contexts_of_each_row_and_keeps_the_other_fields
     assert dropped.status_code == 200, dropped.get_json()
     again = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"]
     assert again == before
+
+
+def sized_context(c, name, size):
+    created = c.post("/backend/contexts", json={"name": name, "text": "x" * size}, headers=hdr(EDITOR))
+    assert created.status_code == 201, created.get_json()
+    return created.get_json()["id"]
+
+
+def over_limit_question(c, sf, attach, file_chars=1900):
+    """K01 with a file context that fills most of the lowest size limit (2,000), the contexts named in ``attach``
+    saved while the limit is still the default, and then the limit lowered to 2,000."""
+    rid, ids = seed(sf)
+    with sf() as s:
+        s.get(RunQuestion, ids["K01"]).file_context = "f" * file_chars
+        s.commit()
+    url = f"/backend/runs/{rid}/questions/{ids['K01']}/contexts"
+    saved = c.put(url, json={"context_ids": attach}, headers=hdr(EDITOR))
+    assert saved.status_code == 200, saved.get_json()
+    with sf() as s:
+        set_setting(s, P1, "context.max_chars_per_question", 2000, EDITOR)
+        s.commit()
+    return url
+
+
+def test_question_contexts_can_be_removed_while_the_joined_text_is_over_the_limit(env):
+    c, sf, _ = env
+    first, second = sized_context(c, "First", 1500), sized_context(c, "Second", 1500)
+    url = over_limit_question(c, sf, [first, second])
+    fewer = c.put(url, json={"context_ids": [first]}, headers=hdr(EDITOR))
+    assert fewer.status_code == 200 and len(fewer.get_json()["context_version_ids"]) == 1, fewer.get_json()
+    none = c.put(url, json={"context_ids": []}, headers=hdr(EDITOR))
+    assert none.status_code == 200 and none.get_json()["context_version_ids"] == [], none.get_json()
+
+
+def test_question_contexts_swap_that_grows_over_the_limit_is_refused(env):
+    c, sf, _ = env
+    small, large = sized_context(c, "Small", 100), sized_context(c, "Large", 1500)
+    url = over_limit_question(c, sf, [small], file_chars=1000)
+    swapped = c.put(url, json={"context_ids": [large]}, headers=hdr(EDITOR))
+    assert swapped.status_code == 400, swapped.get_json()
+    rid = url.split("/")[3]
+    stored = c.get(f"/backend/runs/{rid}/review/questions", headers=hdr(VIEWER)).get_json()["items"][0]
+    assert stored["context_ids"] == [small]
+
+
+def test_question_contexts_added_over_the_limit_are_refused(env):
+    c, sf, _ = env
+    large = sized_context(c, "Large", 1500)
+    url = over_limit_question(c, sf, [])
+    added = c.put(url, json={"context_ids": [large]}, headers=hdr(EDITOR))
+    assert added.status_code == 400, added.get_json()
 
 
 def test_edit_of_an_unknown_question_is_not_found(env):

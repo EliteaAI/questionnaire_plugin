@@ -1,6 +1,7 @@
 """Question review domain: the lock, the reads and every change to the question rows of a run in review."""
 
 import datetime as dt
+from types import SimpleNamespace
 
 import pytest
 from plugins.questionnaire_plugin.core.contexts import service as contexts
@@ -181,7 +182,7 @@ def test_confirm_with_no_question_left_is_refused(session_factory, rows):
 # ------------------------------------------------------------------ reads
 
 
-def test_summary_counts_rows_groups_files_and_marks(session_factory):
+def test_summary_counts_only_the_questions_that_will_be_answered(session_factory):
     with session_factory() as session:
         run = make_run(session, language="hu", review_group_contexts={"A": [3]})
         first = make_row(session, run, 1, group="A")
@@ -190,11 +191,21 @@ def test_summary_counts_rows_groups_files_and_marks(session_factory):
         make_row(session, run, 4, group=None)
         other = make_run(session)
         make_row(session, other, 1, group="C", file="other.xlsx")
+        # Row 2 is excluded: it is in the excluded count and in no other count. The filter lists keep its group.
         assert review.summary(session, PROJECT, run) == {
-            "summary": {"questions": 4, "groups": 2, "files": 2, "excluded": 1, "duplicates": 1, "language": "hu"},
+            "summary": {"questions": 3, "groups": 1, "files": 2, "excluded": 1, "duplicates": 1, "language": "hu"},
             "groups": ["A", "B"], "files": [XLSX, DOCX], "group_contexts": {"A": [3]},
             "group_context_ids": {"A": []},          # no version 3 is stored, so it names no context
         }
+
+
+def test_summary_counts_a_file_only_when_one_of_its_rows_is_answered(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        make_row(session, run, 1, group="A", excluded_by_user=True)
+        make_row(session, run, 2, group="A", file=DOCX, excluded_by_user=True)
+        assert review.summary(session, PROJECT, run)["summary"] == {
+            "questions": 0, "groups": 0, "files": 0, "excluded": 2, "duplicates": 0, "language": None}
 
 
 def test_summary_names_the_context_of_each_group_version_old_and_deleted_ones_too(session_factory):
@@ -231,7 +242,7 @@ def test_summary_orders_the_file_names_by_the_selected_expression_on_postgresql(
         event.listen(session, "do_orm_execute", lambda state: statements.append(state.statement))
         review.summary(session, PROJECT, run)
     compiled = [str(s.compile(dialect=psycopg.dialect())) for s in statements]
-    [files] = [sql for sql in compiled if "location ->>" in sql]
+    [files] = [sql for sql in compiled if "location ->>" in sql and "ORDER BY" in sql]
     selected = files.split("SELECT DISTINCT ", 1)[1].split(" AS anon", 1)[0]
     ordered = files.split("ORDER BY ", 1)[1].strip()
     # PostgreSQL takes the label or the very same expression; a second bind parameter makes it another expression.
@@ -1221,3 +1232,180 @@ def test_merge_clears_the_marks_of_the_merged_row_in_both_directions(session_fac
         run, rows = marked_rows(session)
         review.merge_questions(session, PROJECT, run, {"ids": [rows[1].id, rows[3].id]})
         assert marks(session, run) == {"one": False, "two\n\nfour": False, "three": False, "five": False}
+
+
+def targets(session, run):
+    """Each row text with the text of the row it is marked a duplicate of, or ``None``."""
+    session.commit()
+    session.expire_all()
+    rows = rows_of(session, run)
+    by_id = {r.id: r.text_original for r in rows}
+    return {r.text_original: by_id.get(r.duplicate_of_id) for r in rows}
+
+
+def duplicate_texts(session, run):
+    return [r.text_original for r in review.list_questions(session, PROJECT, run, limit=50, offset=0,
+                                                           duplicates=True)["items"]]
+
+
+def equal_rows(session):
+    run = make_run(session)
+    make_row(session, run, 1, text="Is there a handbook?")
+    make_row(session, run, 2, text="Who owns it?")
+    make_row(session, run, 3, text="Other")
+    return run, rows_of(session, run)
+
+
+@pytest.mark.parametrize("text, target", [
+    ("Is there a handbook?", "Is there a handbook?"),
+    ("  IS THERE a   handbook ", "Is there a handbook?"),
+    ("Is there a handbook", "Is there a handbook?"),
+    ("Is there a deputy?", None),
+], ids=["same", "case-and-spaces", "punctuation", "different"])
+def test_add_marks_a_row_that_equals_another_question(session_factory, text, target):
+    with session_factory() as session:
+        run, rows = equal_rows(session)
+        added = review.add_question(session, PROJECT, run, {"after_id": rows[1].id, "text": text})
+        assert targets(session, run)[added.text_original] == target
+        assert (duplicate_texts(session, run) == [added.text_original]) is (target is not None)
+
+
+def test_add_of_a_text_that_equals_a_later_row_keeps_the_first_row_as_the_original(session_factory):
+    with session_factory() as session:
+        run, rows = equal_rows(session)
+        review.add_question(session, PROJECT, run, {"after_id": rows[0].id, "text": "who owns it"})
+        assert targets(session, run) == {"Is there a handbook?": None, "who owns it": None, "Who owns it?": "who owns it",
+                                         "Other": None}
+
+
+def test_edit_marks_a_row_that_now_equals_another_and_the_table_shows_the_mark(session_factory):
+    with session_factory() as session:
+        run, rows = equal_rows(session)
+        row = review.edit_question(session, PROJECT, run, rows[2].id, {"text": "WHO OWNS IT"})
+        assert row.duplicate_of_id == rows[1].id
+        assert targets(session, run) == {"Is there a handbook?": None, "Who owns it?": None, "WHO OWNS IT": "Who owns it?"}
+        assert duplicate_texts(session, run) == ["WHO OWNS IT"]
+
+
+def test_edit_to_the_text_of_a_later_row_marks_that_row_and_a_unique_text_ends_every_mark(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        one = make_row(session, run, 1, text="one")
+        two = make_row(session, run, 2, text="two", duplicate_of_id=one.id)
+        make_row(session, run, 3, text="three")
+        review.edit_question(session, PROJECT, run, two.id, {"text": "Three"})
+        assert targets(session, run) == {"one": None, "Three": None, "three": "Three"}
+        review.edit_question(session, PROJECT, run, two.id, {"text": "unique"})
+        assert targets(session, run) == {"one": None, "unique": None, "three": None}
+        assert duplicate_texts(session, run) == []
+
+
+def test_edit_of_the_first_row_to_equal_a_later_one_points_the_later_row_at_it(session_factory):
+    with session_factory() as session:
+        run, rows = equal_rows(session)
+        review.edit_question(session, PROJECT, run, rows[0].id, {"text": "other!"})
+        assert targets(session, run) == {"other!": None, "Who owns it?": None, "Other": "other!"}
+
+
+def test_edit_of_a_number_or_a_group_leaves_the_marks_as_they_are(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        one = make_row(session, run, 1, text="same")
+        make_row(session, run, 2, text="same", duplicate_of_id=one.id)
+        review.edit_question(session, PROJECT, run, one.id, {"number": "9", "group": "G"})
+        assert [r.duplicate_of_id for r in rows_of(session, run)] == [None, one.id]
+
+
+def test_merge_marks_a_later_row_that_equals_the_merged_row(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        a = make_row(session, run, 1, text="x?")
+        b = make_row(session, run, 2, text="y?")
+        make_row(session, run, 3, text="X Y")
+        review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]})
+        assert targets(session, run) == {"x?\n\ny?": None, "X Y": "x?\n\ny?"}
+        assert duplicate_texts(session, run) == ["X Y"]
+
+
+def test_merge_marks_the_merged_row_as_a_duplicate_of_an_earlier_row(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        make_row(session, run, 1, text="x y")
+        a = make_row(session, run, 2, text="x")
+        b = make_row(session, run, 3, text="y")
+        review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]})
+        assert targets(session, run) == {"x y": None, "x\n\ny": "x y"}
+        assert duplicate_texts(session, run) == ["x\n\ny"]
+
+
+def test_merge_of_a_marked_row_into_a_new_text_loses_the_mark(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        one = make_row(session, run, 1, text="one")
+        a = make_row(session, run, 2, text="one", duplicate_of_id=one.id)
+        b = make_row(session, run, 3, text="two")
+        review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]})
+        assert targets(session, run) == {"one": None, "one\n\ntwo": None}
+
+
+def test_split_marks_a_part_that_equals_another_question(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="alpha beta")
+        make_row(session, run, 2, text="Beta")
+        review.split_question(session, PROJECT, run, {"id": row.id, "texts": ["alpha", "beta"]})
+        assert targets(session, run) == {"alpha": None, "beta": None, "Beta": "beta"}
+        assert duplicate_texts(session, run) == ["Beta"]
+
+
+def test_split_marks_both_parts_that_equal_an_earlier_question(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        make_row(session, run, 1, text="Alpha")
+        row = make_row(session, run, 2, text="alpha alpha")
+        review.split_question(session, PROJECT, run, {"id": row.id, "texts": ["alpha", "ALPHA."]})
+        assert targets(session, run) == {"Alpha": None, "alpha": "Alpha", "ALPHA.": "Alpha"}
+
+
+def test_split_that_keeps_the_first_text_marks_only_the_new_row(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="same")
+        review.split_question(session, PROJECT, run, {"id": row.id, "texts": ["same", "Same"]})
+        assert targets(session, run) == {"same": None, "Same": "same"}
+
+
+# ------------------------------------------------------------------ review revision
+
+
+@pytest.mark.parametrize("seen, status, message, revision", [
+    (None, 400, "revision is required: reload the page", None),
+    (4, 409, "the list changed; read it again", 5),
+    (6, 409, "the list changed; read it again", 5),
+    (0, 409, "the list changed; read it again", 5),
+], ids=["missing", "older", "newer", "zero"])
+def test_check_revision_refuses_a_missing_or_different_revision(seen, status, message, revision):
+    error = refused(review.check_revision, SimpleNamespace(review_revision=5), seen)
+    assert (error.status, error.message, error.revision) == (status, message, revision)
+
+
+def test_check_revision_carries_revision_zero_of_a_review_nobody_changed():
+    error = refused(review.check_revision, SimpleNamespace(review_revision=0), 3)
+    assert (error.status, error.revision) == (409, 0)
+
+
+def test_check_revision_accepts_the_current_revision():
+    assert review.check_revision(SimpleNamespace(review_revision=5), 5) is None
+    assert review.check_revision(SimpleNamespace(review_revision=0), 0) is None
+
+
+def test_bump_revision_adds_one_per_accepted_write():
+    run = SimpleNamespace(review_revision=0)
+    review.bump_revision(run)
+    review.bump_revision(run)
+    assert run.review_revision == 2
+
+
+def test_a_refusal_has_no_revision_unless_one_is_given():
+    assert ReviewRefused(409, "x").revision is None
+    assert ReviewRefused(409, "x", revision=0).revision == 0

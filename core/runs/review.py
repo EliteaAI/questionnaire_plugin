@@ -30,7 +30,7 @@ from ..contexts.service import (
 from ..db.base import as_utc
 from ..db.models import Run, RunQuestion
 from ..db.scoped import new_scoped, scoped_select
-from ..extraction.questions import MAX_QUESTION_CHARS
+from ..extraction.questions import MAX_QUESTION_CHARS, _normalise
 from ..pipeline.runtime import settings_map
 from ..sources.service import MAX_ID, like_pattern
 from . import lifecycle
@@ -49,13 +49,15 @@ _TEXT_CONTROLS = frozenset("\t\n\r")
 
 
 class ReviewRefused(Exception):
-    """A review call that changes nothing; ``status`` is the HTTP status, ``editor`` the live holder on a 409."""
+    """A review call that changes nothing; ``status`` is the HTTP status, ``editor`` the live holder on a 409 and
+    ``revision`` the current review revision on a stale write (0 is a value, so test it with ``is not None``)."""
 
-    def __init__(self, status: int, message: str, editor: dict[str, Any] | None = None):
+    def __init__(self, status: int, message: str, editor: dict[str, Any] | None = None, revision: int | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.editor = editor
+        self.revision = revision
 
 
 # ------------------------------------------------------------------ lock
@@ -101,6 +103,23 @@ def claim(session: Session, project_id: int, run_id: int, user_id: int, name: st
     return run
 
 
+def check_revision(run: Run, seen: int | None) -> None:
+    """Refuse a write that was not made on the current list. Call it right after ``claim``, so the run row is
+    locked and no second writer can move the revision between this check and ``bump_revision``. ``seen`` is the
+    revision of the caller's last read: ``None`` answers 400, any other value than the current one answers 409 with
+    the current revision."""
+    if seen is None:
+        raise ReviewRefused(400, "revision is required: reload the page")
+    if seen != run.review_revision:
+        raise ReviewRefused(409, "the list changed; read it again", revision=run.review_revision)
+
+
+def bump_revision(run: Run) -> None:
+    """Count one accepted write. The caller calls it after the change and before the commit, so a refused call, a
+    lock renewal and Confirm leave the revision as it is."""
+    run.review_revision += 1
+
+
 def release(session: Session, project_id: int, run_id: int, user_id: int) -> bool:
     """Drop the lock when the caller holds it, live or expired; another editor's lock stays."""
     done = session.execute(update(Run).where(
@@ -133,24 +152,30 @@ def _file_of() -> Any:
 
 def summary(session: Session, project_id: int, run: Run) -> dict[str, Any]:
     """Counts, the group and file names for the filters, and the group contexts of the review: the stored version
-    ids per group, and the context ids of those versions, deleted contexts included."""
+    ids per group, and the context ids of those versions, deleted contexts included. The counts ``questions``,
+    ``groups`` and ``files`` cover only the questions that will be answered; ``excluded`` and ``duplicates`` cover
+    every row. The lists ``groups`` and ``files`` hold every name, so a filter still reaches a group of excluded
+    rows."""
     rows = scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id)
-    questions, excluded, duplicates = session.execute(rows.with_only_columns(
-        func.count(),
+    # One expression object: each new one binds the JSON key again, and PostgreSQL then does not find the ORDER BY
+    # expression in a SELECT DISTINCT list.
+    file_name = _file_of()
+    answered = RunQuestion.excluded_by_user.is_(False)
+    questions, group_count, file_count, excluded, duplicates = session.execute(rows.with_only_columns(
+        func.coalesce(func.sum(case((answered, 1), else_=0)), 0),
+        func.count(distinct(case((answered, RunQuestion.group)))),
+        func.count(distinct(case((answered, file_name)))),
         func.coalesce(func.sum(case((RunQuestion.excluded_by_user.is_(True), 1), else_=0)), 0),
         func.coalesce(func.sum(case((RunQuestion.duplicate_of_id.is_not(None), 1), else_=0)), 0),
     )).one()
     groups = session.execute(rows.with_only_columns(distinct(RunQuestion.group))
                              .where(RunQuestion.group.is_not(None)).order_by(RunQuestion.group)).scalars().all()
-    # One expression object: each new one binds the JSON key again, and PostgreSQL then does not find the ORDER BY
-    # expression in a SELECT DISTINCT list.
-    file_name = _file_of()
     files = session.execute(rows.with_only_columns(distinct(file_name))
                             .where(file_name.is_not(None)).order_by(file_name)).scalars().all()
     stored = dict(run.review_group_contexts or {})
     versions = texts_of(session, project_id, {i for ids in stored.values() for i in ids})
     return {
-        "summary": {"questions": int(questions), "groups": len(groups), "files": len(files),
+        "summary": {"questions": int(questions), "groups": int(group_count), "files": int(file_count),
                     "excluded": int(excluded), "duplicates": int(duplicates), "language": run.language},
         "groups": list(groups), "files": list(files),
         "group_contexts": stored,
@@ -336,12 +361,29 @@ def _remove(session: Session, project_id: int, run: Run, ids: list[int], *, dele
     return gone
 
 
+def _mark_duplicates(session: Session, project_id: int, run: Run, row: RunQuestion) -> None:
+    """Apply the exact-duplicate rule of extraction to a row whose text is new: the rows of the run with the same
+    normalised text form one group, the first in ordinal order is the original and every other row points at it.
+    A row with no equal row loses its mark. Call it after ``_remove`` has cleared the marks that point at ``row``,
+    so the group is built again from the stored texts. It reads the texts of the run once; lean: 4,000 characters
+    a row, so a run of thousands of rows is megabytes; index the normalised text when a run needs more."""
+    key = _normalise(row.text_original)
+    group = [r for r in session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id)
+                                        .order_by(RunQuestion.ordinal)).scalars()
+             if r.id == row.id or _normalise(r.text_original) == key]
+    original = group[0]
+    for member in group:
+        member.duplicate_of_id = None if member is original else original.id
+    session.flush()
+
+
 # ------------------------------------------------------------------ writes
 
 
 def edit_question(session: Session, project_id: int, run: Run, question_id: int, payload: Any) -> RunQuestion:
     """``{"text"?, "number"?, "group"?}``. A new text drops the translation, which no longer matches it, and the
-    duplicate marks from and to the row; a typed number is the user's, so it is no longer marked generated."""
+    duplicate marks from and to the row, then marks the row again when it equals another question of the run; a
+    typed number is the user's, so it is no longer marked generated."""
     body = _body(payload, set(), {"text", "number", "group"})
     if not body:
         raise ReviewRefused(400, "nothing to change")
@@ -354,18 +396,19 @@ def edit_question(session: Session, project_id: int, run: Run, question_id: int,
     if "group" in body:
         changes["group"] = _group(body["group"], row.group)
     reworded = changes.get("text_original", row.text_original) != row.text_original
-    if reworded:
-        changes["duplicate_of_id"] = None
     for key, value in changes.items():
         setattr(row, key, value)
     row.review_state = "edited"
     session.flush()
     _remove(session, project_id, run, [row.id] if reworded else [], delete_rows=False)
+    if reworded:
+        _mark_duplicates(session, project_id, run, row)
     return row
 
 
 def add_question(session: Session, project_id: int, run: Run, payload: Any) -> RunQuestion:
-    """``{"after_id", "text", "number"?, "group"?}``: a new row after the anchor row; no number gives a generated one."""
+    """``{"after_id", "text", "number"?, "group"?}``: a new row after the anchor row; no number gives a generated one.
+    A text that equals another question of the run marks the new row as a possible duplicate."""
     body = _body(payload, {"after_id", "text"}, {"number", "group"})
     text = _text(body["text"])
     number = _number(body["number"]) if body.get("number") is not None else None
@@ -375,8 +418,10 @@ def add_question(session: Session, project_id: int, run: Run, payload: Any) -> R
         number, generated = next_generated_number(session, project_id, run), True
     else:
         generated = False
-    return _new_row_after(session, project_id, run, anchor, text_original=text, client_number=number,
-                          number_generated=generated, review_state="added", **values)
+    row = _new_row_after(session, project_id, run, anchor, text_original=text, client_number=number,
+                         number_generated=generated, review_state="added", **values)
+    _mark_duplicates(session, project_id, run, row)
+    return row
 
 
 def delete_questions(session: Session, project_id: int, run: Run, payload: Any) -> int:
@@ -419,7 +464,7 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     contexts of all rows and the newest attached version of each context, within the count limit of one question.
     The size limit refuses only a merge whose question, run and file contexts pass it and are longer than those of
     every merged row, so a row that is already over the limit does not block the merge by itself. Its new text ends
-    the duplicate marks from and to it. Excluded and included rows are not merged, so no text changes between
+    the duplicate marks from and to it, then marks it again when it equals another question of the run. Excluded and included rows are not merged, so no text changes between
     answered and not answered without the user's choice."""
     ids = _ids(_body(payload, {"ids"})["ids"], minimum=2)
     rows = _rows(session, project_id, run, ids)
@@ -462,13 +507,15 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     first.review_state, first.duplicate_of_id = "merged", None
     session.flush()
     _remove(session, project_id, run, [first.id], delete_rows=False)
+    _mark_duplicates(session, project_id, run, first)
     return first
 
 
 def split_question(session: Session, project_id: int, run: Run, payload: Any) -> tuple[RunQuestion, RunQuestion]:
     """``{"id", "texts": [first, second]}``: the row keeps the first text and its number; the second text becomes
     the next row with a generated number. Both keep the contexts and the exclusion of the row they came from. A first
-    text other than the old one ends the duplicate marks from and to the row."""
+    text other than the old one ends the duplicate marks from and to the row. Each of the two rows is marked again
+    when its text equals another question of the run."""
     body = _body(payload, {"id", "texts"})
     texts = body["texts"]
     if not isinstance(texts, list) or len(texts) != 2:
@@ -485,6 +532,8 @@ def split_question(session: Session, project_id: int, run: Run, payload: Any) ->
                             context_version_ids=list(row.context_version_ids or []))
     if reworded:
         _remove(session, project_id, run, [row.id], delete_rows=False)
+        _mark_duplicates(session, project_id, run, row)
+    _mark_duplicates(session, project_id, run, second)
     return row, second
 
 
