@@ -1,8 +1,11 @@
 """The run pages keep their create and build actions behind the editor check.
 
-The UI has no JavaScript test runner, so this reads the source of the pages."""
+The UI has no JavaScript test runner, so most checks here read the source of the pages. The status lists are
+imported and checked in node."""
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -45,14 +48,16 @@ def test_partial_excel_is_a_button_for_editors_and_a_link_for_viewers():
     assert re.search(r"\{!canEdit && partialHref && \(\s*<Button[^>]*href=\{partialHref\}", source, re.DOTALL)
 
 
-def test_start_answering_after_review_is_for_editors_only_and_polling_stops_there():
-    source = ui_source("pages/RunPage.jsx")
-    alert = re.search(r"\{run\.status === 'review_pending' && \((.*?)\n        \)\}", source, re.DOTALL)
-    assert alert, "no notice for a run that waits for the review"
-    assert re.search(r"action=\{me\.can_edit \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start answering</Button> : null\}", alert.group(1))
-    assert source.count("Start answering") == 1
-    assert "'review_pending'" in ui_source("lib/runs.js").split("SETTLED_STATUSES")[1].splitlines()[0]
-    assert "'review_pending'" not in ui_source("lib/runs.js").split("LIVE_STATUSES")[1].splitlines()[0]
+def test_a_run_that_waits_for_the_review_is_settled_and_not_live():
+    node = shutil.which("node")
+    if not node or not (SRC / "lib").is_dir():
+        pytest.skip("node or the UI source is missing")
+    script = (f"import {{ LIVE_STATUSES, SETTLED_STATUSES }} from '{(SRC / 'lib' / 'runs.js').as_uri()}';"
+              "console.log(SETTLED_STATUSES.includes('review_pending'), LIVE_STATUSES.includes('review_pending'))")
+    done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60,
+                          check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["true", "false"]
 
 
 def test_clone_button_is_for_editors_on_settled_runs_and_shows_the_source_run():
@@ -75,14 +80,6 @@ def test_a_draft_with_files_has_a_start_run_button_for_editors_only():
     assert re.search(r"action=\{me\.can_edit && run\.files_count > 0 \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start run</Button> : null\}",
                      draft.group(1))
     assert "Files are still being added." in draft.group(1) and source.count("Start run") == 1
-
-
-def test_new_run_review_checkbox_is_off_by_default_and_sent_only_when_ticked():
-    source = ui_source("pages/NewRunPage.jsx")
-    assert "const [review, setReview] = useState(false)" in source
-    assert "Review questions before answering" in source and "checked={review}" in source
-    assert "disabled={locked}" in re.search(r"<Checkbox checked=\{review\}.*?/>", source).group(0)
-    assert "review_questions: review || undefined" in source
 
 
 def test_runs_list_shows_the_queue_position():

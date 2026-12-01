@@ -33,7 +33,7 @@ const STATUSES = {
   suggested: { label: 'Suggested', tone: 'orange' },
   not_found: { label: 'Not found', tone: 'neutral' },
   error: { label: 'Error', tone: 'red' },
-  excluded: { label: 'Excluded', tone: 'neutral' },
+  excluded: { label: 'Excluded by user', tone: 'neutral' },
   pending: { label: 'Pending', tone: 'neutral' },
 }
 

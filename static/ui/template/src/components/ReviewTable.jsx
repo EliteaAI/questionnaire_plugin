@@ -1,0 +1,405 @@
+import { useEffect, useState } from 'react'
+import {
+  Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Paper,
+  Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography,
+} from '@mui/material'
+import Field from './Field.jsx'
+import StatusChip, { ToneChip } from './StatusChip.jsx'
+import { ACCESS_DENIED_MESSAGE, apiGet, apiPatch, apiPost } from '../lib/api.js'
+import { canMerge } from '../lib/review.js'
+import { clampPage } from '../lib/syncState.js'
+
+// The server pages the rows, so a long questionnaire never renders at once.
+const PAGE_SIZE = 50
+const DEBOUNCE_MS = 400
+// The limits of the server for one field, one search and one level of contexts.
+const TEXT_MAX = 4000
+const NUMBER_MAX = 64
+const GROUP_MAX = 255
+const SEARCH_MAX = 200
+const CONTEXTS_MAX = 20
+// The largest page of the contexts list.
+const CONTEXTS_PAGE = 200
+const DASH = '–'
+const NO_QUERY = { group: '', file: '', duplicates: false, excluded: false, q: '', offset: 0 }
+const COLUMNS = [
+  { label: 'No.', minWidth: 56 }, { label: 'Question', width: '38%' }, { label: 'Group', minWidth: 100 },
+  { label: 'File context', width: '18%' }, { label: 'Source location', minWidth: 140 },
+]
+const BULK_ACTIONS = [['delete', 'Delete'], ['exclude', 'Exclude'], ['include', 'Include']]
+const ROW_ACTIONS = [
+  ['edit', 'Edit', number => `Edit question ${number}`],
+  ['split', 'Split', number => `Split question ${number}`],
+  ['add', 'Add', number => `Add a question after ${number}`],
+  ['rowContexts', 'Contexts', number => `Contexts of question ${number}`],
+]
+const TITLES = { edit: 'Edit question', add: 'Add a question', split: 'Split question' }
+const MULTILINE = { '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }
+
+const numberOf = row => row.client_number || row.ordinal
+
+const sourcePlace = location => {
+  const { file, sheet, row } = location || {}
+  return [file, sheet, row != null ? `row ${row}` : null].filter(Boolean).join(', ')
+}
+
+function startValues(kind, row) {
+  if (kind === 'split') return { first: row.text_original, second: '' }
+  const group = row.group || ''
+  if (kind === 'add') return { text: '', number: '', group }
+  return { text: row.text_original, number: row.client_number || '', group }
+}
+
+// The write of a question dialog as [path, body, method], or null while there is nothing the server would take.
+function questionWrite(kind, row, values) {
+  if (kind === 'split') {
+    const texts = [values.first.trim(), values.second.trim()]
+    return texts.every(Boolean) ? ['split', { id: row.id, texts }] : null
+  }
+  const text = values.text.trim()
+  const number = values.number.trim()
+  const group = values.group.trim() || null
+  if (!text) return null
+  if (kind === 'add') return ['questions', { after_id: row.id, text, group, ...(number && { number }) }]
+  // A number can be replaced, but the server has no way to remove one.
+  if (!number && row.client_number) return null
+  const before = startValues(kind, row)
+  const body = {}
+  if (text !== before.text.trim()) body.text = text
+  if (number !== before.number.trim()) body.number = number
+  if (values.group.trim() !== before.group.trim()) body.group = group
+  return Object.keys(body).length > 0 ? [`questions/${row.id}`, body, apiPatch] : null
+}
+
+// The refusal of the last save stays next to what the user typed.
+function ReviewDialog({ title, error, saveDisabled, onSave, onClose, children }) {
+  return (
+    <Dialog open onClose={onClose} fullWidth maxWidth="sm" aria-labelledby="review-dialog-title">
+      <DialogTitle id="review-dialog-title">{title}</DialogTitle>
+      <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        {error && <Alert severity="error" variant="outlined">{error}</Alert>}
+        {children}
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="contained" disabled={saveDisabled} onClick={onSave}>Save</Button>
+      </DialogActions>
+    </Dialog>
+  )
+}
+
+function QuestionDialog({ kind, row, blocked, error, onSave, onClose }) {
+  const [values, setValues] = useState(() => startValues(kind, row))
+  const write = questionWrite(kind, row, values)
+  const input = (id, label, key, maxLength, multiline) => (
+    <Field id={id} label={label}>
+      <TextField
+        id={id} size="small" fullWidth multiline={multiline} minRows={multiline ? 3 : undefined} sx={multiline ? MULTILINE : undefined}
+        value={values[key]} onChange={event => setValues(prev => ({ ...prev, [key]: event.target.value }))} inputProps={{ maxLength }}
+      />
+    </Field>
+  )
+  return (
+    <ReviewDialog title={TITLES[kind]} error={error} saveDisabled={blocked || !write} onSave={() => onSave(...write)} onClose={onClose}>
+      {kind === 'split' ? (
+        <>
+          {input('review-first', 'First question', 'first', TEXT_MAX, true)}
+          {input('review-second', 'Second question', 'second', TEXT_MAX, true)}
+        </>
+      ) : (
+        <>
+          {input('review-text', 'Question', 'text', TEXT_MAX, true)}
+          {input('review-number', kind === 'add' ? 'Number (leave empty to generate one)' : 'Number', 'number', NUMBER_MAX)}
+          {input('review-question-group', 'Group', 'group', GROUP_MAX)}
+        </>
+      )}
+    </ReviewDialog>
+  )
+}
+
+// With `ids` the chosen contexts are added to those rows; without it they replace the contexts of one group.
+function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, onClose }) {
+  const [list, setList] = useState({ items: null, total: 0, error: null })
+  const [picked, setPicked] = useState([])
+  const [group, setGroup] = useState(groups[0] || '')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    apiGet(`/contexts?limit=${CONTEXTS_PAGE}`, { signal: controller.signal })
+      .then(data => setList({ items: data.items || [], total: data.total, error: null }))
+      .catch(err => {
+        if (err.name === 'AbortError') return
+        setList({ items: null, total: 0, error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load the contexts. Close this and try again.' })
+      })
+    return () => controller.abort()
+  }, [])
+
+  // A group name is user text, so only an own key of the map counts.
+  const current = !ids && Object.hasOwn(groupContexts, group) ? groupContexts[group].length : 0
+  const pick = (id, on) => setPicked(prev => (on ? [...prev, id] : prev.filter(item => item !== id)))
+  const save = () => (ids
+    ? onSave('contexts', { ids, context_ids: picked })
+    : onSave('group-contexts', { group, context_ids: picked }))
+
+  return (
+    <ReviewDialog
+      title={ids ? 'Add contexts' : 'Group contexts'} error={error || list.error}
+      saveDisabled={blocked || (picked.length === 0 && current === 0)} onSave={save} onClose={onClose}
+    >
+      {!ids && (
+        <Field id="review-context-group" label="Group">
+          <TextField id="review-context-group" select SelectProps={{ native: true }} size="small" fullWidth value={group} onChange={event => setGroup(event.target.value)}>
+            {groups.map(name => <option key={name} value={name}>{name}</option>)}
+          </TextField>
+        </Field>
+      )}
+      {current > 0 && (
+        <Typography variant="body2">
+          This group has {current === 1 ? '1 context' : `${current} contexts`}. Saving replaces them. Choose none to remove them.
+        </Typography>
+      )}
+      {!list.items && !list.error && <Typography role="status" color="text.secondary">Loading contexts</Typography>}
+      {list.items?.length === 0 && <Typography color="text.secondary">No contexts yet. Add them on the Contexts page.</Typography>}
+      <Box sx={{ display: 'flex', flexDirection: 'column' }}>
+        {(list.items || []).map(item => (
+          <FormControlLabel
+            key={item.id} label={item.name}
+            control={(
+              <Checkbox
+                size="small" checked={picked.includes(item.id)} disabled={!picked.includes(item.id) && picked.length >= CONTEXTS_MAX}
+                onChange={event => pick(item.id, event.target.checked)}
+              />
+            )}
+          />
+        ))}
+      </Box>
+      {list.items && list.total > list.items.length && (
+        <Typography variant="caption" color="text.secondary">Showing the {list.items.length} last updated of {list.total} contexts.</Typography>
+      )}
+    </ReviewDialog>
+  )
+}
+
+function ReviewRow({ row, readOnly, busy, selected, onSelect, onOpen }) {
+  const number = numberOf(row)
+  const contexts = row.context_version_ids?.length || 0
+  return (
+    <TableRow hover selected={selected}>
+      {!readOnly && (
+        <TableCell padding="checkbox">
+          <Checkbox
+            size="small" checked={selected} onChange={event => onSelect(row.id, event.target.checked)}
+            inputProps={{ 'aria-label': `Select question ${number}` }}
+          />
+        </TableCell>
+      )}
+      <TableCell sx={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+        {number}
+        {row.number_generated && <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>Generated</Typography>}
+      </TableCell>
+      <TableCell>
+        <Typography variant="body2" sx={{ whiteSpace: 'pre-line' }}>{row.text_original}</Typography>
+        {row.text_english && row.text_english !== row.text_original && (
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>{row.text_english}</Typography>
+        )}
+        {row.note && <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>{row.note}</Typography>}
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1, mt: 0.5 }}>
+          {row.duplicate_of_id != null && <ToneChip label="Possible duplicate" tone="orange" />}
+          {row.excluded_by_user && <StatusChip status="excluded" />}
+          {contexts > 0 && <Typography variant="caption" color="text.secondary">{contexts === 1 ? '1 context' : `${contexts} contexts`}</Typography>}
+        </Box>
+      </TableCell>
+      <TableCell>{row.group || DASH}</TableCell>
+      <TableCell>{row.file_context || DASH}</TableCell>
+      <TableCell>{sourcePlace(row.location) || DASH}</TableCell>
+      {!readOnly && (
+        <TableCell>
+          {ROW_ACTIONS.map(([kind, label, name]) => (
+            <Button key={kind} size="small" aria-label={name(number)} disabled={busy} onClick={() => onOpen({ kind, row })}>{label}</Button>
+          ))}
+        </TableCell>
+      )}
+    </TableRow>
+  )
+}
+
+// The extracted questions of a run before they are confirmed. `version` changes when the rows must be read again.
+export default function ReviewTable({ runId, readOnly, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused }) {
+  const [query, setQuery] = useState(NO_QUERY)
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState({ items: [], total: 0 })
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)
+  const [picked, setPicked] = useState([])
+  const [dialog, setDialog] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const q = search.trim()
+      setQuery(prev => (prev.q === q ? prev : { ...prev, q, offset: 0 }))
+    }, DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [search])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const { offset, group, file, duplicates, excluded, q } = query
+    const params = new URLSearchParams({ limit: PAGE_SIZE, offset })
+    if (group) params.set('group', group)
+    if (file) params.set('file', file)
+    if (duplicates) params.set('duplicates', '1')
+    if (excluded) params.set('excluded', '1')
+    if (q) params.set('q', q)
+    setLoading(true)
+    apiGet(`/runs/${runId}/review/questions?${params}`, { signal: controller.signal })
+      .then(data => {
+        // A delete or a merge can leave this page past the end of the list.
+        const last = clampPage(offset / PAGE_SIZE, data.total, PAGE_SIZE) * PAGE_SIZE
+        if (last < offset) {
+          setQuery(prev => ({ ...prev, offset: last }))
+          return
+        }
+        setPage(data)
+        setLoadError(null)
+        setLoading(false)
+      })
+      .catch(err => {
+        if (err.name === 'AbortError') return
+        setLoadError(err.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load the questions. Try again in a moment.')
+        setLoading(false)
+      })
+    return () => controller.abort()
+  }, [runId, query, version])
+
+  // Only rows on screen count as selected, so no action reaches a row the user cannot see.
+  const rows = page.items.filter(row => picked.includes(row.id))
+  const ids = rows.map(row => row.id)
+  const mergeable = canMerge(rows)
+  const filtered = Boolean(query.group || query.file || query.duplicates || query.excluded || query.q)
+
+  const show = change => {
+    setQuery(prev => ({ ...prev, offset: 0, ...change }))
+    setPicked([])
+  }
+  const select = (id, on) => setPicked(prev => (on ? [...prev, id] : prev.filter(item => item !== id)))
+  const openDialog = next => {
+    setError(null)
+    setDialog(next)
+  }
+
+  // A refused write keeps the dialog open. The rows are read again either way.
+  async function save(path, body, method = apiPost) {
+    setBusy(true)
+    setError(null)
+    try {
+      await method(`/runs/${runId}/review/${path}`, body)
+      setDialog(null)
+      setPicked([])
+    } catch (err) {
+      setError(err.message)
+      onRefused(err)
+    }
+    setBusy(false)
+    onChanged()
+  }
+
+  const frame = { blocked: readOnly || busy, error, onSave: save, onClose: () => openDialog(null) }
+
+  return (
+    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+      <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+        {[['group', 'Group', 'All groups', groups], ['file', 'File', 'All files', files]].map(([key, label, any, names]) => (
+          <Field key={key} id={`review-${key}`} label={label} sx={{ width: 190 }}>
+            <TextField
+              id={`review-${key}`} select SelectProps={{ native: true }} size="small" fullWidth
+              value={query[key]} onChange={event => show({ [key]: event.target.value })}
+            >
+              <option value="">{any}</option>
+              {/* A chosen value stays listed after its last row is gone, so the filter can be seen and cleared. */}
+              {(!query[key] || names.includes(query[key]) ? names : [query[key], ...names]).map(name => <option key={name} value={name}>{name}</option>)}
+            </TextField>
+          </Field>
+        ))}
+        <Field id="review-search" label="Search" sx={{ width: 240 }}>
+          <TextField
+            id="review-search" type="search" size="small" fullWidth placeholder="Search questions and numbers"
+            value={search} onChange={event => setSearch(event.target.value)} inputProps={{ maxLength: SEARCH_MAX }}
+          />
+        </Field>
+        <FormControlLabel
+          label="Possible duplicates"
+          control={<Checkbox size="small" checked={query.duplicates} onChange={event => show({ duplicates: event.target.checked })} />}
+        />
+        <FormControlLabel
+          label="Excluded only"
+          control={<Checkbox size="small" checked={query.excluded} onChange={event => show({ excluded: event.target.checked })} />}
+        />
+      </Box>
+      {!readOnly && (
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
+          <Typography variant="body2" aria-live="polite">{rows.length} selected</Typography>
+          {BULK_ACTIONS.map(([path, label]) => (
+            <Button key={path} variant="outlined" size="small" disabled={busy || rows.length === 0} onClick={() => save(path, { ids })}>{label}</Button>
+          ))}
+          <Button variant="outlined" size="small" disabled={busy || !mergeable} onClick={() => save('merge', { ids })}>Merge</Button>
+          <Button variant="outlined" size="small" disabled={busy || rows.length === 0} onClick={() => openDialog({ kind: 'rowContexts', ids })}>Add contexts</Button>
+          <Button variant="outlined" size="small" disabled={busy || groups.length === 0} onClick={() => openDialog({ kind: 'groupContexts' })}>Group contexts</Button>
+          {rows.length > 1 && !mergeable && (
+            <Typography variant="caption" color="text.secondary">Merge needs rows of one file and sheet (Word: one group).</Typography>
+          )}
+        </Box>
+      )}
+      {error && !dialog && <Alert severity="error" variant="outlined" onClose={() => setError(null)}>{error}</Alert>}
+      {loadError && <Alert severity="error" variant="outlined">{loadError}</Alert>}
+      {!loadError && !loading && page.items.length === 0 && (
+        <Typography color="text.secondary">{filtered ? 'No questions match these filters.' : 'No questions in this run.'}</Typography>
+      )}
+      {page.items.length > 0 && (
+        <Paper variant="outlined">
+          <TableContainer aria-busy={loading}>
+            <Table sx={{ '& .MuiTableBody-root .MuiTableCell-root': { wordBreak: 'break-word' } }}>
+              <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Questions to review</caption>
+              <TableHead>
+                <TableRow>
+                  {!readOnly && (
+                    <TableCell padding="checkbox">
+                      <Checkbox
+                        size="small" checked={rows.length === page.items.length} indeterminate={rows.length > 0 && rows.length < page.items.length}
+                        onChange={event => setPicked(event.target.checked ? page.items.map(row => row.id) : [])}
+                        inputProps={{ 'aria-label': 'Select all questions on this page' }}
+                      />
+                    </TableCell>
+                  )}
+                  {COLUMNS.map(({ label, ...size }) => <TableCell key={label} component="th" scope="col" sx={size}>{label}</TableCell>)}
+                  {!readOnly && <TableCell component="th" scope="col">Actions</TableCell>}
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {page.items.map(row => (
+                  <ReviewRow
+                    key={row.id} row={row} readOnly={readOnly} busy={busy} selected={picked.includes(row.id)}
+                    onSelect={select} onOpen={({ kind }) => openDialog(kind === 'rowContexts' ? { kind, ids: [row.id] } : { kind, row })}
+                  />
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, px: 2, py: 1.5, borderTop: 1, borderColor: 'divider' }}>
+            <Typography variant="caption" color="text.secondary" aria-live="polite">
+              {query.offset + 1}–{Math.min(query.offset + PAGE_SIZE, page.total)} of {page.total}
+            </Typography>
+            <Box sx={{ display: 'flex', gap: 1 }}>
+              <Button variant="outlined" size="small" disabled={query.offset === 0} onClick={() => show({ offset: Math.max(0, query.offset - PAGE_SIZE) })}>Previous</Button>
+              <Button variant="outlined" size="small" disabled={query.offset + PAGE_SIZE >= page.total} onClick={() => show({ offset: query.offset + PAGE_SIZE })}>Next</Button>
+            </Box>
+          </Box>
+        </Paper>
+      )}
+      {dialog && (dialog.kind in TITLES
+        ? <QuestionDialog key={`${dialog.kind}:${dialog.row.id}`} kind={dialog.kind} row={dialog.row} {...frame} />
+        : <ContextsDialog ids={dialog.ids} groups={groups} groupContexts={groupContexts} {...frame} />)}
+    </Box>
+  )
+}
