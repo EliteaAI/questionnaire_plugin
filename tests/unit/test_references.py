@@ -156,33 +156,46 @@ def test_dedupe_keeps_the_text_comments_and_attachments_of_one_issue_apart():
 
 
 def test_a_jira_issue_shows_the_listed_key_and_title():
-    names = {"K-1": "K-1: Zugriffsprüfung CI/CD"}
+    names = {"7": {"K-1": "K-1: Zugriffsprüfung CI/CD"}}
     hit = SearchHit("text", _issue(), 0.8)
-    ref = reference_from_hit(hit, 1, "Tracker", names).reference()
+    ref = reference_from_hit(hit, 1, "Tracker", names, "7").reference()
     assert (ref["name"], ref["url"]) == ("K-1: Zugriffsprüfung CI/CD", ISSUE_URL)
-    assert [e.name for e in dedupe_hits([(hit, "Tracker")], names)] == ["K-1: Zugriffsprüfung CI/CD"]
+    assert [e.name for e in dedupe_hits([(hit, "Tracker", "7")], names)] == ["K-1: Zugriffsprüfung CI/CD"]
 
 
 def test_a_listed_issue_name_applies_only_to_a_chunk_of_that_issue_without_a_file_name():
-    names = {"K-1": "K-1: Access review"}
+    names = {"7": {"K-1": "K-1: Access review"}}
     metas = [_issue(issue_key="K-2"), _issue(file_name="log.txt"), _page(), {"name": "a.pdf"}]
-    shown = [reference_from_hit(SearchHit("text", meta, 0.8), 1, None, names).name for meta in metas]
+    shown = [reference_from_hit(SearchHit("text", meta, 0.8), 1, None, names, "7").name for meta in metas]
     assert shown == ["K-2", "log.txt", "Access review", "a.pdf"]
+
+
+def test_a_jira_hit_takes_only_the_title_listed_by_its_own_source():
+    names = {"7": {"K-1": "K-1: Access review"}, "8": {"K-1": "K-1: Payroll"}}
+    other_site = {"url": "https://y.test/browse/K-1"}
+    hits = [(SearchHit("a", _issue(), 0.9), "Tracker", "7"),
+            (SearchHit("b", _issue(source_info=other_site), 0.8), "Tracker", "8"),
+            (SearchHit("c", _issue(chunk_id=2), 0.7), "Tracker", "9"),
+            (SearchHit("d", _issue(chunk_id=3), 0.6), "Tracker")]
+    assert [e.name for e in dedupe_hits(hits, names)] == ["K-1: Access review", "K-1: Payroll", "K-1", "K-1"]
 
 
 def _jira_source(session, name, items, project_id=1):
     source = Source(project_id=project_id, name=name, type="jira", scope={}, status="ok", toolkit_id=1,
-                    index_name="qsrc1", last_sync_at=utcnow())
+                    last_sync_at=utcnow())
     session.add(source)
     session.flush()
+    source.index_name = f"qsrc{source.id}"
     for key, listed_name, removed_at in items:
         session.add(CatalogItem(project_id=project_id, source_id=source.id, item_key=key, kind="issue",
                                 name=listed_name, removed_at=removed_at, metadata_={}))
     return source
 
 
-def _answer_reference_name(session_factory, run_sources):
-    """Run the answering stage over a search hit of the issue K-1 and return the name the answer refers to."""
+def _answer_reference_name(session_factory, run_sources, hit_from=None):
+    """Run the answering stage over a search hit of the issue K-1 and return the name the answer refers to.
+
+    Every index returns the hit, or only the index of the run source at position ``hit_from``."""
     srv = services()
     srv.platform.create_toolkit(1, toolkit_type="jira", name="questionnaire-src-1", settings={})
     srv.platform.search_results = [SearchHit("text", _issue(), 0.9)]
@@ -190,8 +203,12 @@ def _answer_reference_name(session_factory, run_sources):
         sources = run_sources(s)
         run = Run(project_id=1, name="jira", status=lifecycle.QUEUED, source_ids=[x.id for x in sources],
                   worker_credential=b"fake", language="en",
-                  sources_snapshot={str(x.id): {"name": x.name, "toolkit_id": 1, "index_name": "qsrc1"}
+                  sources_snapshot={str(x.id): {"name": x.name, "toolkit_id": 1, "index_name": x.index_name}
                                     for x in sources})
+        if hit_from is not None:
+            found, hit_index = srv.platform.search_results, sources[hit_from].index_name
+            srv.platform.search_index = lambda project_id, *, index_name, **kwargs: (
+                found if index_name == hit_index else [])
         s.add(run)
         s.flush()
         s.add(RunQuestion(project_id=1, run_id=run.id, ordinal=1, client_number="1", text_original="reviews?",
@@ -232,14 +249,19 @@ def test_a_list_entry_of_another_project_names_no_reference(session_factory):
     assert _answer_reference_name(session_factory, sources) == "K-1"
 
 
-@pytest.mark.parametrize(("second_title", "shown"), [("K-1: Payroll", "K-1"),
-                                                     ("K-1: Access review", "K-1: Access review")])
-def test_a_key_listed_with_two_titles_is_shown_without_a_title(session_factory, second_title, shown):
+@pytest.mark.parametrize(("second_title", "hit_from", "shown"), [
+    ("K-1: Payroll", 0, "K-1: Access review"),
+    ("K-1: Payroll", 1, "K-1: Payroll"),
+    (None, 1, "K-1"),
+], ids=["first-source", "second-source", "not-listed-by-its-source"])
+def test_an_answer_reference_takes_the_title_of_the_source_that_found_it(session_factory, second_title, hit_from,
+                                                                         shown):
     def sources(s):
+        second = [("K-1", second_title, None)] if second_title else []
         return [_jira_source(s, "Tracker", [("K-1", "K-1: Access review", None)]),
-                _jira_source(s, "Tracker", [("K-1", second_title, None)])]
+                _jira_source(s, "Tracker", second)]
 
-    assert _answer_reference_name(session_factory, sources) == shown
+    assert _answer_reference_name(session_factory, sources, hit_from) == shown
 
 
 def test_library_field_values_are_bounded_text():
