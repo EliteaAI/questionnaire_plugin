@@ -269,7 +269,7 @@ def _language_events(sf, rid):
 
 def test_editor_changes_the_language_without_touching_progress(env):
     c, _fake, sf = env
-    rid = _extracted_run(sf)
+    rid = _extracted_run(sf, status=lifecycle.ANSWERING)
     with sf() as s:
         before = s.get(Run, rid).progress
     changed = c.post(f"/backend/runs/{rid}/language", json={"language": " FR "}, headers=hdr(EDITOR))
@@ -288,7 +288,7 @@ def test_editor_changes_the_language_without_touching_progress(env):
 def test_language_changed_at_helper_adds_the_key_only_after_a_language_event(env):
     from plugins.questionnaire_plugin.routes.api import add_language_changed_at
     c, _fake, sf = env
-    rid = _extracted_run(sf)
+    rid = _extracted_run(sf, status=lifecycle.ANSWERING)
     with sf() as s:
         before = {}
         add_language_changed_at(s, P1, rid, before)
@@ -302,21 +302,58 @@ def test_language_changed_at_helper_adds_the_key_only_after_a_language_event(env
 
 def test_same_language_again_writes_no_event(env):
     c, _fake, sf = env
-    rid = _extracted_run(sf, language="de")
+    rid = _extracted_run(sf, status=lifecycle.ANSWERING, language="de")
     same = c.post(f"/backend/runs/{rid}/language", json={"language": "de"}, headers=hdr(EDITOR))
     assert same.status_code == 200 and same.get_json()["language"] == "de"
     assert "language_changed_at" not in same.get_json()
     assert _language_events(sf, rid) == []
 
 
-@pytest.mark.parametrize("status", [lifecycle.REVIEW_PENDING, lifecycle.ANSWERING, lifecycle.PAUSED, lifecycle.FAILED,
+@pytest.mark.parametrize("status", [lifecycle.ANSWERING, lifecycle.PAUSED, lifecycle.FAILED,
                                     lifecycle.WAITING_USER, lifecycle.FINISHED, lifecycle.CANCELLED])
 def test_language_can_change_after_extraction_in_every_later_status(env, status):
     c, _fake, sf = env
     rid = _extracted_run(sf, status=status)
     changed = c.post(f"/backend/runs/{rid}/language", json={"language": "nl"}, headers=hdr(EDITOR))
     assert changed.status_code == 200, changed.get_data(as_text=True)
-    assert changed.get_json()["language"] == "nl"
+    assert changed.get_json()["language"] == "nl" and changed.get_json()["review_language"] is None
+
+
+def test_language_in_review_changes_only_the_label_of_the_review(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf, language="de")
+    changed = c.post(f"/backend/runs/{rid}/language", json={"language": " FR "}, headers=hdr(EDITOR))
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    body = changed.get_json()
+    assert body["language"] == "de" and body["review_language"] == "fr"
+    assert "language_changed_at" not in body
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.language, run.review_language) == ("de", "fr")
+        events = s.query(RunEvent).filter_by(run_id=rid, stage="review_language").all()
+        assert len(events) == 1 and events[0].data["old"] == "de" and events[0].data["new"] == "fr"
+    assert _language_events(sf, rid) == []
+    summary = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()
+    assert summary["summary"]["language"] == "fr"
+    same = c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(EDITOR))
+    assert same.status_code == 200
+    with sf() as s:
+        assert s.query(RunEvent).filter_by(run_id=rid, stage="review_language").count() == 1
+
+
+def test_a_language_chosen_in_review_leaves_the_excel_header_and_the_answering_language_alone(env):
+    import openpyxl
+    from plugins.questionnaire_plugin.core.export.service import build_workbook
+    c, _fake, sf = env
+    rid = _extracted_run(sf, language="de")
+    assert c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(EDITOR)).status_code == 200
+    with sf() as s:
+        run = s.get(Run, rid)
+        # The answering reads `run.language` as it is, and the Excel names its language from the same field.
+        assert (run.language or "en") == "de"
+        sheet = openpyxl.load_workbook(io.BytesIO(build_workbook(s, P1, run).data))["Answers"]
+        assert [cell.value for cell in sheet[1]][4:6] == ["Answer (English)", "Answer (German)"]
+    assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["language"] == "de"
 
 
 def test_language_route_refuses_a_viewer_a_stranger_and_another_project(env):

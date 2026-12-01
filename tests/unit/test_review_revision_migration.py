@@ -42,18 +42,19 @@ def _run_columns(engine):
     return {column["name"] for column in inspect(engine).get_columns("run")}
 
 
-def test_upgrade_adds_one_integer_column_with_a_default_of_zero():
+def test_upgrade_adds_a_revision_column_with_a_default_of_zero_and_a_nullable_language():
     sql = _sql_of("upgrade")
-    assert sql.count("ADD COLUMN") == 1
-    assert "ALTER TABLE run ADD COLUMN review_revision INTEGER" in sql
-    assert "DEFAULT '0'" in sql and "NOT NULL" in sql
+    assert sql.count("ADD COLUMN") == 2
+    assert "ALTER TABLE run ADD COLUMN review_revision INTEGER DEFAULT '0' NOT NULL;" in sql
+    assert "ALTER TABLE run ADD COLUMN review_language VARCHAR(16);" in sql
     assert "UPDATE" not in sql and "DROP" not in sql
 
 
-def test_downgrade_drops_that_column_and_nothing_else():
+def test_downgrade_drops_those_two_columns_and_nothing_else():
     sql = _sql_of("downgrade")
-    assert sql.count("DROP COLUMN") == 1
+    assert sql.count("DROP COLUMN") == 2
     assert "ALTER TABLE run DROP COLUMN review_revision;" in sql
+    assert "ALTER TABLE run DROP COLUMN review_language;" in sql
     assert "ADD COLUMN" not in sql and "DROP TABLE" not in sql
 
 
@@ -78,6 +79,9 @@ def test_model_column_matches_the_migration():
     assert str(column.type.compile(dialect=postgresql.dialect())) == "INTEGER"
     assert column.nullable is False
     assert column.default.arg == 0 and str(column.server_default.arg) == "0"
+    language = models.Base.metadata.tables["run"].c.review_language
+    assert str(language.type.compile(dialect=postgresql.dialect())) == "VARCHAR(16)"
+    assert language.nullable is True and language.default is None and language.server_default is None
 
 
 def test_existing_rows_get_zero_and_survive_downgrade_and_a_second_upgrade(sqlite_url):
@@ -90,7 +94,7 @@ def test_existing_rows_get_zero_and_survive_downgrade_and_a_second_upgrade(sqlit
         _apply(engine, "upgrade")
         with engine.connect() as connection:
             assert dict(connection.execute(text("SELECT * FROM run")).mappings().one()) == {
-                "id": 1, "name": "old run", "review_revision": 0}
+                "id": 1, "name": "old run", "review_revision": 0, "review_language": None}
         # A replica that still runs the old code inserts no revision and must still succeed.
         with engine.begin() as connection:
             connection.execute(text("INSERT INTO run (id, name) VALUES (2, 'old code')"))
@@ -98,12 +102,12 @@ def test_existing_rows_get_zero_and_survive_downgrade_and_a_second_upgrade(sqlit
             assert connection.execute(text("SELECT review_revision FROM run WHERE id = 2")).scalar_one() == 0
 
         _apply(engine, "downgrade")
-        assert "review_revision" not in _run_columns(engine)
+        assert not {"review_revision", "review_language"} & _run_columns(engine)
         with engine.connect() as connection:
             assert connection.execute(text("SELECT count(*) FROM run")).scalar_one() == 2
 
         _apply(engine, "upgrade")
-        assert "review_revision" in _run_columns(engine)
+        assert {"review_revision", "review_language"} <= _run_columns(engine)
     finally:
         engine.dispose()
 

@@ -320,6 +320,9 @@ class Run(ProjectScoped, Timestamped, Base):
     # Accepted changes to the questions under review. A write must name the value of its last read; the lock and
     # Confirm leave it as it is.
     review_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # The answer language that the review shows after the editor changed it. Only the label reads it: the Excel and the
+    # answering keep reading `language`, so a change in review cannot reach them.
+    review_language: Mapped[str | None] = mapped_column(String(16))
 
     questions: Mapped[list["RunQuestion"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)
     events: Mapped[list["RunEvent"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)

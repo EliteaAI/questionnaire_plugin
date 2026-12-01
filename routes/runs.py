@@ -369,7 +369,10 @@ class Route:
     @web.route("/backend/runs/<int:run_id>/language", methods=["POST"])
     def api_run_language(self, run_id):
         """Change the run language after extraction. It writes ``run.language`` and one run event only:
-        ``run.progress`` has one writer (the worker that holds the lease), so the route never touches it."""
+        ``run.progress`` has one writer (the worker that holds the lease), so the route never touches it.
+
+        While the questions are in review it writes ``run.review_language`` only, so the label of the review changes
+        and the Excel and the answering keep the language that extraction found."""
         actor = current_actor()
         payload = _json_body()
         code = payload.get("language") if isinstance(payload, dict) and set(payload) == {"language"} else None
@@ -380,10 +383,15 @@ class Route:
             run = run_or_404(session, actor, run_id)
             if run.status in LANGUAGE_LOCKED_STATUSES or not (run.progress or {}).get("total"):
                 return _error(409, "the language can be changed after the questions are extracted")
-            if run.language != code:
-                _event(session, actor, run, f"language changed from {run.language or 'unknown'} to {code}",
-                       stage="language", old=run.language, new=code)
-                run.language = code
+            in_review = run.status == lifecycle.REVIEW_PENDING
+            shown = (run.review_language or run.language) if in_review else run.language
+            if shown != code:
+                _event(session, actor, run, f"language changed from {shown or 'unknown'} to {code}",
+                       stage="review_language" if in_review else "language", old=shown, new=code)
+                if in_review:
+                    run.review_language = code
+                else:
+                    run.language = code
                 session.commit()
             body = _body(session, actor, run)
         log.info("project %s: run %s language set to %s by user %s", actor.project_id, run_id, code, actor.user_id)

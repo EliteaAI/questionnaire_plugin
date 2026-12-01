@@ -23,6 +23,9 @@ const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
 // Well inside the lifetime of the lock (REVIEW_LOCK_SECONDS in core/runs/review.py).
 const LOCK_MS = 45000
+// The longest a leaving review waits for its claim and its write before it releases the lock. A request that never
+// answers must not hold back the claim of the next review.
+const RELEASE_WAIT_MS = 10000
 // The release by the review that was left last. It outlives the page, because the next claim must reach the server
 // after it: a release that arrived later would free the new lock.
 let releasing = Promise.resolve()
@@ -33,6 +36,14 @@ let releasing = Promise.resolve()
 // revision that is not the current one, so a list that changed after the read is never confirmed.
 function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const [writing, setWriting] = useState(false)
+  // Ends when the write that is in flight ends, so a review that is left during a write releases the lock after it.
+  const writeEnd = useRef(Promise.resolve())
+  const endWrite = useRef(null)
+  const onBusy = useCallback(on => {
+    setWriting(on)
+    if (on) writeEnd.current = new Promise(resolve => { endWrite.current = resolve })
+    else endWrite.current?.()
+  }, [])
   const [rowsUnread, setRowsUnread] = useState(true)
   const [review, setReview] = useState(null)
   const [summaryRead, setSummaryRead] = useState(false)
@@ -60,7 +71,8 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
           // A refusal without an editor means the questions are confirmed, so the run has moved on.
           onClosed()
         } else {
-          setClaimed(null)
+          // A renewal that fails keeps the claim: a write claims the lock itself and the server refuses a stale
+          // revision. Only the first claim, which has nothing to keep, leaves the page read only.
           setLockError(error.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not take the edit lock. Trying again in a moment.')
         }
       })
@@ -77,34 +89,30 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
     }
     claim()
     const timer = setInterval(claim, LOCK_MS)
-    // The tabs of one browser share the user, so a release by one tab also frees the lock that another tab shows as
-    // its own. The channel opens after the earlier releases of this tab, which would otherwise reach this review too.
-    // Not every browser has the channel.
-    let tabs = null
-    let left = false
-    const opened = releasing.then(() => {
-      if (typeof BroadcastChannel === 'undefined') return
-      tabs = new BroadcastChannel(`questionnaire-review-${runId}`)
-      tabs.onmessage = () => {
-        // A review that was left must not take the lock again.
-        if (left) return
-        claim()
-      }
-    })
     // keepalive lets the request finish while the page closes. A failed unlock needs no action: the lock runs out.
-    // The other tabs are told after the answer, so that their claim cannot reach the server before the release.
-    const release = () => apiPost(`/runs/${runId}/review/unlock`, {}, { keepalive: true })
-      .catch(() => {})
-      .then(() => opened)
-      .then(() => tabs?.postMessage('released'))
-    window.addEventListener('pagehide', release)
+    const release = () => apiPost(`/runs/${runId}/review/unlock`, {}, { keepalive: true }).catch(() => {})
+    // A page that the browser keeps for the back button was released on pagehide, so a page that comes back from
+    // there takes the lock again and reads the list again: another editor may have changed it meanwhile. The claim
+    // waits for the release in flight, which would otherwise free the new lock.
+    const leave = () => { releasing = release() }
+    const restore = event => {
+      if (!event.persisted) return
+      claim()
+      setVersion(value => value + 1)
+    }
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', restore)
     return () => {
-      left = true
       clearInterval(timer)
-      window.removeEventListener('pagehide', release)
-      // Released after the claim in flight, which would otherwise take the lock again. The channel closes after it has
-      // told the other tabs.
-      releasing = claiming.current.then(release).then(() => tabs?.close())
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', restore)
+      // Released after the claim and the write in flight, which would otherwise take the lock again or change the
+      // list without it. Past RELEASE_WAIT_MS the release goes out anyway.
+      let limit
+      const expired = new Promise(resolve => { limit = setTimeout(resolve, RELEASE_WAIT_MS) })
+      releasing = Promise.race([Promise.all([claiming.current, writeEnd.current]), expired])
+        .then(() => clearTimeout(limit))
+        .then(release)
     }
   }, [me.can_edit, runId, claim, onClosed])
 
@@ -167,7 +175,7 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
         runId={runId} readOnly={readOnly} summaryRead={summaryRead} summaryRevision={review?.revision}
         groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
         version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
-        onBusy={setWriting} onUnread={setRowsUnread}
+        onBusy={onBusy} onUnread={setRowsUnread}
       />
     </Box>
   )
@@ -256,11 +264,13 @@ export default function RunPage({ id, me }) {
   }
   if (state.status === 'error') return <Alert severity="error" variant="outlined">{state.error}</Alert>
 
+  // In review the editor changes only the label of the review. The answers and the Excel keep the language of the run.
+  const shownLanguage = run.status === 'review_pending' ? run.review_language || run.language : run.language
   const meta = [
     `Started by ${run.started_by || '–'}`,
     `Started ${formatDate(run.started_at || run.created_at)}`,
     `Duration ${formatDuration(run.duration_seconds)}`,
-    `Language ${formatLanguage(run.language)}`,
+    `Language ${formatLanguage(shownLanguage)}`,
   ].join(' · ')
 
   const live = LIVE_STATUSES.includes(run.status)
@@ -321,11 +331,11 @@ export default function RunPage({ id, me }) {
         )}
         {live && <SourcesUsed sources={run.sources} />}
         {me.can_edit && canChangeLanguage(run) && (
-          <LanguagePicker runId={id} language={run.language} onChanged={updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))} />
+          <LanguagePicker runId={id} language={shownLanguage} onChanged={updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))} />
         )}
         {run.status === 'review_pending' && (
           <ReviewSection
-            key={run.id} runId={run.id} me={me} language={run.language} busy={busy} onClosed={load}
+            key={run.id} runId={run.id} me={me} language={shownLanguage} busy={busy} onClosed={load}
             onConfirm={revision => act('start', revision == null ? '' : `?revision=${revision}`)}
           />
         )}

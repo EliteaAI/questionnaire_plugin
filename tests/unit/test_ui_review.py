@@ -163,19 +163,6 @@ globalThis.setInterval = (fn, ms) => { timers.set(++timerId, { fn, ms }); return
 globalThis.clearInterval = id => timers.delete(id)
 const listeners = {}
 globalThis.window = { location: { hash: '' }, addEventListener: (n, f) => { listeners[n] = f }, removeEventListener: n => delete listeners[n] }
-// The channel between the tabs of one browser: a message reaches every other open channel of the same name, later.
-// The one of node would keep the process alive while a page stays open.
-const channels = []
-globalThis.BroadcastChannel = class {
-  constructor(name) { this.name = name; this.closed = false; channels.push(this) }
-  postMessage(data) {
-    if (this.closed) throw new Error('the channel is closed')
-    for (const other of channels) {
-      if (other !== this && other.name === this.name) setImmediate(() => !other.closed && other.onmessage?.({ data }))
-    }
-  }
-  close() { this.closed = true }
-}
 const tick = async () => { for (const timer of [...timers.values()]) timer.fn(); await settle() }
 const row = (id, extra) => ({
   id, ordinal: id, client_number: `N${id}`, number_generated: false, text_original: `Question ${id}`, text_english: null,
@@ -192,9 +179,17 @@ const world = {
 const scripted = (method, path) => {
   const route = path.split('?')[0]
   if (world.refuse[`${method} ${route}`]) return world.refuse[`${method} ${route}`]
-  if (route === '/runs/7') return { id: 7, name: 'Run', status: world.status, language: 'hu', progress: { total: 2 }, exports: [] }
+  if (route === '/runs/7') return {
+    id: 7, name: 'Run', status: world.status, language: 'hu', review_language: world.reviewLanguage ?? null,
+    progress: { total: 2 }, exports: [],
+  }
+  // The route of the review language stores the label only and answers with the run it changed.
+  if (route === '/runs/7/language') {
+    world.reviewLanguage = calls.at(-1).body.language
+    return { id: 7, status: world.status, language: 'hu', review_language: world.reviewLanguage }
+  }
   if (route === '/runs/7/review') return {
-    summary: { questions: 1200, groups: 1, files: 2, language: 'hu' }, groups: world.groups, files: ['a.xlsx'],
+    summary: { questions: 1200, groups: 1, files: 2, language: world.reviewLanguage || 'hu' }, groups: world.groups, files: ['a.xlsx'],
     group_contexts: world.versionIds, group_context_ids: world.contextIds, lock: world.view, revision: world.revision,
   }
   if (route === '/runs/7/review/questions' && method === 'GET') return { items: world.rows, total: world.total, revision: world.revision }
@@ -1293,113 +1288,154 @@ out({{ again, fixed, starts: starts().length }})
     assert seen == {"again": True, "fixed": False, "starts": 1}
 
 
-# A second tab of the same browser on the same server.
-SECOND = f"""
-const second = await import('./bundle.mjs?second')
-second.serve(scripted)
-const openSecond = (id = '7') => second.mount(second.RunPage, {{ id, me: editor }})
-const claims = () => second.calls.filter(c => c.path.endsWith('/review/lock')).length
-const reread = () => [second.calls.filter(c => c.path.startsWith('/runs/7/review/questions?')).length,
-  second.calls.filter(c => c.path === '/runs/7/review').length]
-const confirm = () => second.button('{CONFIRM}').props.disabled
-const leave = async () => {{ await unmount(); await second.settle() }}
+# The release that a review sends when it is left waits for the claim and the write in flight, but never longer than
+# the limit. The timer of the limit is held back here so that a test does not wait ten seconds.
+LIMIT = """
+const limits = []
+const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
+globalThis.setTimeout = (fn, ms, ...rest) => {
+  if (ms !== 10000) return realSetTimeout(fn, ms, ...rest)
+  limits.push({ fn, cleared: false })
+  return limits.at(-1)
+}
+globalThis.clearTimeout = id => { if (id?.fn) id.cleared = true; else realClearTimeout(id) }
+const exclude = async () => { await change(checkbox('Select question N1'), true); await click('Exclude') }
 """
 
 
-@pytest.mark.parametrize("answer", ["{}", "{ refused: 500, body: { error: 'boom' } }"], ids=["released", "failed"])
-def test_a_tab_takes_the_lock_again_after_another_tab_left_and_stays_editable(bundle, answer):
-    seen = bundle(f"const answer = {answer}\n" + SECOND + """
-await open()
-await openSecond()
-const first = claims()
-let free
-world.refuse['POST /runs/7/review/unlock'] = new Promise(resolve => { free = resolve })
-await leave()
-const early = claims() - first
-delete world.refuse['POST /runs/7/review/unlock']
-let take
-world.lock = new Promise(resolve => { take = resolve })
-free(answer)
-await settle()
-await second.settle()
-const waiting = { claims: claims() - first, disabled: confirm(), edit: Boolean(second.button('Edit question N1')) }
-take(mine)
-await second.settle()
-out({ early, waiting, disabled: confirm(), claims: claims() - first, open: channels.map(c => !c.closed) })
-""")
-    assert seen["early"] == 0
-    assert seen["waiting"] == {"claims": 1, "disabled": False, "edit": True}
-    assert seen["disabled"] is False and seen["claims"] == 1
-    assert seen["open"] == [False, True]
-
-
-def test_a_tab_names_the_editor_who_took_the_lock_after_another_tab_left(bundle):
-    seen = bundle(SECOND + """
-await open()
-await openSecond()
-world.lock = held
-await leave()
-out({ text: second.textOf(), disabled: confirm(), edit: Boolean(second.button('Edit question N1')) })
-""")
-    assert "Ann is editing" in seen["text"] and seen["disabled"] is True and seen["edit"] is False
-
-
-def test_a_closing_page_tells_the_other_tabs_and_not_itself(bundle):
-    seen = bundle(SECOND + """
-await openSecond()
-await open()
-const first = [claims(), posts('lock').length]
-listeners.pagehide()
-await settle()
-await second.settle()
-out([claims() - first[0], posts('lock').length - first[1]])
-""")
-    assert seen == [1, 0]
-
-
-def test_a_tab_that_left_takes_no_lock_when_another_tab_leaves(bundle):
-    seen = bundle(SECOND + """
-await open()
-await openSecond()
-const first = posts('lock').length
-let free
-world.refuse['POST /runs/7/review/unlock'] = new Promise(resolve => { free = resolve })
-await unmount()
-delete world.refuse['POST /runs/7/review/unlock']
-await second.unmount()
-await settle()
-const left = posts('lock').length - first
-free({})
-await settle()
-await second.settle()
-out({ left, after: posts('lock').length - first, open: channels.map(c => !c.closed) })
-""")
-    assert seen == {"left": 0, "after": 0, "open": [False, False]}
-
-
-def test_the_tabs_of_another_run_do_not_take_their_lock_again(bundle):
-    seen = bundle(SECOND + """
-second.serve((method, path) => (path === '/runs/8'
-  ? { ...scripted(method, '/runs/7'), id: 8 } : scripted(method, path.replace('/runs/8', '/runs/7'))))
-await open()
-await openSecond('8')
-const first = claims()
-await leave()
-out({ first, after: claims(), channels: channels.length })
-""")
-    assert seen == {"first": 1, "after": 1, "channels": 2}
-
-
-def test_the_review_works_in_a_browser_without_a_channel_between_tabs(bundle):
+def test_a_renewal_that_fails_keeps_the_claim_so_a_save_is_still_sent(bundle):
     seen = bundle("""
-delete globalThis.BroadcastChannel
 await open()
-listeners.pagehide()
-await unmount()
-await settle()
-out({ locks: posts('lock').length, unlocks: posts('unlock').length })
+world.lock = { refused: 500, body: { error: 'boom' } }
+await tick()
+const failed = { text: textOf(), edit: Boolean(button('Edit question N1')), confirm: button('Confirm and start answering').props.disabled }
+await change(checkbox('Select question N1'), true)
+await click('Exclude')
+const sentWhileFailing = sent('POST')
+world.lock = mine
+await tick()
+out({ failed, sentWhileFailing, revisions: revisions('POST'), healed: textOf() })
 """)
-    assert seen == {"locks": 1, "unlocks": 2}
+    assert "Could not take the edit lock" in seen["failed"]["text"]
+    assert seen["failed"]["edit"] is True and seen["failed"]["confirm"] is False
+    assert [path for path, _ in seen["sentWhileFailing"]] == ["/runs/7/review/exclude"]
+    assert seen["revisions"] == ["revision=4"]
+    assert "Could not take the edit lock" not in seen["healed"]
+
+
+def test_a_leaving_review_releases_after_the_write_in_flight_ends_and_stops_its_timer(bundle):
+    seen = bundle(LIMIT + """
+let end
+world.refuse['POST /runs/7/review/exclude'] = new Promise(resolve => { end = resolve })
+await open()
+await exclude()
+await unmount()
+const early = { unlocks: posts('unlock').length, timers: limits.length }
+end({})
+await settle()
+const order = calls.filter(c => c.method === 'POST').map(c => c.path.split('?')[0].split('/').at(-1))
+out({ early, unlocks: posts('unlock').length, cleared: limits[0].cleared, order })
+""")
+    assert seen["early"] == {"unlocks": 0, "timers": 1}
+    assert seen["unlocks"] == 1 and seen["cleared"] is True
+    assert seen["order"] == ["lock", "exclude", "unlock"]
+
+
+def test_a_write_that_never_answers_delays_the_release_only_until_the_limit(bundle):
+    seen = bundle(LIMIT + """
+world.refuse['POST /runs/7/review/exclude'] = new Promise(() => {})
+await open()
+await exclude()
+await unmount()
+await open()
+const waiting = { locks: posts('lock').length, unlocks: posts('unlock').length, edit: Boolean(button('Edit question N1')) }
+limits[0].fn()
+await settle()
+out({ waiting, locks: posts('lock').length, unlocks: posts('unlock').length, edit: Boolean(button('Edit question N1')) })
+""")
+    assert seen["waiting"] == {"locks": 1, "unlocks": 0, "edit": False}
+    assert (seen["locks"], seen["unlocks"], seen["edit"]) == (2, 1, True)
+
+
+def test_a_leaving_review_releases_at_once_when_nothing_is_in_flight(bundle):
+    seen = bundle(LIMIT + """
+await open()
+await unmount()
+out({ unlocks: posts('unlock').length, cleared: limits[0].cleared })
+""")
+    assert seen == {"unlocks": 1, "cleared": True}
+
+
+@pytest.mark.parametrize("persisted", [True, False], ids=["from-the-cache", "a-new-load"])
+def test_a_page_shown_again_from_the_cache_claims_the_lock_and_reads_the_list_again(bundle, persisted):
+    seen = bundle(f"const persisted = {json.dumps(persisted)}\n" + """
+await open()
+listeners.pagehide({ persisted })
+await settle()
+world.rows = [row(1, { text_original: 'Changed by Ann' }), row(2)]
+const before = { locks: posts('lock').length, summaries: calls.filter(c => c.path === '/runs/7/review').length, lists: lists().length }
+listeners.pageshow({ persisted })
+await settle()
+const order = calls.filter(c => c.method === 'POST').map(c => c.path.split('/').at(-1))
+out({ order, locks: posts('lock').length - before.locks, lists: lists().length - before.lists,
+  summaries: calls.filter(c => c.path === '/runs/7/review').length - before.summaries,
+  shown: textOf().includes('Changed by Ann'), edit: Boolean(button('Edit question N1')) })
+""")
+    if persisted:
+        assert seen["order"] == ["lock", "unlock", "lock"]
+        assert (seen["locks"], seen["lists"], seen["summaries"], seen["shown"]) == (1, 1, 1, True)
+    else:
+        assert seen["order"] == ["lock", "unlock"]
+        assert (seen["locks"], seen["lists"], seen["summaries"], seen["shown"]) == (0, 0, 0, False)
+    assert seen["edit"] is True
+
+
+def test_a_viewer_page_shown_again_from_the_cache_takes_no_lock(bundle):
+    seen = bundle("""
+await open({ can_edit: false })
+listeners.pageshow?.({ persisted: true })
+await settle()
+out({ locks: posts('lock').length, listeners: Object.keys(listeners) })
+""")
+    assert seen == {"locks": 0, "listeners": []}
+
+
+def test_the_language_chosen_in_review_changes_the_label_of_the_page_and_the_summary(bundle):
+    seen = bundle("""
+await open()
+const before = { picker: field('run-language').props.value, text: textOf() }
+await change(field('run-language'), 'fr')
+out({ before, posted: calls.filter(c => c.path === '/runs/7/language').map(c => c.body),
+  picker: field('run-language').props.value, text: textOf() })
+""")
+    assert seen["before"]["picker"] == "hu"
+    assert "Language Hungarian" in seen["before"]["text"] and "Language: Hungarian." in seen["before"]["text"]
+    assert seen["posted"] == [{"language": "fr"}] and seen["picker"] == "fr"
+    assert "Language French" in seen["text"] and "Language: French." in seen["text"]
+    assert "Language Hungarian" not in seen["text"] and "Language: Hungarian." not in seen["text"]
+
+
+def test_a_viewer_sees_the_language_chosen_in_review(bundle):
+    seen = bundle("""
+world.reviewLanguage = 'fr'
+await open({ can_edit: false })
+out(textOf())
+""")
+    assert "Language French" in seen and "Language: French." in seen
+
+
+def test_after_confirm_the_page_names_the_language_that_the_answers_use(bundle):
+    seen = bundle("""
+world.reviewLanguage = 'fr'
+await open()
+const inReview = textOf()
+world.status = 'checking_config'
+await click('Confirm and start answering')
+out({ inReview, after: textOf() })
+""")
+    assert "Language French" in seen["inReview"]
+    assert "Language Hungarian" in seen["after"] and "Language French" not in seen["after"]
 
 
 def test_the_new_run_page_has_no_review_option_and_sends_none(bundle):

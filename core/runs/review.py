@@ -180,7 +180,8 @@ def summary(session: Session, project_id: int, run: Run) -> dict[str, Any]:
     versions = texts_of(session, project_id, {i for ids in stored.values() for i in ids})
     return {
         "summary": {"questions": int(questions), "groups": int(group_count), "files": int(file_count),
-                    "excluded": int(excluded), "duplicates": int(duplicates), "language": run.language},
+                    "excluded": int(excluded), "duplicates": int(duplicates),
+                    "language": run.review_language or run.language},
         "groups": list(groups), "files": list(files),
         "group_contexts": stored,
         "group_context_ids": {name: [versions[str(i)]["context_id"] for i in ids if str(i) in versions]

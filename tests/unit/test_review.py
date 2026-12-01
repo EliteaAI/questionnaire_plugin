@@ -212,6 +212,15 @@ def test_summary_counts_only_the_questions_that_will_be_answered(session_factory
         }
 
 
+def test_summary_shows_the_review_language_before_the_run_language(session_factory):
+    with session_factory() as session:
+        run = make_run(session, language="hu", review_language="fr")
+        assert review.summary(session, PROJECT, run)["summary"]["language"] == "fr"
+        assert run.language == "hu"
+        only_review = make_run(session, review_language="fr")
+        assert review.summary(session, PROJECT, only_review)["summary"]["language"] == "fr"
+
+
 def test_summary_counts_a_file_only_when_one_of_its_rows_is_answered(session_factory):
     with session_factory() as session:
         run = make_run(session)

@@ -39,6 +39,7 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
         "queue_position": queue_position,
         "stage": run.stage,
         "language": run.language,
+        "review_language": run.review_language,
         "config_id": run.config_id,
         "config_version_id": run.config_version_id,
         "config_name": config_name,

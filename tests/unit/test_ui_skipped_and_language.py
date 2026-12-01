@@ -52,9 +52,9 @@ def test_run_page_shows_the_language_picker_to_editors_only():
     shown = re.search(r"\{me\.can_edit && canChangeLanguage\(run\) && \(\s*<LanguagePicker.*?/>\s*\)\}", source, re.DOTALL)
     assert shown, "the language picker is not behind can_edit and canChangeLanguage"
     assert source.count("<LanguagePicker") == 1
-    assert "language={run.language}" in shown.group(0)
+    assert "language={shownLanguage}" in shown.group(0)
     assert "onChanged={updated => setState(" in shown.group(0)
-    assert "`Language ${formatLanguage(run.language)}`" in source, "the language text stays for everyone"
+    assert "`Language ${formatLanguage(shownLanguage)}`" in source, "the language text stays for everyone"
 
 
 def test_language_change_is_offered_only_once_questions_are_extracted():
