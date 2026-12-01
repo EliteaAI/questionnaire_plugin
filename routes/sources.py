@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # coding=utf-8
 
-"""Sources API: uploaded files, SharePoint and an existing toolkit.
+"""Sources API: uploaded files, SharePoint, Confluence, Jira and an existing toolkit.
 
 Files do not pass through this API: ``ui_host`` re-encodes multipart bodies with a new
 boundary but forwards the browser's original ``Content-Type`` header, so no multipart
@@ -13,7 +13,8 @@ GET  /backend/sources                      list (refreshes running syncs)
 POST /backend/sources                      create {name, type?, role?, settings?}
 PATCH /backend/sources/<id>                edit {name?, role?, enabled?, settings?}
 GET  /backend/sources/<id>/catalog         search items: q, category, limit, offset
-GET  /backend/sources/credentials          SharePoint credentials of the project and shared ones
+GET  /backend/sources/credentials          credentials of the project and shared ones
+                                           (?type=sharepoint|confluence|jira, SharePoint when none)
 GET  /backend/sources/toolkits             toolkits a source can read
 GET  /backend/sources/toolkits/<id>/indexes  indexes of one toolkit
 GET  /backend/sources/<id>                 detail with files
@@ -35,9 +36,9 @@ from ..core.db.scoped import scoped_get, scoped_select
 from ..core.platform.errors import CredentialExpired, NotFound, PlatformError
 from ..core.runs.serialize import clamp_page
 from ..core.sources.service import (
-    SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, SyncRunning, bucket_name, is_syncing, search_catalog,
-    source_to_dict, upload_target, validate_catalog_query, validate_file_register, validate_mcp_tokens, validate_new_source,
-    validate_source_patch,
+    CREDENTIAL_TYPE_BY_SOURCE, SOURCE_TYPE_SHAREPOINT, SOURCE_TYPE_UPLOADED_FILES, SourceError, SourceService, SyncRunning,
+    bucket_name, is_syncing, search_catalog, source_to_dict, upload_target, validate_catalog_query, validate_file_register,
+    validate_mcp_tokens, validate_new_source, validate_source_patch,
 )
 from ..web.auth import current_actor
 from ..web.platform import NoSession
@@ -169,10 +170,14 @@ class Route:
 
     @web.route("/backend/sources/credentials", methods=["GET"])
     def api_source_credentials(self):
-        """SharePoint credentials the project may use: its own and the shared ones."""
+        """Credentials of one ``type`` (SharePoint when none is sent) the project may use: its own
+        and the shared ones."""
         actor = current_actor()
+        credential_type = flask.request.args.get("type", SOURCE_TYPE_SHAREPOINT)
+        if credential_type not in CREDENTIAL_TYPE_BY_SOURCE.values():
+            return _error(400, "unknown credential type")
         try:
-            return {"items": _service(self, _platform(self)).offered_credentials(actor.project_id)}
+            return {"items": _service(self, _platform(self)).offered_credentials(actor.project_id, credential_type)}
         except PlatformError as exc:
             return _platform_error(exc)
 

@@ -1,10 +1,11 @@
 """Sources over the platform's toolkits.
 
-Three types. ``uploaded_files``: one project bucket (``questionnaire-<project_id>-src-<source_id>``)
+Five types. ``uploaded_files``: one project bucket (``questionnaire-<project_id>-src-<source_id>``)
 plus one ``artifact`` toolkit the app creates and owns, indexed into ``qsrc<source_id>``. Sync =
 ``index_data`` (async) → poll ``index_meta`` → fill ``catalog_item`` from the bucket
-listing → write ``source_sync``. ``sharepoint``: the app creates one ``sharepoint`` toolkit
-with a credential reference, lists the files (``get_files_list``) into ``catalog_item`` and
+listing → write ``source_sync``. ``sharepoint``, ``confluence`` and ``jira``: the app creates one
+toolkit of that type with a credential reference, lists the files (``get_files_list``), pages
+(``execute_generic_confluence``) or issues (``search_using_jql``) into ``catalog_item`` and
 then runs ``index_data``. ``other_toolkit``: reads the index of a toolkit the user already
 has; it never creates a toolkit, never indexes and stores no credential.
 
@@ -21,11 +22,12 @@ import datetime as dt
 import json
 import logging
 import re
+import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from sqlalchemy import distinct, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
@@ -34,17 +36,27 @@ from ..db.base import as_utc, utcnow
 from ..db.models import CatalogItem, Source, SourceSync
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
-from ..platform.client import IndexMeta, normalize_bucket_name
+from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name
 from ..platform.errors import NotFound, PlatformError, PlatformTimeout
 
 log = logging.getLogger(__name__)
 
 SOURCE_TYPE_UPLOADED_FILES = "uploaded_files"
 SOURCE_TYPE_SHAREPOINT = "sharepoint"
+SOURCE_TYPE_CONFLUENCE = "confluence"
+SOURCE_TYPE_JIRA = "jira"
 SOURCE_TYPE_OTHER_TOOLKIT = "other_toolkit"
 TOOLKIT_TYPE = "artifact"
 # The toolkit the app creates for a source; an other_toolkit source has none of its own.
-TOOLKIT_TYPE_BY_SOURCE = {SOURCE_TYPE_UPLOADED_FILES: TOOLKIT_TYPE, SOURCE_TYPE_SHAREPOINT: "sharepoint"}
+TOOLKIT_TYPE_BY_SOURCE = {SOURCE_TYPE_UPLOADED_FILES: TOOLKIT_TYPE, SOURCE_TYPE_SHAREPOINT: "sharepoint",
+                          SOURCE_TYPE_CONFLUENCE: "confluence", SOURCE_TYPE_JIRA: "jira"}
+# The listed types: the app lists their items into the catalog, and each reads one stored credential of this type.
+CREDENTIAL_TYPE_BY_SOURCE = {SOURCE_TYPE_SHAREPOINT: "sharepoint", SOURCE_TYPE_CONFLUENCE: "confluence",
+                             SOURCE_TYPE_JIRA: "jira"}
+LISTED_TYPES = frozenset(CREDENTIAL_TYPE_BY_SOURCE)
+TYPE_NAMES = {SOURCE_TYPE_SHAREPOINT: "SharePoint", SOURCE_TYPE_CONFLUENCE: "Confluence", SOURCE_TYPE_JIRA: "Jira"}
+# What one catalog row of a source is; every other type lists files.
+ITEM_KINDS = {SOURCE_TYPE_CONFLUENCE: "page", SOURCE_TYPE_JIRA: "issue"}
 APP_TOOLKIT_PREFIX = "questionnaire-src-"
 MAX_SETTING = 1024            # site URL, site path, path, library
 MAX_CREDENTIAL_TITLE = 255
@@ -73,21 +85,51 @@ SHAREPOINT_MORE_TYPES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg
 SHAREPOINT_FILE_TYPES = frozenset((*SHAREPOINT_DOCUMENT_TYPES, *SHAREPOINT_MORE_TYPES))
 # Marker in ``source.scope``: the next sync must clear the index, because the scope changed.
 CLEAN_NEXT_SYNC = "clean_next_sync"
-# A change of one of these means old chunks may belong to files that are no longer in scope.
-SCOPE_KEYS = frozenset(("site_url", "site_path", "path", "library", "file_types", "credential"))
 STOPPED_SYNC_MESSAGE = "the sync stopped before it finished"
 CAPPED_MESSAGE = "the listing stopped at 5000 files; narrow the folder or library"
+# lean: one fixed cap, sent explicitly; make it a source setting when a project needs more than this.
+ATLASSIAN_LIMIT_ITEMS = 1000
+CAPPED_MESSAGES = {
+    SOURCE_TYPE_SHAREPOINT: CAPPED_MESSAGE,
+    SOURCE_TYPE_CONFLUENCE: f"the listing stopped at {ATLASSIAN_LIMIT_ITEMS} pages; narrow the space or pages",
+    SOURCE_TYPE_JIRA: f"the listing stopped at {ATLASSIAN_LIMIT_ITEMS} issues; narrow the JQL filter",
+}
+EMPTY_MESSAGES = {
+    SOURCE_TYPE_SHAREPOINT: "the SharePoint location has no files to index",
+    SOURCE_TYPE_CONFLUENCE: "the Confluence selection has no pages to index",
+    SOURCE_TYPE_JIRA: "the Jira project and filter have no issues to index",
+}
+CONFLUENCE_SEARCH_URL = "rest/api/content/search"
+CONFLUENCE_PAGE_SIZE = 100
+_HTTP_STATUS = re.compile(r"-> (\d{3})")
+MAX_SPACE_KEY = 128
+# A personal space is "~" and the user name; neither form may hold a quote, a space or a backslash.
+_SPACE_KEY = re.compile(r"[A-Za-z0-9_-]+|~[A-Za-z0-9_.@-]+")
+MAX_PAGE_IDS = 50
+_PAGE_ID = re.compile(r"[0-9]{1,20}")
+_PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,49}")
+MAX_JQL = 1000
+_ORDER_BY = re.compile(r"\border\s+by\b", re.IGNORECASE)
 # Sovereign clouds and custom domains come from the setting ``sharepoint_extra_hosts``.
 SHAREPOINT_DOMAINS = ("sharepoint.com",)
 # Fields a client may send in ``settings`` per source type.
 SETTING_FIELDS = {
     SOURCE_TYPE_UPLOADED_FILES: frozenset(),
     SOURCE_TYPE_SHAREPOINT: frozenset((*SHAREPOINT_SETTINGS, "credential", "file_types")),
+    SOURCE_TYPE_CONFLUENCE: frozenset(("space_key", "page_ids", "include_children", "credential")),
+    SOURCE_TYPE_JIRA: frozenset(("project_key", "jql", "credential")),
     SOURCE_TYPE_OTHER_TOOLKIT: frozenset(("toolkit_id", "index_name")),
 }
+# A change of one of these means old chunks may belong to items that are no longer in scope.
+SCOPE_KEYS = {
+    SOURCE_TYPE_SHAREPOINT: frozenset(("site_url", "site_path", "path", "library", "file_types", "credential")),
+    SOURCE_TYPE_CONFLUENCE: SETTING_FIELDS[SOURCE_TYPE_CONFLUENCE],
+    SOURCE_TYPE_JIRA: SETTING_FIELDS[SOURCE_TYPE_JIRA],
+}
+UNSUPPORTED_TYPE = "this source type is not supported"
 STATUS_SETTINGS_CHANGED = "settings_changed"
 SIGN_IN_HINT = "sign in to this credential in ELITEA, then sync again"
-NOT_OFFERED_CREDENTIAL = "this credential is not available; pick a project or shared SharePoint credential"
+NOT_OFFERED_CREDENTIAL = "this credential is not available; pick a project or shared {} credential"
 MAX_INDEX_NAME = 32           # SDK index_params: index_name ≤ 32 characters
 MAX_SOURCE_NAME = 255
 MAX_FILE_NAME = 255
@@ -169,6 +211,10 @@ def validate_mcp_tokens(payload: Any) -> dict[str, dict[str, str]]:
     return tokens
 
 
+def _item_kind(source_type: str) -> str:
+    return ITEM_KINDS.get(source_type, "file")
+
+
 def upload_target(project_id: int, source_id: int) -> dict[str, str]:
     """Where the browser uploads source files: the platform artifacts API, same origin as the UI."""
     bucket = bucket_name(project_id, source_id)
@@ -180,21 +226,29 @@ def credential_reference(title: str) -> dict[str, Any]:
     return {"elitea_title": title, "private": False}
 
 
-def _sharepoint_settings(source: Source) -> dict[str, Any]:
-    scope = source.scope or {}
-    return {"sharepoint_configuration": credential_reference(source.credential_ref or ""),
-            "site_url": scope.get("site_url") or "", "site_path": scope.get("site_path") or ""}
+def _toolkit_settings(source: Source) -> dict[str, Any]:
+    """The connection settings a listed source writes into its toolkit; empty for the other types.
+
+    For Confluence and Jira the host, and Server or Cloud, come from the ELITEA credential alone.
+    """
+    if source.type not in LISTED_TYPES:
+        return {}
+    credential_key = f"{CREDENTIAL_TYPE_BY_SOURCE[source.type]}_configuration"
+    settings = {credential_key: credential_reference(source.credential_ref or "")}
+    if source.type == SOURCE_TYPE_SHAREPOINT:
+        scope = source.scope or {}
+        settings.update(site_url=scope.get("site_url") or "", site_path=scope.get("site_path") or "")
+    return settings
 
 
 def toolkit_config_for(source: Source, toolkit: dict[str, Any]) -> dict[str, Any]:
     """The ``toolkit_config`` body for ``test_toolkit_tool`` (shape the platform expects).
 
-    A SharePoint source sends its own site and credential reference, so a toolkit row that
-    lags behind a settings change never decides which site is read.
+    A listed source sends its own credential reference (SharePoint also its site), so a toolkit
+    row that lags behind a settings change never decides which credential or site is used.
     """
     settings = dict(toolkit.get("settings") or {})
-    if source.type == SOURCE_TYPE_SHAREPOINT:
-        settings.update(_sharepoint_settings(source))
+    settings.update(_toolkit_settings(source))
     return {
         "type": TOOLKIT_TYPE_BY_SOURCE.get(source.type, TOOLKIT_TYPE),
         "toolkit_name": toolkit.get("name") or toolkit.get("toolkit_name") or f"{APP_TOOLKIT_PREFIX}{source.id}",
@@ -258,13 +312,15 @@ class SourceService:
                 source.toolkit_id = None   # deleted on the platform: recreate below
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             raise SourceError("pick a toolkit and an index for this source")
-        embedding = self.embedding_model or self.platform.default_embedding_model(project_id)
+        if source.type not in TOOLKIT_TYPE_BY_SOURCE:
+            raise SourceError(UNSUPPORTED_TYPE)
+        embedding =self.embedding_model or self.platform.default_embedding_model(project_id)
         if not embedding:
             raise SourceError("no embedding model is configured for the project")
         settings: dict[str, Any] = {"pgvector_configuration": self._pgvector_reference(project_id),
                                     "embedding_model": embedding}
-        if source.type == SOURCE_TYPE_SHAREPOINT:
-            settings.update(_sharepoint_settings(source), selected_tools=[])
+        if source.type in LISTED_TYPES:
+            settings.update(_toolkit_settings(source), selected_tools=[])
         else:
             bucket = bucket_name(project_id, source.id)
             self.platform.ensure_bucket(project_id, bucket)
@@ -311,9 +367,10 @@ class SourceService:
         changed = apply_settings(source, settings)
         if changed:
             source.status = STATUS_SETTINGS_CHANGED
-            if source.type == SOURCE_TYPE_SHAREPOINT:
-                if changed & SCOPE_KEYS:
+            if source.type in LISTED_TYPES:
+                if changed & SCOPE_KEYS[source.type]:
                     source.scope = {**(source.scope or {}), CLEAN_NEXT_SYNC: True}
+                # The toolkit stores the credential reference and, for SharePoint, the site.
                 if source.toolkit_id and changed & {"site_url", "site_path", "credential"}:
                     self._update_toolkit_settings(project_id, source)
         source.updated_at = utcnow()
@@ -326,7 +383,7 @@ class SourceService:
             return
         self.platform.update_toolkit(
             project_id, source.toolkit_id, current=row,
-            settings={**(row.get("settings") or {}), **_sharepoint_settings(source)},
+            settings={**(row.get("settings") or {}), **_toolkit_settings(source)},
         )
 
     def _check_settings(self, project_id: int, source_type: str, settings: dict[str, Any], source: Source | None) -> None:
@@ -335,10 +392,14 @@ class SourceService:
             kept = (source.scope or {}) if source else {}
             if settings.get("category_field", kept.get("category_field")) and not settings.get("library", kept.get("library")):
                 raise SourceError("a category column needs the library name")
+        if source_type == SOURCE_TYPE_CONFLUENCE and settings:
+            _check_confluence_scope({**((source.scope or {}) if source else {}), **settings})
         title = settings.get("credential")
         changed = title is not None and (source is None or title != source.credential_ref)
-        if changed and title not in {c["elitea_title"] for c in self.offered_credentials(project_id)}:
-            raise SourceError(NOT_OFFERED_CREDENTIAL)
+        if changed:
+            offered = self.offered_credentials(project_id, CREDENTIAL_TYPE_BY_SOURCE[source_type])
+            if title not in {c["elitea_title"] for c in offered}:
+                raise SourceError(NOT_OFFERED_CREDENTIAL.format(TYPE_NAMES[source_type]))
         if source_type == SOURCE_TYPE_OTHER_TOOLKIT and ({"toolkit_id", "index_name"} & set(settings)):
             toolkit_id = settings.get("toolkit_id", source.toolkit_id if source else None)
             index = settings.get("index_name", source.index_name if source else None)
@@ -353,10 +414,11 @@ class SourceService:
 
     # ----------------------------------------------------------------- pickers
 
-    def offered_credentials(self, project_id: int) -> list[dict[str, Any]]:
-        """SharePoint credentials of this project or shared with it; a personal one is never offered
+    def offered_credentials(self, project_id: int,
+                            credential_type: str = SOURCE_TYPE_SHAREPOINT) -> list[dict[str, Any]]:
+        """Credentials of one type, of this project or shared with it; a personal one is never offered
         (the sync runs for other users, who cannot read it)."""
-        rows = self.platform.list_configurations(project_id, type="sharepoint", include_shared=True)
+        rows = self.platform.list_configurations(project_id, type=credential_type, include_shared=True)
         offered = []
         for row in rows:
             title = row.get("elitea_title") or row.get("label")
@@ -413,14 +475,19 @@ class SourceService:
         ``mcp_tokens`` are the signed-in user's Microsoft tokens for a SharePoint source; they go to the
         platform with each toolkit call of this sync and are never stored. Other source types ignore them.
         """
-        if source.type == SOURCE_TYPE_SHAREPOINT:
-            return self._sync_sharepoint(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
-                                         mcp_tokens=mcp_tokens)
+        listers = {SOURCE_TYPE_SHAREPOINT: self._list_sharepoint, SOURCE_TYPE_CONFLUENCE: self._list_confluence,
+                   SOURCE_TYPE_JIRA: self._list_jira}
+        if source.type in listers:
+            return self._sync_listed(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
+                                     lister=listers[source.type],
+                                     mcp_tokens=mcp_tokens if source.type == SOURCE_TYPE_SHAREPOINT else None)
         if is_syncing(source):
             raise SyncRunning("a sync is already running for this source")
         self._close_stopped_syncs(session, project_id, source.id)
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             return self._sync_other_toolkit(session, project_id, source, trigger=trigger, run_id=run_id)
+        if source.type != SOURCE_TYPE_UPLOADED_FILES:
+            raise SourceError(UNSUPPORTED_TYPE)
         toolkit = self.ensure_toolkit(project_id, source)
         files = self.list_files(project_id, source)
         if not files:
@@ -449,10 +516,13 @@ class SourceService:
         return SyncOutcome(sync_id=sync.id, status="running", decision=decision, item_count=len(files),
                            message=f"indexing {len(files)} files")
 
-    def _sync_sharepoint(self, session: Session, project_id: int, source: Source, *, trigger: str,
-                         run_id: int | None, clean: bool | None,
-                         mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
-        """List the SharePoint files into the catalog, then start ``index_data``. Caller commits.
+    def _sync_listed(self, session: Session, project_id: int, source: Source, *, trigger: str,
+                     run_id: int | None, clean: bool | None, lister: Callable,
+                     mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
+        """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
+
+        ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
+        and the ``index_data`` parameters of the same scope; ``call`` runs one toolkit tool with a reply.
 
         The listing can take minutes, so the source is claimed (and committed) first: a second
         sync, a PATCH or a run sees ``indexing`` at once. Every failure after the claim stores the
@@ -465,25 +535,17 @@ class SourceService:
             session.commit()   # a toolkit made here must not be lost to a failed listing
             config = toolkit_config_for(source, toolkit)
             scope = source.scope or {}
-            location = {k: v for k, v in (("folder_name", scope.get("path")), ("form_name", scope.get("library"))) if v}
-            file_types = list(scope.get("file_types") or [])
-            category_field = scope.get("category_field")
-            # Old SDKs do not know the library fields, so they go out only when a column is set.
-            library_fields = ({"library_lists": [scope["library"]], "metadata_fields": [f"{category_field}=category"]}
-                              if category_field and scope.get("library") else {})
-            types_param = {"include_extensions": file_types} if file_types else {}
-            listing = self.platform.test_toolkit_tool(
-                project_id, toolkit_config=config, tool_name="get_files_list",
-                tool_params={**location, "limit_files": SHAREPOINT_LIMIT_FILES, **library_fields, **types_param},
-                await_response=True, mcp_tokens=mcp_tokens)
-            if listing.requires_authorization:
-                raise SourceError(SIGN_IN_HINT)
-            if listing.success is False:
-                raise PlatformError(listing.error or "listing refused", kind="tool_failed")
-            rows = _listing_rows(listing.result)
-            entries = _sharepoint_entries(rows)
+
+            def call(tool_name: str, tool_params: dict[str, Any]) -> Any:
+                listing = self.platform.test_toolkit_tool(
+                    project_id, toolkit_config=config, tool_name=tool_name, tool_params=tool_params,
+                    await_response=True, mcp_tokens=mcp_tokens)
+                _check_invocation(listing, "listing refused")
+                return listing.result
+
+            entries, capped, scope_params = lister(call, scope)
             if not entries:
-                raise SourceError("the SharePoint location has no files to index")
+                raise SourceError(EMPTY_MESSAGES[source.type])
             clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
             decision = DECISION_CLEAN if (clean or clean_marked or source.last_sync_at is None) else DECISION_ADD_ONLY
             now = utcnow()
@@ -491,21 +553,16 @@ class SourceService:
                               decision=decision, started_at=now, status="running", report={"files": len(entries)})
             session.add(sync)
             session.flush()
-            # A listing that hit the limit may be missing files, so rows it did not see are not removed. The
+            # A listing that hit the limit may be missing items, so rows it did not see are not removed. The
             # limit counts the rows the tool returned: rows dropped as unusable still fill it. After a scope
-            # change the old rows belong to another location, so they go even when the listing is capped.
-            self._write_catalog(session, project_id, source, sync, entries,
-                                capped=len(rows) >= SHAREPOINT_LIMIT_FILES, scope_changed=clean_marked)
-            index_params = {k: v for k, v in (("path", scope.get("path")), ("form_name", scope.get("library"))) if v}
+            # change the old rows belong to another scope, so they go even when the listing is capped.
+            self._write_catalog(session, project_id, source, sync, entries, capped=capped, scope_changed=clean_marked)
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
                 tool_params={"index_name": source.index_name or index_name(source.id), "clean_index": decision == DECISION_CLEAN,
-                             "progress_step": 10, "limit_files": SHAREPOINT_LIMIT_FILES, **index_params, **types_param},
+                             "progress_step": 10, **scope_params},
                 await_response=False, mcp_tokens=mcp_tokens)
-            if invocation.requires_authorization:
-                raise SourceError(SIGN_IN_HINT)
-            if invocation.success is False:
-                raise PlatformError(invocation.error or "index_data refused", kind="tool_failed")
+            _check_invocation(invocation, "index_data refused")
         except Exception as exc:
             self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True)
             raise
@@ -518,7 +575,64 @@ class SourceService:
             source.scope = {k: v for k, v in (source.scope or {}).items() if k != CLEAN_NEXT_SYNC}
         session.flush()
         return SyncOutcome(sync_id=sync.id, status="running", decision=decision, item_count=len(entries),
-                           message=f"indexing {len(entries)} files")
+                           message=f"indexing {len(entries)} {_item_kind(source.type)}s")
+
+    # ----------------------------------------------------------------- listers
+
+    @staticmethod
+    def _list_sharepoint(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+        location = {k: v for k, v in (("folder_name", scope.get("path")), ("form_name", scope.get("library"))) if v}
+        file_types = list(scope.get("file_types") or [])
+        category_field = scope.get("category_field")
+        # Old SDKs do not know the library fields, so they go out only when a column is set.
+        library_fields = ({"library_lists": [scope["library"]], "metadata_fields": [f"{category_field}=category"]}
+                          if category_field and scope.get("library") else {})
+        types_param = {"include_extensions": file_types} if file_types else {}
+        rows = _listing_rows(call("get_files_list", {**location, "limit_files": SHAREPOINT_LIMIT_FILES,
+                                                     **library_fields, **types_param}))
+        index_location = {k: v for k, v in (("path", scope.get("path")), ("form_name", scope.get("library"))) if v}
+        return (_sharepoint_entries(rows), len(rows) >= SHAREPOINT_LIMIT_FILES,
+                {"limit_files": SHAREPOINT_LIMIT_FILES, **index_location, **types_param})
+
+    @staticmethod
+    def _list_confluence(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+        """Pages of the scope through the generic REST tool, one search reply per call."""
+        cql = _confluence_cql(scope)
+        search = {"cql": cql, "limit": CONFLUENCE_PAGE_SIZE, "expand": "version"}
+        paging: dict[str, str] = {}
+        seen: list[dict[str, str]] = []
+        entries: list[dict[str, Any]] = []
+        rows = 0
+        # A reply either ends the loop or moves to a new position; the range bounds a server that keeps moving.
+        for _ in range(ATLASSIAN_LIMIT_ITEMS):
+            reply = _confluence_search_reply(call("execute_generic_confluence", {
+                "method": "GET", "relative_url": CONFLUENCE_SEARCH_URL, "params": json.dumps({**search, **paging})}))
+            links = _as_dict(reply.get("_links"))
+            rows += len(reply["results"])
+            entries += _confluence_entries(reply["results"], links.get("base"))
+            if not links.get("next") or rows >= ATLASSIAN_LIMIT_ITEMS:
+                break
+            paging = _next_paging(links["next"])
+            if not paging or paging in seen:
+                raise PlatformError("the Confluence listing did not advance", kind="bad_payload")
+            seen.append(paging)
+        else:
+            raise PlatformError("the Confluence listing did not advance", kind="bad_payload")
+        if scope.get("space_key"):
+            selection = {"space_key": scope["space_key"]}
+        elif scope.get("include_children"):
+            selection = {"cql": cql}   # the loader's page_ids take no child pages
+        else:
+            selection = {"page_ids": list(scope.get("page_ids") or [])}
+        return (entries[:ATLASSIAN_LIMIT_ITEMS], rows >= ATLASSIAN_LIMIT_ITEMS,
+                {**selection, "max_pages": ATLASSIAN_LIMIT_ITEMS})
+
+    @staticmethod
+    def _list_jira(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+        jql = _effective_jql(scope)
+        rows = _listing_rows(call("search_using_jql", {"jql": jql, "limit": ATLASSIAN_LIMIT_ITEMS}))
+        return (_jira_entries(rows)[:ATLASSIAN_LIMIT_ITEMS], len(rows) >= ATLASSIAN_LIMIT_ITEMS,
+                {"jql": jql, "max_total_issues": ATLASSIAN_LIMIT_ITEMS})
 
     def _claim_listing(self, session: Session, project_id: int, source: Source) -> None:
         """Take the sync slot with one conditional UPDATE, so two requests cannot both list."""
@@ -657,7 +771,7 @@ class SourceService:
                     session, project_id, source, sync,
                     f"index run stalled: no progress from the platform for {STALL_SECONDS // 60} minutes", waiting)
             return SyncOutcome(sync.id, "running", sync.decision or "", meta.indexed or 0,
-                               f"{meta.indexed or 0} of {meta.total or '?'} files indexed")
+                               f"{meta.indexed or 0} of {meta.total or '?'} {_item_kind(source.type)}s indexed")
         if not _claim_running(session, sync):
             return waiting
         if meta.state in ("failed", "cancelled"):
@@ -701,7 +815,8 @@ class SourceService:
             seen.add(key)
             row = existing.get(key)
             if row is None:
-                session.add(new_scoped(CatalogItem, project_id, source_id=source.id, item_key=key, kind="file",
+                session.add(new_scoped(CatalogItem, project_id, source_id=source.id, item_key=key,
+                                       kind=_item_kind(source.type),
                                        name=entry["name"], url=entry["url"], version=entry["version"],
                                        metadata_=entry["metadata"], first_seen_sync_id=sync.id,
                                        last_seen_sync_id=sync.id))
@@ -735,9 +850,10 @@ class SourceService:
         elif source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             count = meta.indexed or 0   # the toolkit's own index has no catalog rows here
         else:
-            count = sync.added + sync.changed + sync.unchanged   # the SharePoint listing wrote the catalog
+            count = sync.added + sync.changed + sync.unchanged   # the sync of a listed source wrote the catalog
         added, changed, removed = sync.added, sync.changed, sync.removed
         capped = bool((sync.report or {}).get("capped"))
+        capped_message = CAPPED_MESSAGES.get(source.type, CAPPED_MESSAGE) if capped else None
         index_updated_at = _index_updated_at(meta)
         sync.status = "finished"
         sync.finished_at = now
@@ -751,11 +867,11 @@ class SourceService:
                                    "removed": removed, "indexed_chunks": meta.indexed_chunks,
                                    "index_updated_at": index_updated_at}
         source.item_count = count
-        source.error = CAPPED_MESSAGE if capped else None
+        source.error = capped_message
         source.status = "ok" if meta.state == "completed" and not capped else "partial"
         session.flush()
-        return SyncOutcome(sync.id, "finished", sync.decision or "", count,
-                           CAPPED_MESSAGE if capped else f"{count} files, {meta.indexed_chunks or 0} chunks ({meta.state})")
+        done = f"{count} {_item_kind(source.type)}s, {meta.indexed_chunks or 0} chunks ({meta.state})"
+        return SyncOutcome(sync.id, "finished", sync.decision or "", count, capped_message or done)
 
     def _fail(self, session: Session, project_id: int, source: Source, sync: SourceSync, message: str) -> SyncOutcome:
         sync.status = "failed"
@@ -907,10 +1023,15 @@ def source_to_dict(source: Source) -> dict[str, Any]:
 
 def _settings_view(source: Source) -> dict[str, Any]:
     """Only the fields a client may set, per type; never the toolkit's own settings."""
+    scope = source.scope or {}
+    # The clean-index marker is internal and never listed here.
     if source.type == SOURCE_TYPE_SHAREPOINT:
-        scope = source.scope or {}
-        # The clean-index marker is internal and never listed here.
         return {**{key: scope.get(key) or "" for key in SHAREPOINT_SETTINGS}, "file_types": list(scope.get("file_types") or [])}
+    if source.type == SOURCE_TYPE_CONFLUENCE:
+        return {"space_key": scope.get("space_key") or "", "page_ids": list(scope.get("page_ids") or []),
+                "include_children": bool(scope.get("include_children"))}
+    if source.type == SOURCE_TYPE_JIRA:
+        return {"project_key": scope.get("project_key") or "", "jql": scope.get("jql") or ""}
     if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
         return {"toolkit_id": source.toolkit_id, "index_name": source.index_name}
     return {}
@@ -930,8 +1051,15 @@ def _error_text(exc: Exception) -> str:
     return "the sync failed unexpectedly"
 
 
+def _check_invocation(invocation: ToolInvocation, refusal: str) -> None:
+    if invocation.requires_authorization:
+        raise SourceError(SIGN_IN_HINT)
+    if invocation.success is False:
+        raise PlatformError(invocation.error or refusal, kind="tool_failed")
+
+
 def _listing_rows(result: Any) -> list[Any]:
-    """The rows of a ``get_files_list`` result (a list, or JSON text of one), before any row is dropped."""
+    """The rows of a listing result (a list, or JSON text of one), before any row is dropped."""
     if isinstance(result, str):
         try:
             result = json.loads(result)
@@ -958,6 +1086,86 @@ def _sharepoint_entries(rows: list[Any]) -> list[dict[str, Any]]:
                         "version": str(row.get("Modified") or row.get("modified") or "")[:255],
                         "metadata": {"category": category} if category else {}})
     return entries
+
+
+def _jira_entries(rows: list[Any]) -> list[dict[str, Any]]:
+    """Catalog entries from the issues of a search; a row without a key is dropped."""
+    entries = []
+    for row in map(_as_dict, rows):
+        key = str(row.get("key") or "").strip()
+        if not key:
+            continue
+        summary = str(row.get("summary") or "").strip()
+        link = row.get("url")
+        entries.append({"key": key[:1024], "name": (f"{key}: {summary}" if summary else key)[:1024],
+                        "url": link.strip() if safe_link(link) else None,
+                        "version": str(row.get("updated") or "")[:255], "metadata": {}})
+    return entries
+
+
+def _confluence_entries(rows: list[Any], base: Any) -> list[dict[str, Any]]:
+    """Catalog entries from the pages of one search reply; a row without an id or a title is dropped."""
+    entries = []
+    for row in map(_as_dict, rows):
+        key = str(row.get("id") or "").strip()
+        name = str(row.get("title") or "").strip()
+        if not key or not name:
+            continue
+        webui = _as_dict(row.get("_links")).get("webui")
+        # Only a path is added to the base, so a row cannot name another host.
+        link = base + webui if isinstance(base, str) and isinstance(webui, str) and webui.startswith("/") else None
+        number = _as_dict(row.get("version")).get("number")
+        entries.append({"key": key[:1024], "name": name[:1024], "url": link.strip() if safe_link(link) else None,
+                        "version": "" if number is None else str(number)[:255], "metadata": {}})
+    return entries
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _confluence_cql(scope: dict[str, Any]) -> str:
+    """The search of a Confluence scope, built only from values that passed their shape check."""
+    if scope.get("space_key"):
+        return f'space = "{scope["space_key"]}" AND type = page'
+    ids = ",".join(scope.get("page_ids") or [])
+    if scope.get("include_children"):
+        return f"type = page AND (id in ({ids}) OR ancestor in ({ids}))"
+    return f"type = page AND id in ({ids})"
+
+
+def _effective_jql(scope: dict[str, Any]) -> str:
+    """The project, narrowed by the user's filter when there is one."""
+    project = f'project = "{scope.get("project_key")}"'
+    return f"{project} AND ({scope['jql']})" if scope.get("jql") else project
+
+
+def _confluence_search_reply(text: Any) -> dict[str, Any]:
+    """The JSON body of the generic Confluence tool's text reply, ``HTTP: GET<url> -> <status><reason><body>``.
+
+    A refusal names the status only, never the body.
+    """
+    found = _HTTP_STATUS.search(text) if isinstance(text, str) else None
+    if not found:
+        raise PlatformError("the Confluence search reply has no HTTP status", kind="bad_payload")
+    status, body = found.group(1), None
+    start = text.find("{", found.end())
+    if status == "200" and start >= 0:
+        try:
+            body = json.loads(text[start:])
+        except ValueError:
+            body = None
+    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+        raise PlatformError(f"the Confluence search failed with HTTP {status}", kind="tool_failed")
+    return body
+
+
+def _next_paging(link: Any) -> dict[str, str]:
+    """The paging position of a ``_links.next`` address; its path and search text are never followed."""
+    if not isinstance(link, str):
+        return {}
+    query = parse_qs(urlparse(link).query)
+    return {key: query[key][0] for key in ("start", "cursor") if key in query}
 
 
 def _category_value(value: Any) -> str | None:
@@ -1104,6 +1312,61 @@ def _valid_file_types(value: Any) -> list[str]:
     return list(value)
 
 
+def _valid_space_key(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or len(value) > MAX_SPACE_KEY or not _SPACE_KEY.fullmatch(value):
+        raise SourceError("space_key must be a space key (letters, digits, _ or -), or ~ and a user name")
+    return value
+
+
+def _valid_page_ids(value: Any) -> list[str]:
+    """Page numbers as text, each once. An empty list means the source is not a set of pages."""
+    if (not isinstance(value, list) or len(value) > MAX_PAGE_IDS
+            or not all(isinstance(item, str) and _PAGE_ID.fullmatch(item) for item in value)):
+        raise SourceError(f"page_ids must be a list of at most {MAX_PAGE_IDS} page numbers")
+    if len(set(value)) != len(value):
+        raise SourceError("page_ids lists a page twice")
+    return list(value)
+
+
+def _check_confluence_scope(scope: dict[str, Any]) -> None:
+    """One of the two scopes, and child pages only with a page list."""
+    if bool(scope.get("space_key")) == bool(scope.get("page_ids")):
+        raise SourceError("give either space_key or page_ids")
+    if scope.get("include_children") and not scope.get("page_ids"):
+        raise SourceError("include_children needs page_ids")
+
+
+def _valid_jql(value: Any) -> str:
+    """An optional filter. It must stay inside the brackets that _effective_jql puts around it."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or len(value) > MAX_JQL or any(unicodedata.category(c) == "Cc" for c in value):
+        raise SourceError(f"jql must be one line of at most {MAX_JQL} characters")
+    value = value.strip()   # checked after the trim: a trimmed text must not end in a lone backslash
+    depth, quote, escaped = 0, "", False
+    for char in value:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+            if depth < 0:
+                break
+    if depth or quote or escaped:
+        raise SourceError("jql has a bracket, a quote or a backslash that is not closed")
+    if _ORDER_BY.search(value):
+        raise SourceError("jql must not hold ORDER BY")
+    return value
+
+
 def _is_sharepoint_host(host: str | None, extra_hosts: Sequence[str]) -> bool:
     """A host is allowed when it is a listed domain or a subdomain of one. The platform calls this
     address with a stored credential, so an arbitrary host would be a way to send it elsewhere."""
@@ -1124,7 +1387,27 @@ def _valid_settings(source_type: str, settings: Any, *, partial: bool,
     if unknown:
         raise SourceError(f"unknown settings for {source_type}: {sorted(unknown)}")
     out: dict[str, Any] = {}
-    if source_type == SOURCE_TYPE_SHAREPOINT:
+    if source_type == SOURCE_TYPE_CONFLUENCE:
+        if "space_key" in settings:
+            out["space_key"] = _valid_space_key(settings["space_key"])
+        if "page_ids" in settings:
+            out["page_ids"] = _valid_page_ids(settings["page_ids"])
+        if "include_children" in settings:
+            if not isinstance(settings["include_children"], bool):
+                raise SourceError("include_children must be true or false")
+            out["include_children"] = settings["include_children"]
+        if not partial:   # a PATCH is checked against the stored scope, in _check_settings
+            _check_confluence_scope(out)
+    elif source_type == SOURCE_TYPE_JIRA:
+        if "project_key" in settings or not partial:
+            project_key = settings.get("project_key")
+            if not isinstance(project_key, str) or not _PROJECT_KEY.fullmatch(project_key):
+                raise SourceError("project_key must be a Jira project key: an uppercase letter, then 1 to 49 "
+                                  "uppercase letters, digits or _")
+            out["project_key"] = project_key
+        if "jql" in settings:
+            out["jql"] = _valid_jql(settings["jql"])
+    elif source_type == SOURCE_TYPE_SHAREPOINT:
         for field in SHAREPOINT_SETTINGS:
             required = field == "site_url" and not partial
             if field in settings or required:
@@ -1142,8 +1425,6 @@ def _valid_settings(source_type: str, settings: Any, *, partial: bool,
             raise SourceError("category_field must be a column name of up to 64 letters, digits, spaces, _, - or .")
         if "file_types" in settings:
             out["file_types"] = _valid_file_types(settings["file_types"])
-        if "credential" in settings or not partial:
-            out["credential"] = _valid_text("credential", settings.get("credential"), MAX_CREDENTIAL_TITLE, required=True)
     elif source_type == SOURCE_TYPE_OTHER_TOOLKIT:
         if "toolkit_id" in settings or not partial:
             toolkit_id = settings.get("toolkit_id")
@@ -1152,4 +1433,6 @@ def _valid_settings(source_type: str, settings: Any, *, partial: bool,
             out["toolkit_id"] = toolkit_id
         if "index_name" in settings or not partial:
             out["index_name"] = _valid_text("index_name", settings.get("index_name"), MAX_INDEX_COLUMN, required=True)
+    if source_type in LISTED_TYPES and ("credential" in settings or not partial):
+        out["credential"] = _valid_text("credential", settings.get("credential"), MAX_CREDENTIAL_TITLE, required=True)
     return out

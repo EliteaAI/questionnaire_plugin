@@ -651,6 +651,87 @@ def test_catalog_categories_are_the_first_200_in_order(app, session_factory):
     assert found["categories"] == [f"Cat{i:03d}" for i in range(200)] and found["total"] == 210
 
 
+LISTED_BODIES = {
+    "confluence": {"name": "Wiki", "type": "confluence", "settings": {"space_key": "DOCS", "credential": "conf-cred"}},
+    "jira": {"name": "Tickets", "type": "jira", "settings": {"project_key": "OPS", "credential": "jira-cred"}},
+}
+
+
+def _atlassian_client(app):
+    app.platform.configurations += [
+        {"type": "confluence", "elitea_title": "conf-cred", "label": "Conf", "project_id": 1, "shared": False,
+         "data": {"token": "hidden-confluence-token"}},
+        {"type": "jira", "elitea_title": "jira-cred", "label": "Jira", "project_id": 1, "shared": False,
+         "data": {"token": "hidden-jira-token"}}]
+    app.platform.tool_results["execute_generic_confluence"] = (
+        'HTTP: GETrest/api/content/search -> 200OK{"results": [{"id": "1", "title": "Home"}]}')
+    app.platform.tool_results["search_using_jql"] = [{"key": "OPS-7", "summary": "Rotate the keys"}]
+    return _sharepoint_client(app)
+
+
+@pytest.mark.parametrize("source_type, change", [("confluence", {"space_key": "NEW"}), ("jira", {"jql": "status = Done"})])
+def test_editor_creates_confluence_and_jira_sources_through_the_api(app, source_type, change):
+    c = _atlassian_client(app)
+    created = c.post("/backend/sources", json=LISTED_BODIES[source_type], headers=hdr(EDITOR))
+    assert created.status_code == 201, created.data
+    sid = created.get_json()["id"]
+    assert "upload" not in created.get_json() and created.get_json()["status_line"] == "needs_sync"
+    changed = c.patch(f"/backend/sources/{sid}", json={"settings": change}, headers=hdr(EDITOR))
+    assert changed.status_code == 200, changed.data
+    assert change.items() <= changed.get_json()["settings"].items()
+    synced = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR))
+    assert synced.status_code == 202 and synced.get_json()["syncing"] is True, synced.data
+    listed = c.get("/backend/sources", headers=hdr(VIEWER))
+    title = LISTED_BODIES[source_type]["settings"]["credential"]
+    assert listed.get_json()["items"][0]["credential"] == {"elitea_title": title, "label": title}
+    for reply in (created, changed, synced, listed, c.get(f"/backend/sources/{sid}", headers=hdr(VIEWER))):
+        assert b"hidden-" not in reply.data
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_viewer_cannot_add_edit_or_sync_confluence_or_jira_sources(app, source_type):
+    c = _atlassian_client(app)
+    assert c.post("/backend/sources", json=LISTED_BODIES[source_type], headers=hdr(VIEWER)).status_code == 403
+    sid = c.post("/backend/sources", json=LISTED_BODIES[source_type], headers=hdr(EDITOR)).get_json()["id"]
+    calls = len(app.platform.calls)
+    assert c.patch(f"/backend/sources/{sid}", json={"name": "x"}, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(VIEWER)).status_code == 403
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(EDITOR)).status_code == 403
+    assert len(app.platform.calls) == calls
+    assert c.get(f"/backend/sources/{sid}", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 200
+
+
+def test_credentials_route_filters_by_type_and_defaults_to_sharepoint(app):
+    c = _atlassian_client(app)
+
+    def titles(query):
+        reply = c.get("/backend/sources/credentials" + query, headers=hdr(EDITOR))
+        assert reply.status_code == 200 and b"hidden-" not in reply.data, reply.data
+        return [i["elitea_title"] for i in reply.get_json()["items"]]
+
+    assert titles("") == titles("?type=sharepoint") == ["sp-cred", "shared-cred"]
+    assert titles("?type=confluence") == ["conf-cred"] and titles("?type=jira") == ["jira-cred"]
+    assert c.get("/backend/sources/credentials?type=jira", headers=hdr(VIEWER)).status_code == 403
+
+
+@pytest.mark.parametrize("value", ["", "pgvector", "Jira", "jira ", "jira\x00", "x" * 5000])
+def test_credentials_route_refuses_an_unknown_type(app, value):
+    c = _atlassian_client(app)
+    calls = len(app.platform.calls)
+    reply = c.get("/backend/sources/credentials", query_string={"type": value}, headers=hdr(EDITOR))
+    assert reply.status_code == 400 and reply.get_json()["error"] == "unknown credential type", reply.data
+    assert len(app.platform.calls) == calls
+
+
+def test_catalog_search_finds_a_jira_issue_by_name(app):
+    c = _atlassian_client(app)
+    sid = c.post("/backend/sources", json=LISTED_BODIES["jira"], headers=hdr(EDITOR)).get_json()["id"]
+    assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR)).status_code == 202
+    found = c.get(f"/backend/sources/{sid}/catalog", query_string={"q": "rotate"}, headers=hdr(VIEWER)).get_json()
+    assert [(i["key"], i["name"]) for i in found["items"]] == [("OPS-7", "OPS-7: Rotate the keys")]
+
+
 def test_sync_conflict_answers_409_by_error_type(app):
     c = _sharepoint_client(app)
     sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]

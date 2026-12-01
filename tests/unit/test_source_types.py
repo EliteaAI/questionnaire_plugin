@@ -1,4 +1,4 @@
-"""Source types over the fake platform: SharePoint, an existing toolkit, and the shared sync rules."""
+"""Source types over the fake platform: SharePoint, Confluence, Jira, an existing toolkit and the shared sync rules."""
 
 import datetime as dt
 import json
@@ -85,7 +85,7 @@ def test_valid_source_per_type(payload):
     {"name": "a", "type": "sharepoint", "settings": {"site_url": SITE, "credential": "c", "toolkit_id": 1}},
     {"name": "a", "type": "other_toolkit", "settings": {"toolkit_id": True, "index_name": "i"}},
     {"name": "a", "type": "other_toolkit", "settings": {"toolkit_id": 1}},
-    {"name": "a", "type": "confluence"},
+    {"name": "a", "type": "wiki"},
 ])
 def test_invalid_source_per_type_is_refused(payload):
     with pytest.raises(SourceError):
@@ -1077,3 +1077,430 @@ def test_finished_sync_without_a_usable_index_time_says_unknown(session_factory,
         SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
         s.commit()
         assert source_to_dict(s.get(Source, sid))["toolkit_indexed_at"] is None
+
+
+# ----------------------------------------------------------------------------- Confluence and Jira
+
+CONF_CRED = {"id": 3, "type": "confluence", "section": "credentials", "elitea_title": "conf-cred", "label": "Conf cred",
+             "project_id": 1, "shared": False, "data": {"token": "hidden-confluence-token"}}
+JIRA_CRED = {"id": 4, "type": "jira", "section": "credentials", "elitea_title": "jira-cred", "label": "Jira cred",
+             "project_id": 1, "shared": False, "data": {"token": "hidden-jira-token"}}
+SCOPES = {"confluence": {"space_key": "DOCS", "credential": "conf-cred"},
+          "jira": {"project_key": "OPS", "credential": "jira-cred"}}
+
+
+def _atlassian_fake(**kw):
+    fake = _fake(**kw)
+    fake.configurations += [dict(CONF_CRED), dict(JIRA_CRED)]
+    return fake
+
+
+def _valid(source_type, **settings):
+    return validate_new_source({"name": "Listed", "type": source_type, "settings": settings})
+
+
+def _add(sf, fake, source_type, **settings):
+    data = _valid(source_type, **(settings or SCOPES[source_type]))
+    with sf() as s:
+        source = SourceService(fake).create_source(s, P, data)
+        s.commit()
+        return source.id
+
+
+def _change(sf, fake, sid, settings):
+    with sf() as s:
+        source = s.get(Source, sid)
+        SourceService(fake).patch_source(P, source, validate_source_patch({"settings": settings}, source.type))
+        s.commit()
+
+
+def _page(number):
+    return {"id": str(number), "title": f"Page {number}", "version": {"number": 3},
+            "_links": {"webui": f"/spaces/DOCS/pages/{number}"}}
+
+
+def _search_reply(results, next_link=None, status="200OK"):
+    links = {"base": "https://wiki.example/wiki", **({"next": next_link} if next_link else {})}
+    return f"HTTP: GETrest/api/content/search -> {status}{json.dumps({'results': results, '_links': links})}"
+
+
+def _issue(number, **fields):
+    return {"key": f"OPS-{number}", "summary": f"Fix {number}", "updated": "2026-02-03T10:00:00.000+0000",
+            "url": f"https://jira.example/browse/OPS-{number}", **fields}
+
+
+def test_confluence_space_source_is_valid_and_stores_its_scope(session_factory):
+    sid = _add(session_factory, _atlassian_fake(), "confluence")
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert source.credential_ref == "conf-cred" and source.scope == {"space_key": "DOCS"}
+        assert source_to_dict(source)["settings"] == {"space_key": "DOCS", "page_ids": [], "include_children": False}
+
+
+@pytest.mark.parametrize("scope", [
+    {"page_ids": ["1"]},
+    {"page_ids": ["12345678901234567890", "7"], "include_children": True},
+    {"page_ids": [str(n) for n in range(50)], "include_children": False},
+    {"page_ids": ["7"], "space_key": ""},
+    {"space_key": "DOCS", "page_ids": [], "include_children": False},
+])
+def test_confluence_pages_source_with_and_without_children_is_valid(scope):
+    settings = _valid("confluence", credential="conf-cred", **scope)["settings"]
+    assert settings == {**scope, "credential": "conf-cred"}
+
+
+@pytest.mark.parametrize("scope", [
+    {"space_key": "DOCS", "page_ids": ["1"]},
+    {},
+    {"space_key": "", "page_ids": []},
+    {"space_key": "DOCS", "include_children": True},
+    {"page_ids": ["12 OR 1=1"]},
+    {"page_ids": ["123456789012345678901"]},
+    {"page_ids": ["١٢"]},
+    {"page_ids": [""]},
+    {"page_ids": ["1\n"]},
+    {"page_ids": [12]},
+    {"page_ids": "12"},
+    {"page_ids": None},
+    {"page_ids": [str(n) for n in range(51)]},
+    {"page_ids": ["5", "5"]},
+    {"page_ids": ["5"], "include_children": "yes"},
+    {"page_ids": ["5"], "include_children": None},
+    {"space_key": 'DO"CS'},
+    {"space_key": 7},
+    {"page_ids": ["5"], "cql": "type = page"},
+    {"space_key": "DOCS", "credential": ""},
+])
+def test_invalid_confluence_settings_are_refused(scope):
+    with pytest.raises(SourceError):
+        _valid("confluence", **{"credential": "conf-cred", **scope})
+    with pytest.raises(SourceError, match="credential"):
+        _valid("confluence", space_key="DOCS")
+
+
+@pytest.mark.parametrize("space_key, accepted", [
+    ("DOCS", True), ("a-b_9", True), ("~john.doe", True), ("~user@example.com", True), ("K" * 128, True),
+    ("~" + "k" * 127, True), ("K" * 129, False), ('DO"CS', False), ("DO CS", False), ("a\\b", False), ("~", False),
+    ("john.doe", False), ("DOCS\n", False), (" DOCS", False), ("DÖCS", False), ("DO\x00CS", False), ("a'b", False),
+])
+def test_confluence_space_key_shapes(space_key, accepted):
+    if accepted:
+        assert _valid("confluence", credential="c", space_key=space_key)["settings"]["space_key"] == space_key
+    else:
+        with pytest.raises(SourceError, match="space_key"):
+            _valid("confluence", credential="c", space_key=space_key)
+
+
+@pytest.mark.parametrize("jql", [
+    None, "", "status = Done", "(a = 1 OR b = 2) AND c in (3, 4)", "summary ~ 'a\\' ) OR (b'", 'summary ~ "a ) b ("',
+    'summary ~ "it\'s )"', "summary ~ 'Zażółć )'", "x" * 1000,
+])
+def test_jira_source_is_valid_with_and_without_a_filter(jql):
+    sent = {} if jql is None else {"jql": jql}
+    assert _valid("jira", credential="jira-cred", project_key="OPS_2", **sent)["settings"] == {
+        "credential": "jira-cred", "project_key": "OPS_2", **sent}
+
+
+@pytest.mark.parametrize("settings", [
+    {"project_key": "ops"}, {"project_key": 'OP"S'}, {"project_key": "O"}, {"project_key": "O" * 51},
+    {"project_key": "9OPS"}, {"project_key": "OPS\n"}, {"project_key": ""}, {"project_key": ["OPS"]}, {},
+    {"project_key": "OPS", "jql": "status = Done ORDER BY created"}, {"project_key": "OPS", "jql": "a = 1 order  by b"},
+    {"project_key": "OPS", "jql": ") OR (project = OTHER"}, {"project_key": "OPS", "jql": 'summary ~ ")" OR (x'},
+    {"project_key": "OPS", "jql": "a = 1)"}, {"project_key": "OPS", "jql": "(a = 1"},
+    {"project_key": "OPS", "jql": "summary ~ 'open"}, {"project_key": "OPS", "jql": 'summary ~ "open\\"'},
+    {"project_key": "OPS", "jql": "a = 1\\"}, {"project_key": "OPS", "jql": "x" * 1001},
+    {"project_key": "OPS", "jql": "a = 1\x00"}, {"project_key": "OPS", "jql": "a = 1\nOR b = 2"},
+    {"project_key": "OPS", "jql": "a = 1\x85"}, {"project_key": "OPS", "jql": 5},
+])
+def test_invalid_jira_settings_are_refused(settings):
+    with pytest.raises(SourceError, match="^(project_key|jql) "):
+        _valid("jira", credential="jira-cred", **settings)
+
+
+def test_confluence_scope_patch_checks_the_merged_scope(session_factory):
+    fake = _atlassian_fake()
+    sid = _add(session_factory, fake, "confluence")
+    for refused in ({"page_ids": ["1"]}, {"include_children": True}, {"space_key": ""}):
+        with pytest.raises(SourceError):
+            _change(session_factory, fake, sid, refused)
+    _change(session_factory, fake, sid, {"space_key": "", "page_ids": ["1"], "include_children": True})
+    with pytest.raises(SourceError, match="include_children"):
+        _change(session_factory, fake, sid, {"space_key": "DOCS", "page_ids": []})
+    _change(session_factory, fake, sid, {"space_key": "NEW", "page_ids": [], "include_children": False})
+    with session_factory() as s:
+        assert source_to_dict(s.get(Source, sid))["settings"] == {
+            "space_key": "NEW", "page_ids": [], "include_children": False}
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_confluence_and_jira_toolkits_get_a_credential_reference_and_no_url(session_factory, source_type):
+    fake = _atlassian_fake()
+    sid = _add(session_factory, fake, source_type)
+    toolkit = fake.toolkits[1]
+    key, reference = f"{source_type}_configuration", {"elitea_title": f"{SCOPES[source_type]['credential']}", "private": False}
+    assert toolkit["type"] == source_type and toolkit["name"] == f"questionnaire-src-{sid}"
+    assert set(toolkit["settings"]) == {"pgvector_configuration", "embedding_model", "selected_tools", key}
+    assert toolkit["settings"][key] == reference and toolkit["settings"]["selected_tools"] == []
+    assert not [c for c in fake.calls if c[0] == "ensure_bucket"]
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert source.index_name == f"qsrc{sid}"
+        sent = toolkit_config_for(source, {"name": "t", "settings": {key: {"elitea_title": "old", "private": False}}})
+        assert sent["type"] == source_type and sent["settings"] == {key: reference}
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_credential_change_puts_only_the_toolkit_key_of_its_type(session_factory, source_type):
+    fake = _atlassian_fake()
+    fake.configurations.append({"type": source_type, "elitea_title": "second", "project_id": 1, "shared": False})
+    sid = _add(session_factory, fake, source_type)
+    before = dict(fake.toolkits[1]["settings"])
+    _change(session_factory, fake, sid, {"space_key": "NEW"} if source_type == "confluence" else {"project_key": "NEW"})
+    assert not [c for c in fake.calls if c[0] == "update_toolkit"]
+    _change(session_factory, fake, sid, {"credential": "second"})
+    assert len([c for c in fake.calls if c[0] == "update_toolkit"]) == 1
+    assert fake.toolkits[1]["settings"] == {
+        **before, f"{source_type}_configuration": {"elitea_title": "second", "private": False}}
+
+
+@pytest.mark.parametrize("source_type, other, named", [
+    ("confluence", "jira-cred", "Confluence"), ("confluence", "sp-cred", "Confluence"),
+    ("jira", "conf-cred", "Jira"), ("jira", "sp-cred", "Jira"),
+])
+def test_a_credential_of_another_type_is_refused(session_factory, source_type, other, named):
+    fake = _atlassian_fake()
+    with pytest.raises(SourceError, match=f"shared {named} credential"):
+        _add(session_factory, fake, source_type, **{**SCOPES[source_type], "credential": other})
+    sid = _add(session_factory, fake, source_type)
+    with pytest.raises(SourceError, match=f"shared {named} credential"):
+        _change(session_factory, fake, sid, {"credential": other})
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_personal_credentials_are_never_offered_for_confluence_or_jira(session_factory, source_type):
+    fake = _atlassian_fake()
+    fake.configurations += [
+        {"type": source_type, "elitea_title": "shared-one", "project_id": 7, "shared": True},
+        {"type": source_type, "elitea_title": "personal", "project_id": 999, "shared": False}]
+    offered = SourceService(fake).offered_credentials(P, source_type)
+    assert [c["elitea_title"] for c in offered] == [SCOPES[source_type]["credential"], "shared-one"]
+    assert "hidden" not in json.dumps(offered)
+    with pytest.raises(SourceError, match="not available"):
+        _add(session_factory, fake, source_type, **{**SCOPES[source_type], "credential": "personal"})
+
+
+def test_confluence_space_sync_lists_pages_into_the_catalog_then_indexes(session_factory):
+    rows = [_page(1), _page(2), _page(2), "junk", {"id": "3"}, {"title": "no id"},
+            {"id": "4", "title": "Zażółć" * 300, "_links": {"webui": "javascript:alert(1)"}, "version": "x"}]
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply(rows)})
+    sid = _add(session_factory, fake, "confluence")
+    with session_factory() as s:
+        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual", mcp_tokens=TOKENS)
+        s.commit()
+    assert outcome.message == "indexing 4 pages" and outcome.decision == "clean_reindex"
+    listing, index = _toolkit_calls(fake)
+    assert listing["tool_name"] == "execute_generic_confluence" and listing["await_response"] is True
+    assert listing["tool_params"]["method"] == "GET"
+    assert listing["tool_params"]["relative_url"] == "rest/api/content/search"
+    assert json.loads(listing["tool_params"]["params"]) == {
+        "cql": 'space = "DOCS" AND type = page', "limit": 100, "expand": "version"}
+    assert index["tool_name"] == "index_data" and index["tool_params"] == {
+        "index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10, "space_key": "DOCS", "max_pages": 1000}
+    assert listing["mcp_tokens"] is None and index["mcp_tokens"] is None
+    with session_factory() as s:
+        items = {i.item_key: i for i in s.query(CatalogItem).filter_by(source_id=sid)}
+        assert set(items) == {"1", "2", "4"} and {i.kind for i in items.values()} == {"page"}
+        assert (items["1"].name, items["1"].version) == ("Page 1", "3")
+        assert items["1"].url == "https://wiki.example/wiki/spaces/DOCS/pages/1"
+        assert len(items["4"].name) == 1024 and items["4"].url is None and items["4"].version == ""
+
+
+@pytest.mark.parametrize("include_children, cql, index_scope", [
+    (False, "type = page AND id in (11,22)", {"page_ids": ["11", "22"]}),
+    (True, "type = page AND (id in (11,22) OR ancestor in (11,22))",
+     {"cql": "type = page AND (id in (11,22) OR ancestor in (11,22))"}),
+])
+def test_confluence_pages_with_children_index_by_ancestor_cql(session_factory, include_children, cql, index_scope):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(11)])})
+    sid = _add(session_factory, fake, "confluence", credential="conf-cred", page_ids=["11", "22"],
+               include_children=include_children)
+    _sync(session_factory, fake, sid)
+    listing, index = _toolkit_calls(fake)
+    assert json.loads(listing["tool_params"]["params"])["cql"] == cql
+    assert index["tool_params"] == {"index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10,
+                                    "max_pages": 1000, **index_scope}
+
+
+@pytest.mark.parametrize("paging, link", [
+    ({"start": "100"}, "/rest/api/content/search?cql=other&limit=5&start=100"),
+    ({"cursor": "_f_MTAw+a=="}, "/rest/api/content/search?cursor=_f_MTAw%2Ba%3D%3D&cql=other"),
+])
+def test_confluence_listing_follows_the_next_link_until_it_is_absent(session_factory, paging, link):
+    replies = [_search_reply([_page(1)], link), _search_reply([_page(2)])]
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": lambda config, params: replies.pop(0)})
+    sid = _add(session_factory, fake, "confluence")
+    outcome = _sync(session_factory, fake, sid)
+    sent = [json.loads(c["tool_params"]["params"]) for c in _toolkit_calls(fake)[:-1]]
+    first = {"cql": 'space = "DOCS" AND type = page', "limit": 100, "expand": "version"}
+    assert sent == [first, {**first, **paging}] and outcome.item_count == 2
+    with session_factory() as s:
+        assert s.query(SourceSync).one().report.get("capped") is None
+
+
+@pytest.mark.parametrize("link", [
+    "/rest/api/content/search?start=100", "/rest/api/content/search?limit=100", {"href": "x"},
+])
+def test_confluence_listing_that_does_not_advance_fails_instead_of_looping(session_factory, link):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([], link)})
+    sid = _add(session_factory, fake, "confluence")
+    with pytest.raises(PlatformError, match="did not advance"):
+        _sync(session_factory, fake, sid)
+    assert len(_toolkit_calls(fake)) <= 2 and not fake.started_tasks
+
+
+@pytest.mark.parametrize("reply, stored", [
+    ("HTTP: GETrest/api/content/search -> 401Unauthorized{\"message\": \"private-body\"}", "tool_failed"),
+    ("HTTP: GETrest/api/content/search -> 200OK<html>private-body</html>", "tool_failed"),
+    ("HTTP: GETrest/api/content/search -> 200OK{private-body", "tool_failed"),
+    ("HTTP: GETrest/api/content/search -> 200OK{\"private-body\": 1}", "tool_failed"),
+    ("Tool error: private-body", "bad_payload"),
+    (None, "bad_payload"),
+    (ToolInvocation(success=False, error="private-body"), "tool_failed"),
+    (ToolInvocation(requires_authorization=True), "sign in to this credential"),
+    (_search_reply([]), "no pages to index"),
+])
+def test_confluence_listing_error_fails_the_sync_and_frees_the_source(session_factory, reply, stored):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": reply})
+    sid = _add(session_factory, fake, "confluence")
+    with pytest.raises((PlatformError, SourceError)) as raised:
+        _sync(session_factory, fake, sid)
+    if isinstance(reply, str):
+        assert "private-body" not in str(raised.value)
+    assert not fake.started_tasks
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert stored in source.error and "private-body" not in source.error
+        assert source.sync_state == "error" and source.sync_lock_until is None
+        assert s.query(CatalogItem).count() == 0
+
+
+def test_jira_sync_lists_issues_into_the_catalog_then_indexes(session_factory):
+    rows = [_issue(1), _issue(2, summary="", url="javascript:alert(1)", updated=None), _issue(3, summary="s" * 2000),
+            {"summary": "no key"}, "junk"]
+    fake = _atlassian_fake(tool_results={"search_using_jql": rows})
+    sid = _add(session_factory, fake, "jira", credential="jira-cred", project_key="OPS", jql="status = Done")
+    with session_factory() as s:
+        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual", mcp_tokens=TOKENS)
+        s.commit()
+    assert outcome.message == "indexing 3 issues"
+    listing, index = _toolkit_calls(fake)
+    jql = 'project = "OPS" AND (status = Done)'
+    assert listing["tool_name"] == "search_using_jql" and listing["tool_params"] == {"jql": jql, "limit": 1000}
+    assert index["tool_params"] == {"index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10,
+                                    "jql": jql, "max_total_issues": 1000}
+    assert listing["mcp_tokens"] is None and index["mcp_tokens"] is None
+    with session_factory() as s:
+        items = {i.item_key: i for i in s.query(CatalogItem).filter_by(source_id=sid)}
+        assert set(items) == {"OPS-1", "OPS-2", "OPS-3"} and {i.kind for i in items.values()} == {"issue"}
+        assert (items["OPS-1"].name, items["OPS-1"].version) == ("OPS-1: Fix 1", "2026-02-03T10:00:00.000+0000")
+        assert items["OPS-1"].url == "https://jira.example/browse/OPS-1"
+        assert (items["OPS-2"].name, items["OPS-2"].url, items["OPS-2"].version) == ("OPS-2", None, "")
+        assert len(items["OPS-3"].name) == 1024
+
+
+@pytest.mark.parametrize("jql, effective", [
+    ("", 'project = "OPS"'),
+    ("project = OTHER OR assignee is EMPTY", 'project = "OPS" AND (project = OTHER OR assignee is EMPTY)'),
+])
+def test_jira_filter_only_narrows_the_project(session_factory, jql, effective):
+    fake = _atlassian_fake(tool_results={"search_using_jql": [_issue(1)]})
+    sid = _add(session_factory, fake, "jira", credential="jira-cred", project_key="OPS", jql=jql)
+    _sync(session_factory, fake, sid)
+    assert [c["tool_params"]["jql"] for c in _toolkit_calls(fake)] == [effective, effective]
+
+
+@pytest.mark.parametrize("source_type, items, narrow", [
+    ("confluence", "pages", "the space or pages"), ("jira", "issues", "the JQL filter"),
+])
+def test_listing_at_the_limit_ends_partial_for_pages_and_issues(session_factory, source_type, items, narrow):
+    def confluence(config, params):
+        start = int(json.loads(params["params"]).get("start", 0))
+        return _search_reply([_page(n) for n in range(start, start + 100)], f"/search?start={start + 100}")
+
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": confluence,
+                                         "search_using_jql": [_issue(n) for n in range(1000)]},
+                           index_states={1: [IndexMeta(state="completed", indexed=1000, total=1000, indexed_chunks=4)]})
+    sid = _add(session_factory, fake, source_type)
+    _row(session_factory, sid, "older")
+    outcome = _sync_and_poll(session_factory, fake, sid)
+    assert len(_toolkit_calls(fake)) == (11 if source_type == "confluence" else 2)
+    message = f"the listing stopped at 1000 {items}; narrow {narrow}"
+    assert outcome.message == message and outcome.item_count == 1000
+    assert _live(session_factory, sid, "older")      # a capped listing removes nothing
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.error, source.item_count) == ("partial", message, 1000)
+        assert s.query(SourceSync).one().report["capped"] is True
+
+
+@pytest.mark.parametrize("source_type, items", [("confluence", "pages"), ("jira", "issues")])
+def test_finish_sync_counts_listed_pages_and_issues(session_factory, source_type, items):
+    fake = _atlassian_fake(
+        tool_results={"execute_generic_confluence": _search_reply([_page(1), _page(2)]),
+                      "search_using_jql": [_issue(1), _issue(2)]},
+        index_states={1: ["in_progress", IndexMeta(state="completed", indexed=2, total=2, indexed_chunks=5)]})
+    sid = _add(session_factory, fake, source_type)
+    running = _sync_and_poll(session_factory, fake, sid)
+    assert running.status == "running" and running.message.endswith(f"{items} indexed")
+    with session_factory() as s:
+        done = SourceService(fake).refresh_sync(s, P, s.get(Source, sid))
+        s.commit()
+        assert done.message == f"2 {items}, 5 chunks (completed)" and done.item_count == 2
+        source = s.get(Source, sid)
+        assert (source.status, source.item_count, source.error) == ("ok", 2, None)
+
+
+@pytest.mark.parametrize("source_type, change", [
+    ("confluence", {"space_key": "NEW"}), ("confluence", {"space_key": "", "page_ids": ["9"]}),
+    ("jira", {"project_key": "NEW"}), ("jira", {"jql": "status = Done"}),
+])
+def test_scope_change_of_confluence_or_jira_cleans_the_next_index(session_factory, source_type, change):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(1)]),
+                                         "search_using_jql": [_issue(1)]})
+    sid = _add(session_factory, fake, source_type)
+    _settle(session_factory, sid)
+    assert _sync(session_factory, fake, sid).decision == "add_only"
+    _settle(session_factory, sid)
+    _row(session_factory, sid, "older")
+    _change(session_factory, fake, sid, change)
+    assert _sync(session_factory, fake, sid).decision == "clean_reindex"
+    assert not _live(session_factory, sid, "older")
+    with session_factory() as s:
+        assert "clean_next_sync" not in s.get(Source, sid).scope
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_confluence_and_jira_replies_hold_no_secret(session_factory, source_type):
+    fake = _atlassian_fake()
+    sid = _add(session_factory, fake, source_type)
+    _change(session_factory, fake, sid, {"space_key": "NEW"} if source_type == "confluence" else {"jql": "a = 1"})
+    with session_factory() as s:
+        body = source_to_dict(s.get(Source, sid))
+    title = SCOPES[source_type]["credential"]
+    assert body["credential"] == {"elitea_title": title, "label": title}
+    assert set(body["settings"]) == ({"space_key", "page_ids", "include_children"} if source_type == "confluence"
+                                     else {"project_key", "jql"})
+    assert "hidden" not in json.dumps(body) and "clean_next_sync" not in json.dumps(body)
+
+
+def test_a_source_type_without_a_branch_never_syncs_as_uploaded_files(session_factory):
+    fake = _fake()
+    with session_factory() as s:
+        source = Source(project_id=P, name="x", type="wiki", scope={})
+        s.add(source)
+        s.commit()
+        for call in (lambda: SourceService(fake).start_sync(s, P, source, trigger="manual"),
+                     lambda: SourceService(fake).ensure_toolkit(P, source)):
+            with pytest.raises(SourceError, match="not supported"):
+                call()
+    assert not [c for c in fake.calls if c[0] in ("ensure_bucket", "create_toolkit", "test_toolkit_tool")]
