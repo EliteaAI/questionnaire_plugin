@@ -269,7 +269,10 @@ function ReviewRow({ row, readOnly, busy, selected, onSelect, onOpen }) {
 
 // The extracted questions of a run before they are confirmed. `version` changes when the rows must be read again.
 // `onBusy` gets true when a write starts and false when it ends, so the page can hold back what must come after it.
-export default function ReviewTable({ runId, readOnly, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused, onBusy }) {
+// `heldUntil` is a ref with the time, on the browser clock, when the lock of the last successful renewal runs out.
+export default function ReviewTable({
+  runId, readOnly, heldUntil, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused, onBusy,
+}) {
   const [query, setQuery] = useState(NO_QUERY)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState({ items: [], total: 0 })
@@ -341,9 +344,16 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
     setDialog(next)
   }
 
-  // A refused write keeps the dialog open. The rows are read again either way.
+  // A refused write keeps the dialog open. The rows are read again either way. The save of a dialog is not sent at
+  // all once the lock has run out: it only marks the dialog as outdated.
   // `section` is the part of the run routes in front of `path`.
   async function save(path, body, method = apiPost, section = 'review/') {
+    // Checked at the time of the save: after a sleep it can come before any renewal, or after a late answer to a
+    // renewal that was sent before the sleep.
+    if (dialog && Date.now() > heldUntil.current) {
+      setDialog({ ...dialog, stale: true })
+      return
+    }
     setBusy(true)
     onBusy(true)
     setError(null)

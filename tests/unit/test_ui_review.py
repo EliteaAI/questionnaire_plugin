@@ -1052,6 +1052,73 @@ out({ answered, next: button('Save').props.disabled })
     assert seen == {"answered": False, "next": True}
 
 
+# Each save goes right after a wake, so no timer has run since the last renewal.
+@pytest.mark.parametrize("opener, save", [
+    ("Edit question N1", "Save"), ("Split question N1", "Save"), ("Add a question after N1", "Save"),
+    ("Delete", "Confirm delete"), ("Merge", "Confirm merge"), ("Add contexts", "Save"), ("Group contexts", "Save"),
+    ("Contexts of question N1", "Save"),
+], ids=["edit", "split", "add", "delete", "merge", "add-contexts", "group-contexts", "question-contexts"])
+def test_no_dialog_sends_after_a_wake_until_the_lock_is_renewed_and_it_is_opened_again(bundle, opener, save):
+    seen = bundle(f"const [opener, save] = ['{opener}', '{save}']\n" + SLEEP + """
+const writes = () => calls.filter(c => c.method !== 'GET' && !/\\/(un)?lock$/.test(c.path)).length
+const attempt = async () => {
+  await click(opener)
+  if (field('review-text')) await change(field('review-text'), 'My wording')
+  else if (field('review-second')) await change(field('review-second'), 'My wording')
+  else if (checkbox('Cloud')) await change(checkbox('Cloud'), !checkbox('Cloud').props.checked)
+  await click(save)
+  return { writes: writes(), save: button(save)?.props.disabled ?? 'closed', text: textOf() }
+}
+await open()
+await change(checkbox('Select all questions on this page'), true)
+now += 3600000
+const woken = await attempt()
+await click('Cancel')
+const again = await attempt()
+await click('Cancel')
+await tick()
+const renewed = await attempt()
+out({ woken, again, renewed })
+""")
+    said = "The edit lock was lost while this dialog was open. Close it and open it again to save."
+    for refused in (seen["woken"], seen["again"]):
+        assert (refused["writes"], refused["save"]) == (0, True) and said in refused["text"]
+    assert (seen["renewed"]["writes"], seen["renewed"]["save"]) == (1, "closed")
+
+
+@pytest.mark.parametrize("slept, writes", [(0, 1), (120000, 1), (120001, 0)],
+                         ids=["at-once", "the-lifetime", "one-past"])
+def test_a_save_is_sent_only_while_the_last_renewal_is_within_the_lock_lifetime(bundle, slept, writes):
+    seen = bundle(f"const slept = {slept}\n" + SLEEP + """
+await open()
+await click('Edit question N1')
+await change(field('review-text'), 'My wording')
+now += slept
+const reads = lists().length
+await click('Save')
+out({ writes: sent('PATCH').length, typed: field('review-text')?.props.value ?? null, reread: lists().length > reads })
+""")
+    assert seen == {"writes": writes, "typed": None if writes else "My wording", "reread": bool(writes)}
+
+
+def test_a_save_after_a_renewal_that_slept_before_its_answer_sends_nothing(bundle):
+    seen = bundle(SLEEP + """
+await open()
+await click('Edit question N1')
+await change(field('review-text'), 'My wording')
+let answer
+world.lock = new Promise(resolve => { answer = resolve })
+await tick()
+now += 3600000
+answer(mine)
+await settle()
+await click('Save')
+out({ sent: sent('PATCH'), save: button('Save').props.disabled, typed: field('review-text').props.value, text: textOf() })
+""")
+    assert seen["sent"] == [] and seen["save"] is True and seen["typed"] == "My wording"
+    assert "The edit lock was lost while this dialog was open. Close it and open it again to save." in seen["text"]
+
+
 def test_a_renewal_long_after_a_refused_one_keeps_naming_the_holder_while_it_waits(bundle):
     seen = bundle(SLEEP + """
 await open()
