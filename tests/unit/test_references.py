@@ -66,6 +66,86 @@ def test_only_absolute_web_links_are_kept():
         assert _ref({"name": "a.pdf", "web_url": bad})["url"] is None
 
 
+PAGE_URL = "https://x.test/wiki/spaces/K/pages/123/Access+review"
+ISSUE_URL = "https://x.test/browse/K-1"
+
+
+def _page(**extra):
+    """Chunk metadata of a Confluence page as the search returns it."""
+    return {"title": "Access review", "id": "123", "source": PAGE_URL, "chunk_id": 1, **extra}
+
+
+def _issue(**extra):
+    """Chunk metadata of a Jira issue as the search returns it: ``source`` is the chunker's temporary file."""
+    return {"id": "10001", "issue_key": "K-1", "source": "/work/tmpab12.md", "type": "jira_issue", "chunk_id": 1,
+            "source_info": {"type": "jira", "location": "K-1", "url": ISSUE_URL, "id": "10001"}, **extra}
+
+
+def test_a_confluence_page_is_named_by_its_title_and_linked():
+    ref = _ref(_page())
+    assert (ref["name"], ref["url"]) == ("Access review", PAGE_URL)
+    server = "https://x.test/pages/viewpage.action?pageId=123"
+    ref = _ref(_page(source=server, title="  Zugriffsprüfung CI/CD  "))
+    assert (ref["name"], ref["url"]) == ("Zugriffsprüfung CI/CD", server)
+
+
+def test_a_page_without_a_usable_title_keeps_the_address_tail_as_its_name():
+    for title in (None, "", "   ", 7, ["Access review"]):
+        ref = _ref(_page(title=title))
+        assert (ref["name"], ref["url"]) == ("Access+review", PAGE_URL)
+
+
+def test_a_file_name_and_a_library_link_win_over_title_and_source():
+    for key in ("name", "file_name"):
+        ref = _ref(_page(**{key: "a/Handbook.pdf"}))
+        assert (ref["name"], ref["url"]) == ("Handbook.pdf", PAGE_URL)
+    assert _ref(_page(web_url="https://x.test/lib/a.pdf"))["url"] == "https://x.test/lib/a.pdf"
+
+
+def test_a_source_that_is_no_web_address_gives_no_link_and_no_title_name():
+    for source in ("javascript:alert(1)", "docs/a.md", "https://[x.test/a", "https://x.test/" + "a" * 3000):
+        ref = _ref(_page(source=source))
+        assert ref["url"] is None and ref["name"] == source.rsplit("/", 1)[-1]
+
+
+def test_a_jira_issue_is_named_by_its_key_and_linked():
+    ref = _ref(_issue())
+    assert (ref["name"], ref["url"]) == ("K-1", ISSUE_URL)
+    ref = _ref({"id": "10001", "issue_key": "K-1", "source": ISSUE_URL, "chunk_id": 1})
+    assert (ref["name"], ref["url"]) == ("K-1", ISSUE_URL)
+
+
+def test_a_jira_issue_without_a_usable_search_link_has_none():
+    for info in (None, "x", [ISSUE_URL], {}, {"url": None}, {"url": "javascript:alert(1)"}):
+        ref = _ref(_issue(source_info=info))
+        assert (ref["name"], ref["url"]) == ("K-1", None)
+
+
+def test_an_unusable_issue_key_keeps_the_old_name_and_gives_no_search_link():
+    for key in (None, "", "   ", 7, ["K-1"]):
+        ref = _ref(_issue(issue_key=key))
+        assert (ref["name"], ref["url"]) == ("tmpab12.md", None)
+
+
+def test_the_search_link_of_other_sources_is_not_used():
+    assert _ref({"name": "a.pdf", "source_info": {"url": "https://x.test/a.pdf"}})["url"] is None
+
+
+def test_dedupe_keeps_two_pages_with_one_title_apart():
+    hits = [(SearchHit("a", _page(), 0.9), "one"),
+            (SearchHit("b", _page(id="456", source="https://x.test/wiki/spaces/L/pages/456/Access+review"), 0.8), "one"),
+            (SearchHit("a", _page(), 0.7), "two")]
+    assert [e.text for e in dedupe_hits(hits)] == ["a", "b"]
+
+
+def test_dedupe_keeps_the_text_comments_and_attachments_of_one_issue_apart():
+    hits = [(SearchHit("issue", _issue(), 0.9), "one"),
+            (SearchHit("comment", _issue(id="20001", type="comment"), 0.8), "one"),
+            (SearchHit("file", _issue(id="attach_30001", type="attachment"), 0.7), "one"),
+            (SearchHit("issue", _issue(source="/work/tmpcd34.md"), 0.6), "two")]
+    assert [e.text for e in dedupe_hits(hits)] == ["issue", "comment", "file"]
+
+
 def test_library_field_values_are_bounded_text():
     ref = _ref({"name": "a.pdf", "owner": "o" * 500, "document_id": 12, "approver": {"x": 1}, "category": []})
     assert len(ref["owner"]) == MAX_DOCUMENT_FIELD_CHARS
