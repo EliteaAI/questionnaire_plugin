@@ -1,15 +1,16 @@
 #!/usr/bin/python3
 # coding=utf-8
 
-"""Plugin initialisation: settings, database, migrations, role resolver, request guard."""
+"""Plugin initialisation: settings, database, migrations, role resolver, user names, request guard."""
 
+import functools
 import time
 
 from pylon.core.tools import log, web
 
 from ..core.db.base import make_engine, make_session_factory
 from ..core.db.migrate import upgrade_head
-from ..core.platform.roles import CachingRoleResolver, RpcRoleResolver
+from ..core.platform.roles import CachingRoleResolver, RpcRoleResolver, display_name
 from ..core.settings import Settings, SettingsError
 from ..web.auth import install_guard
 
@@ -41,6 +42,7 @@ class Method:
         self.role_resolver = CachingRoleResolver(
             RpcRoleResolver(rpc_call), ttl_seconds=self.settings.roles_cache_seconds,
         )
+        self.user_name_of = functools.partial(display_name, rpc_call)
         install_guard(self.descriptor.app, self.settings, self.role_resolver)
         #
         self.shutdown_hooks = [self.engine.dispose]

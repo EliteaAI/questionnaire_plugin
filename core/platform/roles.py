@@ -1,20 +1,26 @@
-"""Project roles of a user, resolved through the platform.
+"""Project roles and the display name of a user, resolved through the platform.
 
 The provider never trusts a role sent by the client. Roles come from pylon_main's
 ``admin`` plugin over the Pylon RPC bus (``admin_get_user_roles``), which is the only
 place that knows project membership. The resolver is injected so the API uses the
-real bus and the tests use a static mapping.
+real bus and the tests use a static mapping. The display name comes from the
+``auth_core`` plugin over the same bus (``auth_get_user``) and grants nothing.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Protocol
 
+log = logging.getLogger(__name__)
+
 ADMIN_ROLES = frozenset({"admin", "super_admin"})
 EDITOR_ROLES = frozenset({*ADMIN_ROLES, "editor"})
+# The platform sets no limit on a name; the column that keeps the review lock holder's name does.
+MAX_NAME_CHARS = 255
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,26 @@ class RpcRoleResolver:
         if not roles:
             return EMPTY_ROLES
         return RoleSet.of(role["name"] for role in roles if isinstance(role, dict) and role.get("name"))
+
+
+def display_name(rpc_call, user_id: int) -> str | None:
+    """Name of ``user_id`` on the platform, at most ``MAX_NAME_CHARS``; ``None`` when there is none.
+
+    The name only tells one user who another one is, so a failed or timed-out lookup is
+    logged and gives ``None`` instead of failing the request. ``rpc_call`` is a proxy as
+    ``RpcRoleResolver`` takes; it must expose ``auth_get_user(user_id=...)`` returning the
+    user dict. The call can wait for the whole RPC timeout, so make it outside a database
+    transaction.
+    """
+    try:
+        user = rpc_call.auth_get_user(user_id=user_id)
+    except Exception:  # pylint: disable=W0703
+        log.warning("name lookup failed for user %s", user_id, exc_info=True)
+        return None
+    name = user.get("name") if isinstance(user, dict) else None
+    if not isinstance(name, str):
+        return None
+    return name.strip()[:MAX_NAME_CHARS] or None
 
 
 class StaticRoleResolver:

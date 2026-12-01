@@ -309,6 +309,14 @@ class Run(ProjectScoped, Timestamped, Base):
     error: Mapped[str | None] = mapped_column(Text)
     # Session material captured at start, Fernet-encrypted (PLAN.md §9.6); deleted on terminal state.
     worker_credential: Mapped[bytes | None] = mapped_column(LargeBinary)
+    # The one editor of the question review and the end of that lock. Separate from the worker lease,
+    # which is read to judge whether a worker holds the run.
+    review_editor_id: Mapped[int | None] = mapped_column(Integer)
+    review_editor_name: Mapped[str | None] = mapped_column(String(255))
+    review_lock_until: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # {question group: [context version id, ...]} chosen in the review. Assign a new dict to change it:
+    # a change inside the stored one is not saved.
+    review_group_contexts: Mapped[dict[str, Any]] = _json(nullable=False, default=dict)
 
     questions: Mapped[list["RunQuestion"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)
     events: Mapped[list["RunEvent"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)
@@ -332,6 +340,8 @@ class RunQuestion(ProjectScoped, Base):
     excluded_by_user: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     context_version_ids: Mapped[list[Any]] = _json(nullable=False, default=list)
     review_state: Mapped[str] = mapped_column(String(32), nullable=False, default="extracted")
+    # A note on the question itself: it exists before any answer, so it cannot live on the answer row.
+    note: Mapped[str | None] = mapped_column(Text)
 
     run: Mapped[Run] = relationship(back_populates="questions")
 

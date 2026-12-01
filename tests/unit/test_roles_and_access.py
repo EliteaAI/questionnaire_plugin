@@ -1,9 +1,15 @@
+import logging
+import queue
+import types
+
 import pytest
 
 from plugins.questionnaire_plugin.core.access import decide
+from plugins.questionnaire_plugin.core.platform import roles as platform_roles
 from plugins.questionnaire_plugin.core.platform.roles import (
     CachingRoleResolver, RoleSet, RpcRoleResolver, StaticRoleResolver,
 )
+from plugins.questionnaire_plugin.methods import init as methods_init
 
 
 def test_roleset_rules():
@@ -67,6 +73,78 @@ def test_cache_ttl_and_failure_not_cached():
     failing = CachingRoleResolver(Failing(), ttl_seconds=300)
     with pytest.raises(RuntimeError):
         failing.resolve(1, 1)
+
+
+class UserRpc:
+    """Answers ``auth_get_user`` only; an exception given as the answer is raised."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.asked = []
+
+    def auth_get_user(self, user_id=None, email=None, name=None):
+        self.asked.append((user_id, email, name))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def test_display_name_asks_by_user_id_and_returns_the_name():
+    rpc = UserRpc({"id": 7, "email": "ada@example.com", "name": "Ada Lovelace"})
+    assert platform_roles.display_name(rpc, 7) == "Ada Lovelace"
+    assert rpc.asked == [(7, None, None)]
+
+
+def test_display_name_keeps_non_ascii_letters_and_trims_the_ends():
+    rpc = UserRpc({"name": "  Zoë Åström 李雷 \n"})
+    assert platform_roles.display_name(rpc, 7) == "Zoë Åström 李雷"
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError("No such user found: id=7"),
+    queue.Empty(),
+    AttributeError("auth_get_user"),
+], ids=["unknown-user", "rpc-timeout", "no-such-rpc"])
+def test_display_name_is_none_and_logged_when_the_lookup_fails(error, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert platform_roles.display_name(UserRpc(error), 7) is None
+    assert "name lookup failed for user 7" in caplog.text
+
+
+@pytest.mark.parametrize("answer", [
+    None, [], "Ada", {}, {"name": None}, {"name": ""}, {"name": " \t "}, {"name": 42}, {"name": ["Ada"]},
+], ids=["no-answer", "list", "bare-text", "no-key", "null", "empty", "blank", "number", "list-name"])
+def test_display_name_is_none_when_the_answer_holds_no_name(answer):
+    assert platform_roles.display_name(UserRpc(answer), 7) is None
+
+
+@pytest.mark.parametrize("length,kept", [(254, 254), (255, 255), (256, 255), (2550, 255)])
+def test_display_name_is_cut_to_the_width_of_the_stored_name(length, kept):
+    # The platform column has no limit; the cut counts characters, not bytes.
+    assert platform_roles.display_name(UserRpc({"name": "é" * length}), 7) == "é" * kept
+
+
+def test_plugin_start_wires_the_name_lookup_through_the_timed_rpc_proxy(monkeypatch):
+    rpc = UserRpc({"name": "Ada Lovelace"})
+    timeouts = []
+
+    def timeout(seconds):
+        timeouts.append(seconds)
+        return rpc
+
+    monkeypatch.setattr(methods_init, "make_engine", lambda url: types.SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr(methods_init, "upgrade_head", lambda url: None)
+    monkeypatch.setattr(methods_init, "make_session_factory", lambda engine: None)
+    monkeypatch.setattr(methods_init, "install_guard", lambda app, settings, resolver: None)
+    module = types.SimpleNamespace(
+        descriptor=types.SimpleNamespace(
+            app=None, config={"database_url": "sqlite://", "ui_host_shared_secret": "a" * 16}),
+        context=types.SimpleNamespace(rpc_manager=types.SimpleNamespace(timeout=timeout)),
+    )
+    methods_init.Method.init_core(module)
+    assert module.user_name_of(7) == "Ada Lovelace"
+    assert rpc.asked == [(7, None, None)]
+    assert timeouts == [methods_init.RPC_TIMEOUT_SECONDS]
 
 
 @pytest.mark.parametrize("method,path,roles,allowed", [
