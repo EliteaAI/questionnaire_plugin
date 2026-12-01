@@ -130,6 +130,12 @@ def test_lock_view_is_empty_after_the_deadline(session_factory):
             "editor_id": None, "editor_name": None, "until": None, "mine": False}
 
 
+@pytest.mark.parametrize("until", [None, NOW - dt.timedelta(seconds=1)], ids=["no-deadline", "past-deadline"])
+def test_lock_view_hides_a_left_over_holder_when_the_lock_is_not_live(until):
+    run = Run(review_editor_id=7, review_editor_name="Ann", review_lock_until=until)
+    assert review.lock_view(run, 7, NOW) == {"editor_id": None, "editor_name": None, "until": None, "mine": False}
+
+
 def test_release_drops_only_the_callers_lock(session_factory):
     with session_factory() as session:
         run = make_run(session)
@@ -590,6 +596,41 @@ def test_merge_without_other_numbers_adds_no_note_line(session_factory):
         a = make_row(session, run, 1, number="1")
         b = make_row(session, run, 2, number=None)
         assert review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]}).note is None
+
+
+def test_merge_keeps_the_notes_of_all_rows_in_ordinal_order(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        c = make_row(session, run, 3, number="1.3", note="Prüfung der Größe")
+        a = make_row(session, run, 1, number="1.1", note="First note")
+        b = make_row(session, run, 2, number="1.2", note="Second note")
+        merged = review.merge_questions(session, PROJECT, run, {"ids": [c.id, b.id, a.id]})
+        assert merged.note == "First note\nSecond note\nPrüfung der Größe\nMerged numbers: 1.2, 1.3"
+
+
+@pytest.mark.parametrize("empty", [None, "", "  \n "], ids=["none", "empty", "blank"])
+def test_merge_skips_empty_notes(session_factory, empty):
+    with session_factory() as session:
+        run = make_run(session)
+        a = make_row(session, run, 1, number="1", note=empty)
+        b = make_row(session, run, 2, number="2", note="Kept")
+        c = make_row(session, run, 3, number="3", note=empty)
+        merged = review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id, c.id]})
+        assert merged.note == "Kept\nMerged numbers: 2, 3"
+
+
+def test_repeated_merge_keeps_the_earlier_merged_number(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        a = make_row(session, run, 1, number="1")
+        b = make_row(session, run, 2, number="2")
+        c = make_row(session, run, 3, number="3")
+        d = make_row(session, run, 4, number="4")
+        review.merge_questions(session, PROJECT, run, {"ids": [c.id, d.id]})
+        review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]})
+        merged = review.merge_questions(session, PROJECT, run, {"ids": [a.id, c.id]})
+        assert merged.note == "Merged numbers: 2\nMerged numbers: 4\nMerged numbers: 3"
+        assert [r.id for r in rows_of(session, run)] == [a.id]
 
 
 # ------------------------------------------------------------------ split

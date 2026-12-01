@@ -371,7 +371,8 @@ def _merge_refusal(rows: list[RunQuestion]) -> str | None:
 
 def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -> RunQuestion:
     """``{"ids"}`` (2 to 200): the first row in ordinal order takes the texts of all, joined by a blank line, and
-    keeps its number; the other numbers go to its note and the other rows are deleted."""
+    keeps its number. Its note keeps the old notes of all rows in ordinal order, then a line with the other numbers,
+    so a repeated merge keeps the numbers of the earlier one; the other rows are deleted."""
     ids = _ids(_body(payload, {"ids"})["ids"], minimum=2)
     rows = _rows(session, project_id, run, ids)
     refusal = _merge_refusal(rows)
@@ -385,7 +386,7 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
         raise ReviewRefused(400, f"the merged question would have more than {MAX_CONTEXTS_PER_LEVEL} contexts")
     first, others = rows[0], rows[1:]
     numbers = [r.client_number for r in others if r.client_number]
-    note_lines = [first.note] if first.note else []
+    note_lines = [r.note for r in rows if r.note and r.note.strip()]
     if numbers:
         note_lines.append("Merged numbers: " + ", ".join(numbers))
     _remove(session, project_id, run, [r.id for r in others])
