@@ -10,7 +10,13 @@ from ..db.models import Run, Source, SourceSync
 from ..db.scoped import scoped_get, scoped_query
 from ..runs import lifecycle
 from ..runs.leasing import fenced_update
-from ..sources.service import SourceError, SourceService
+from ..sources.service import (
+    SOURCE_TYPE_CONFLUENCE,
+    SOURCE_TYPE_JIRA,
+    SYNC_STATE_INDEXING,
+    SourceError,
+    SourceService,
+)
 from .stages import RunContext
 
 SYNC_POLL_SECONDS = 5.0
@@ -51,7 +57,11 @@ class SyncStage:
                     running = scoped_query(session, SourceSync, ctx.project_id, SourceSync.source_id == source.id,
                                            SourceSync.status.in_(("running", "finalising"))).first()
                     if running is None:
-                        if source.last_sync_at is not None and source.status in ("ok", "partial"):
+                        # A Confluence or Jira sync removes the index after its listing, so a source still marked as
+                        # indexing is not reused: start_sync refuses a live lock and takes over an expired one.
+                        listing = (source.type in (SOURCE_TYPE_CONFLUENCE, SOURCE_TYPE_JIRA)
+                                   and source.sync_state == SYNC_STATE_INDEXING)
+                        if source.last_sync_at is not None and source.status in ("ok", "partial") and not listing:
                             ctx.event(f"{name}: index is up to date, reusing it", sync_id=source.last_sync_report and source.last_sync_report.get("sync_id"))
                             snapshot[str(source_id)] = _entry(source, "up_to_date")
                             self._save(ctx, snapshot)

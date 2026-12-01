@@ -531,8 +531,9 @@ class SourceService:
 
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
         the ``index_data`` parameters of the same scope and the keys of the items that readers are
-        restricted on; ``call`` runs one toolkit tool with a reply. Those keys are marked removed and
-        committed at once.
+        restricted on; ``call`` runs one toolkit tool with a reply. Catalog rows with those keys are
+        marked removed and committed at once, with ``status`` ``new``, so a later failure ends in
+        ``error``.
 
         The listing can take minutes, so the source is claimed (and committed) first: a second
         sync, a PATCH or a run sees ``indexing`` at once. Every failure after the claim stores the
@@ -561,7 +562,9 @@ class SourceService:
                 for row in hidden:
                     row.removed_at = utcnow()
                 source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
-                # A restriction holds even when the rest of this sync fails, which rolls the session back.
+                # The index may still hold such an item, so ``new`` goes in the same commit: a run must not reuse it.
+                # Both hold even when the rest of this sync fails, which rolls the session back.
+                source.status = "new"
                 session.commit()
             target = source.index_name or index_name(source.id)
             if (source.type != SOURCE_TYPE_SHAREPOINT

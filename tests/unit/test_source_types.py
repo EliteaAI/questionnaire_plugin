@@ -19,6 +19,7 @@ from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.sources.service import (
+    INDEX_OK_STATUSES,
     SourceError,
     SourceService,
     SyncRunning,
@@ -572,6 +573,26 @@ def test_run_sync_stage_during_listing_claim_reuses_good_index_or_fails_readably
         with session_factory() as s:
             assert s.get(Run, run_id).sources_snapshot == {}
     assert not [c for c in fake.calls if c[0] in ("test_toolkit_tool", "index_meta")]
+
+
+@pytest.mark.parametrize("lock_minutes, reason, listed", [
+    (10, "a sync is already running for this source", 0),
+    # a dead listing leaves an expired lock: the run takes it over and lists again
+    (-1, "to index", 1),
+], ids=["live-lock-is-refused", "expired-lock-is-synced-again"])
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_run_sync_stage_does_not_reuse_a_confluence_or_jira_index_marked_as_listing(
+        session_factory, source_type, lock_minutes, reason, listed):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([]), "search_using_jql": []})
+    sid = _add(session_factory, fake, source_type)
+    _settle(session_factory, sid, sync_state="indexing",
+            sync_lock_until=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=lock_minutes))
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    with pytest.raises(SyncFailed, match=reason):
+        execute()
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot == {}
+    assert len(_toolkit_calls(fake)) == listed
 
 
 # ---------------------------------------------------------------- category column, file types, clean marker
@@ -1467,23 +1488,27 @@ def _refuse_index_start(fake):
     fake.test_toolkit_tool = refusing
 
 
-@pytest.mark.parametrize("second, refused, raises, live", [
+@pytest.mark.parametrize("second, failing, raises, live", [
     # the whole listing is restricted
-    ([_page(1, user=["u1"]), _page(2, ancestors=[_parent(user=["u1"])])], False, SourceError, set()),
+    ([_page(1, user=["u1"]), _page(2, ancestors=[_parent(user=["u1"])])], None, SourceError, set()),
     # the listing stops at its limit, no longer reaches page 1 and finds no index: only the restricted page goes
-    ([_page(2, group=["staff"])] + [_page(n) for n in range(100, 1099)], False, None, {"1"}),
+    ([_page(2, group=["staff"])] + [_page(n) for n in range(100, 1099)], None, None, {"1"}),
     # a later step fails: the restriction still holds
-    ([_page(1), _page(2, user=["u1"])], True, PlatformError, {"1"}),
-], ids=["all-restricted", "capped", "index-refused"])
+    ([_page(1), _page(2, user=["u1"])], "index_data", PlatformError, {"1"}),
+    # the index state cannot be read, so the old index may still hold the page
+    ([_page(1), _page(2, user=["u1"])], "index_meta", PlatformError, {"1"}),
+], ids=["all-restricted", "capped", "index-refused", "index-state-unread"])
 def test_a_newly_restricted_confluence_page_leaves_the_items_whatever_happens_next(
-        session_factory, second, refused, raises, live):
+        session_factory, second, failing, raises, live):
     replies = [_search_reply([_page(1), _page(2)]), _search_reply(second)]
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": lambda config, params: replies.pop(0)})
     sid = _add(session_factory, fake, "confluence")
     _sync(session_factory, fake, sid)
     _settle(session_factory, sid)
-    if refused:
+    if failing == "index_data":
         _refuse_index_start(fake)
+    elif failing == "index_meta":
+        fake.fail_with, fake.fail_on = PlatformError("down", kind="tool_failed"), {"index_meta"}
     if raises:
         with pytest.raises(raises):
             _sync(session_factory, fake, sid)
@@ -1493,7 +1518,10 @@ def test_a_newly_restricted_confluence_page_leaves_the_items_whatever_happens_ne
     assert {key for key in ("1", "2") if _live(session_factory, sid, key)} == live
     with session_factory() as s:
         if raises:
-            assert s.get(Source, sid).item_count == len(live)
+            source = s.get(Source, sid)
+            assert source.item_count == len(live)
+            # a run must sync this source again instead of reusing its index
+            assert source.status not in INDEX_OK_STATUSES and source.sync_lock_until is None
         else:
             assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().removed == 1
 
