@@ -526,7 +526,8 @@ class SourceService:
 
         A Confluence or Jira source that has an index removes it after the listing, so content that left
         the source stops being found; ``status`` is committed as ``new`` first. A listing that raises
-        keeps the index.
+        keeps the index. When the listing is capped or empty, the items it did not return are marked
+        removed and committed after the index removal.
 
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
         the ``index_data`` parameters of the same scope and the keys of the items that readers are
@@ -573,6 +574,16 @@ class SourceService:
                     project_id, toolkit_config=config, tool_name="remove_index", tool_params={"index_name": target},
                     await_response=True, mcp_tokens=mcp_tokens)
                 _check_invocation(removal, "remove_index refused")
+                if capped or not entries:
+                    # The index is gone, so no search finds an unlisted row. A capped catalog write keeps such rows
+                    # and an empty listing raises before the write: they go here, committed against a later failure.
+                    unlisted = CatalogItem.item_key.not_in([entry["key"] for entry in entries])
+                    gone = scoped_query(session, CatalogItem, project_id, *listed_rows, unlisted).all()
+                    for row in gone:
+                        row.removed_at = utcnow()
+                    hidden += gone
+                    source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
+                    session.commit()
             if not entries:
                 raise SourceError(EMPTY_MESSAGES[source.type])
             clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
@@ -582,9 +593,10 @@ class SourceService:
                               decision=decision, started_at=now, status="running", report={"files": len(entries)})
             session.add(sync)
             session.flush()
-            # A listing that hit the limit may be missing items, so rows it did not see are not removed. The
-            # limit counts the rows the tool returned: rows dropped as unusable still fill it. After a scope
-            # change the old rows belong to another scope, so they go even when the listing is capped.
+            # A listing that hit the limit may be missing items, so the catalog write removes no row it did not
+            # see (a removed index took those out above). The limit counts the rows the tool returned: rows
+            # dropped as unusable still fill it. After a scope change the old rows belong to another scope, so
+            # they go even when the listing is capped.
             self._write_catalog(session, project_id, source, sync, entries, capped=capped, scope_changed=clean_marked)
             sync.removed += len(hidden)
             invocation = self.platform.test_toolkit_tool(
@@ -668,7 +680,8 @@ class SourceService:
     def _list_jira(call: Callable,
                    scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any], set[str]]:
         jql = _effective_jql(scope)
-        rows = _listing_rows(call("search_using_jql", {"jql": jql, "limit": ATLASSIAN_LIMIT_ITEMS}))
+        # An error text in place of the rows must fail here: an empty listing costs the source its index.
+        rows = _listing_rows(call("search_using_jql", {"jql": jql, "limit": ATLASSIAN_LIMIT_ITEMS}), strict=True)
         return (_jira_entries(rows)[:ATLASSIAN_LIMIT_ITEMS], len(rows) >= ATLASSIAN_LIMIT_ITEMS,
                 {"jql": jql, "max_total_issues": ATLASSIAN_LIMIT_ITEMS}, set())
 
@@ -1096,13 +1109,19 @@ def _check_invocation(invocation: ToolInvocation, refusal: str) -> None:
         raise PlatformError(invocation.error or refusal, kind="tool_failed")
 
 
-def _listing_rows(result: Any) -> list[Any]:
-    """The rows of a listing result (a list, or JSON text of one), before any row is dropped."""
+def _listing_rows(result: Any, *, strict: bool = False) -> list[Any]:
+    """The rows of a listing result (a list, or JSON text of one), before any row is dropped.
+
+    ``strict`` raises for any other reply, so it is not read as an empty listing. Without it a dict may
+    hold the list under ``files`` or ``items``, and the rest counts as no rows.
+    """
     if isinstance(result, str):
         try:
             result = json.loads(result)
         except ValueError:
-            return []
+            result = None
+    if strict and not isinstance(result, list):
+        raise PlatformError("the listing reply is not a list of rows", kind="bad_payload")
     if isinstance(result, dict):
         result = result.get("files") or result.get("items") or []
     return result if isinstance(result, list) else []

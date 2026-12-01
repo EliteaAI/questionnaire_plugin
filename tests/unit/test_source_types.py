@@ -1655,6 +1655,110 @@ def test_a_failed_jira_resync_keeps_the_good_status_only_while_the_index_is_unto
         assert "private-body" not in (source.error or "")
 
 
+_NOT_ROW_LISTS = ["Tool error: private-body", "", "{private-body", "null", '{"errorMessages": ["private-body"]}',
+                  {"items": []}, {"errorMessages": ["private-body"]}, None, 7]
+_NOT_ROW_LIST_IDS = ["error-text", "empty-text", "broken-json", "json-null", "json-object", "wrapped-list",
+                     "error-object", "no-result", "number"]
+
+
+@pytest.mark.parametrize("reply", _NOT_ROW_LISTS, ids=_NOT_ROW_LIST_IDS)
+def test_a_jira_reply_that_is_not_a_row_list_fails_before_the_index_is_removed(session_factory, reply):
+    fake, sid = _synced_listed_source(session_factory, "jira")
+    _settle(session_factory, sid, item_count=1)
+    fake.tool_results["search_using_jql"] = reply
+    with pytest.raises(PlatformError) as raised:
+        _sync(session_factory, fake, sid)
+    assert raised.value.kind == "bad_payload" and "private-body" not in str(raised.value)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == ["search_using_jql"] and not fake.started_tasks[1:]
+    assert _live(session_factory, sid, "OPS-1")
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.item_count, source.sync_state, source.sync_lock_until) == ("ok", 1, "idle", None)
+
+
+def test_a_first_jira_sync_stores_why_an_unreadable_reply_failed(session_factory):
+    fake = _atlassian_fake(tool_results={"search_using_jql": "Tool error: private-body"})
+    sid = _add(session_factory, fake, "jira")
+    with pytest.raises(PlatformError):
+        _sync(session_factory, fake, sid)
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.error) == ("error", "the platform refused the sync (bad_payload)")
+
+
+def test_a_jira_listing_sent_as_json_text_is_read(session_factory):
+    fake = _atlassian_fake(tool_results={"search_using_jql": json.dumps([_issue(1), _issue(2)])})
+    sid = _add(session_factory, fake, "jira")
+    assert _sync(session_factory, fake, sid).item_count == 2
+
+
+@pytest.mark.parametrize("reply, count", [
+    ({"files": FILES}, 2), ({"items": FILES}, 2), ("Tool error", None), (None, None),
+])
+def test_a_sharepoint_listing_reads_a_wrapped_list_and_takes_other_replies_as_empty(session_factory, reply, count):
+    fake = _fake(tool_results={"get_files_list": reply})
+    sid = _sharepoint(session_factory, fake)
+    if count is None:
+        with pytest.raises(SourceError, match="no files to index"):
+            _sync(session_factory, fake, sid)
+    else:
+        assert _sync(session_factory, fake, sid).item_count == count
+
+
+def _live_keys(session_factory, sid):
+    with session_factory() as s:
+        return {i.item_key for i in s.query(CatalogItem).filter_by(source_id=sid) if i.removed_at is None}
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["index-started", "index-refused"])
+@pytest.mark.parametrize("source_type, kept", [("confluence", "1"), ("jira", "OPS-1")])
+def test_a_capped_resync_removes_the_unlisted_rows_with_the_index(session_factory, source_type, kept, refused):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _row(session_factory, sid, "older")
+    fake.tool_results.update(execute_generic_confluence=_search_reply([_page(n) for n in range(1, 1001)]),
+                             search_using_jql=[_issue(n) for n in range(1, 1001)])
+    if refused:
+        _refuse_index_start(fake)
+        with pytest.raises(PlatformError):
+            _sync(session_factory, fake, sid)
+        # the rows that are new in this listing are rolled back; the removal of the unlisted row is not
+        assert _live_keys(session_factory, sid) == {kept}
+    else:
+        assert _sync(session_factory, fake, sid).item_count == 1000
+        assert not _live(session_factory, sid, "older") and _live(session_factory, sid, kept)
+    with session_factory() as s:
+        if refused:
+            assert s.get(Source, sid).item_count == 1
+        else:
+            sync = s.query(SourceSync).order_by(SourceSync.id.desc()).first()
+            assert (sync.removed, sync.report["capped"]) == (1, True)
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_an_empty_resync_removes_every_row_with_the_index(session_factory, source_type):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _row(session_factory, sid, "older")
+    _settle(session_factory, sid, item_count=2)
+    fake.tool_results.update(execute_generic_confluence=_search_reply([]), search_using_jql=[])
+    with pytest.raises(SourceError, match="to index"):
+        _sync(session_factory, fake, sid)
+    assert _live_keys(session_factory, sid) == set()
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.item_count, source.status, source.sync_lock_until) == (0, "error", None)
+
+
+@pytest.mark.parametrize("listed", [0, 1000], ids=["empty", "capped"])
+def test_a_refused_index_removal_keeps_the_unlisted_rows(session_factory, listed):
+    fake, sid = _synced_listed_source(session_factory, "jira")
+    _row(session_factory, sid, "older")
+    fake.tool_results.update(search_using_jql=[_issue(n) for n in range(2, 2 + listed)],
+                             remove_index=ToolInvocation(success=False, error="private-body"))
+    with pytest.raises(PlatformError):
+        _sync(session_factory, fake, sid)
+    assert _live_keys(session_factory, sid) == {"OPS-1", "older"}
+
+
 @pytest.mark.parametrize("source_type, items, narrow", [
     ("confluence", "pages", "the space or pages"), ("jira", "issues", "the JQL filter"),
 ])
