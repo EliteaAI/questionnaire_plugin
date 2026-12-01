@@ -31,7 +31,7 @@ export function lockText(lock) {
   return `${lock.editor_name || `User ${lock.editor_id}`} is editing the questions. You can only read them.`
 }
 
-// The lock keeps a second editor out, so the page stays read only until its claim answers and also when the claim
-// fails. A write from a stale dialog, a second tab or an expired lock is refused by the server's revision check,
-// never by the age of the lock.
+// The lock keeps a second editor out, so the page stays read only until its claim answers and after a claim that
+// fails. A write built on an older read is refused by the server's revision check, so the browser never compares
+// the age of the lock.
 export const isReadOnly = (me, lock) => !(me?.can_edit && lock?.mine)

@@ -718,16 +718,26 @@ def test_question_contexts_of_a_draft_run_need_no_revision_and_leave_it_as_it_is
     assert revision_of(sf, rid) == 3 and stored_lock(sf, rid) == (None, None)
 
 
+@pytest.mark.parametrize("status", [lifecycle.CHECKING_CONFIG, lifecycle.ANSWERING, lifecycle.FINISHED,
+                                    lifecycle.CANCELLED])
 @pytest.mark.parametrize("revision", [None, 0, 3], ids=["missing", "stale", "current"])
 @pytest.mark.parametrize("name", REVISION_WRITES)
-def test_a_write_to_a_cancelled_run_answers_409_confirmed_whatever_revision_it_sends(env, name, revision):
+def test_a_write_to_a_confirmed_or_cancelled_run_answers_409_confirmed_whatever_revision_it_sends(
+        env, name, revision, status):
     c, sf, lookups = env
-    rid, ids = seed(sf, status=lifecycle.CANCELLED, review_revision=3)
+    rid, ids = seed(sf, status=status, review_revision=3)
     before = question_rows(sf, rid)
     refused = send_revision(c, write_call(name, rid, ids, context_id(c)), revision)
     assert refused.status_code == 409 and refused.get_json()["error"] == CONFIRMED, refused.get_json()
     assert question_rows(sf, rid) == before and revision_of(sf, rid) == 3 and stored_lock(sf, rid) == (None, None)
     assert lookups == []
+
+
+def test_unlock_of_a_cancelled_run_answers_204_and_leaves_the_revision(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, status=lifecycle.CANCELLED, review_revision=3)
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(EDITOR)).status_code == 204
+    assert revision_of(sf, rid) == 3
 
 
 @pytest.mark.parametrize("revision", [None, 0], ids=["missing", "stale"])
