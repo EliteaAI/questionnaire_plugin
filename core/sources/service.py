@@ -525,8 +525,8 @@ class SourceService:
         """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
 
         A Confluence or Jira source that has an index removes it after the listing, so content that left
-        the source stops being found; ``status`` is committed as ``new`` first. A failed listing keeps
-        the index.
+        the source stops being found; ``status`` is committed as ``new`` first. A listing that raises
+        keeps the index.
 
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
         the ``index_data`` parameters of the same scope and the keys of the items that readers are
