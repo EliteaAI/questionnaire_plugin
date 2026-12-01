@@ -71,8 +71,8 @@ function questionWrite(kind, row, values) {
   return Object.keys(body).length > 0 ? [`questions/${row.id}`, body, apiPatch] : null
 }
 
-// The refusal of the last save stays next to what the user typed.
-function ReviewDialog({ title, error, saveDisabled, onSave, onClose, children }) {
+// The refusal of the last write stays in the dialog, next to what the user typed or is about to confirm.
+function ReviewDialog({ title, error, saveLabel = 'Save', saveDisabled, onSave, onClose, children }) {
   return (
     <Dialog open onClose={onClose} fullWidth maxWidth="sm" aria-labelledby="review-dialog-title">
       <DialogTitle id="review-dialog-title">{title}</DialogTitle>
@@ -82,7 +82,7 @@ function ReviewDialog({ title, error, saveDisabled, onSave, onClose, children })
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
-        <Button variant="contained" disabled={saveDisabled} onClick={onSave}>Save</Button>
+        <Button variant="contained" disabled={saveDisabled} onClick={onSave}>{saveLabel}</Button>
       </DialogActions>
     </Dialog>
   )
@@ -341,7 +341,12 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
         <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
           <Typography variant="body2" aria-live="polite">{rows.length} selected</Typography>
           {BULK_ACTIONS.map(([path, label]) => (
-            <Button key={path} variant="outlined" size="small" disabled={busy || rows.length === 0} onClick={() => save(path, { ids })}>{label}</Button>
+            <Button
+              key={path} variant="outlined" size="small" disabled={busy || rows.length === 0}
+              onClick={() => (path === 'delete' ? openDialog({ kind: path, ids }) : save(path, { ids }))}
+            >
+              {label}
+            </Button>
           ))}
           <Button variant="outlined" size="small" disabled={busy || !mergeable} onClick={() => save('merge', { ids })}>Merge</Button>
           <Button variant="outlined" size="small" disabled={busy || rows.length === 0} onClick={() => openDialog({ kind: 'rowContexts', ids })}>Add contexts</Button>
@@ -397,7 +402,15 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
           </Box>
         </Paper>
       )}
-      {dialog && (dialog.kind in TITLES
+      {dialog?.kind === 'delete' ? (
+        // A delete cannot be undone, so it is sent only from here.
+        <ReviewDialog
+          title="Delete questions" error={error} saveLabel="Confirm delete" saveDisabled={frame.blocked}
+          onSave={() => save('delete', { ids: dialog.ids })} onClose={frame.onClose}
+        >
+          <Typography>{dialog.ids.length === 1 ? '1 question' : `${dialog.ids.length} questions`} will be deleted.</Typography>
+        </ReviewDialog>
+      ) : dialog && (dialog.kind in TITLES
         ? <QuestionDialog key={`${dialog.kind}:${dialog.row.id}`} kind={dialog.kind} row={dialog.row} {...frame} />
         : <ContextsDialog ids={dialog.ids} groups={groups} groupContexts={groupContexts} {...frame} />)}
     </Box>

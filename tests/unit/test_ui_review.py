@@ -138,7 +138,8 @@ const shims = {
   mui: mui.split(' ').map(name => `export const ${name} = '${name}'`).join('\\n'),
 }
 const names = { react: 'react', 'react/jsx-runtime': 'react', '@mui/material': 'mui' }
-const entry = [['RunPage', 'pages/RunPage'], ['NewRunPage', 'pages/NewRunPage'], ['StatusChip', 'components/StatusChip']]
+const entry = [['RunPage', 'pages/RunPage'], ['NewRunPage', 'pages/NewRunPage'], ['StatusChip', 'components/StatusChip'],
+  ['RunsPage', 'pages/RunsPage']]
   .map(([name, file]) => `export { default as ${name} } from '${src}/${file}.jsx'`)
   .concat("export * from 'react'", `export { calls, serve } from '${src}/lib/api.js'`).join('\\n')
 await bundler.build({
@@ -255,6 +256,52 @@ out({ locks: calls.filter(c => c.method === 'POST').length, text: textOf(), boxe
     assert "Question 1" in seen["text"] and "Question 2" in seen["text"]
 
 
+def test_a_viewer_reads_the_holder_the_rows_and_the_run_again_while_the_page_is_open(bundle):
+    seen = bundle("""
+await open({ can_edit: false })
+const periods = [...timers.values()].map(t => t.ms)
+const before = textOf()
+world.view = { editor_id: 2, editor_name: 'Ann', mine: false }
+world.rows = [row(1, { text_original: 'Changed by Ann' })]
+await tick()
+const during = textOf()
+world.refuse['GET /runs/7'] = { refused: 500, body: { error: 'boom' } }
+world.status = 'checking_config'
+await tick()
+const failed = textOf()
+delete world.refuse['GET /runs/7']
+await tick()
+out({ periods, before, during, failed, after: textOf(), left: [...timers.values()].map(t => t.ms),
+  posts: calls.filter(c => c.method === 'POST').length })
+""")
+    assert seen["periods"] == [45000] and "is editing" not in seen["before"]
+    assert "Ann is editing the questions" in seen["during"] and "Changed by Ann" in seen["during"]
+    assert "Changed by Ann" in seen["failed"]
+    assert "Changed by Ann" not in seen["after"] and "Ann is editing" not in seen["after"]
+    assert seen["left"] == [3000] and seen["posts"] == 0
+
+
+def test_a_viewer_who_leaves_the_review_stops_reading_it(bundle):
+    seen = bundle("""
+await open({ can_edit: false })
+const running = timers.size
+await unmount()
+out({ running, left: timers.size })
+""")
+    assert seen == {"running": 1, "left": 0}
+
+
+def test_an_editor_without_the_lock_sees_the_changes_of_the_holder(bundle):
+    seen = bundle("""
+world.lock = held
+await open()
+world.rows = [row(1, { text_original: 'Changed by Ann' })]
+await tick()
+out(textOf())
+""")
+    assert "Changed by Ann" in seen and "Ann is editing the questions" in seen
+
+
 def test_another_editors_lock_makes_the_page_read_only_until_a_renewal_gets_it(bundle):
     seen = bundle("""
 world.lock = held
@@ -363,6 +410,7 @@ await click('Next')
 world.total = left
 await change(checkbox('Select question N1'), true)
 await click('Delete')
+await click('Confirm delete')
 out({ last: lists().at(-1), count: lists().length })
 """)
     assert seen["last"] == f"limit=50&offset={offset}" and seen["count"] < 8
@@ -375,6 +423,7 @@ const idle = button('Delete').props.disabled
 for (const name of ['Delete', 'Exclude', 'Include', 'Merge']) {
   await change(checkbox('Select all questions on this page'), true)
   await click(name)
+  if (name === 'Delete') await click('Confirm delete')
 }
 await change(checkbox('Select question N2'), true)
 const single = button('Merge').props.disabled
@@ -384,6 +433,37 @@ out({ idle, single, cleared: button('Delete').props.disabled, sent: sent('POST')
     assert seen["idle"] is True and seen["single"] is True and seen["cleared"] is True
     ids = {"ids": [1, 2]}
     assert seen["sent"] == [[f"/runs/7/review/{name}", ids] for name in ("delete", "exclude", "include", "merge")]
+
+
+@pytest.mark.parametrize("picked, said", [("N2", "1 question will be deleted."), ("all", "2 questions will be deleted.")],
+                         ids=["one", "many"])
+def test_delete_says_how_many_questions_go_and_cancel_changes_nothing(bundle, picked, said):
+    seen = bundle(f"const picked = '{picked}'\n" + """
+await open()
+await change(checkbox(picked === 'all' ? 'Select all questions on this page' : `Select question ${picked}`), true)
+const read = lists().length
+await click('Delete')
+const asked = { text: textOf(), dialogs: all('Dialog').length, sent: sent('POST') }
+await click('Cancel')
+out({ asked, dialogs: all('Dialog').length, sent: sent('POST'), text: textOf(), reread: lists().length - read })
+""")
+    assert said in seen["asked"]["text"] and seen["asked"]["dialogs"] == 1 and seen["asked"]["sent"] == []
+    assert seen["dialogs"] == 0 and seen["sent"] == [] and seen["reread"] == 0
+    assert said.split()[0] + " selected" in seen["text"]
+
+
+def test_a_refused_delete_stays_in_the_dialog_and_cannot_be_sent_again(bundle):
+    seen = bundle("""
+await open()
+await change(checkbox('Select all questions on this page'), true)
+await click('Delete')
+world.refuse['POST /runs/7/review/delete'] = held
+world.lock = held
+await click('Confirm delete')
+out({ text: textOf(), dialogs: all('Dialog').length, confirm: button('Confirm delete').props.disabled })
+""")
+    assert "another editor is reviewing the questions" in seen["text"]
+    assert seen["dialogs"] == 1 and seen["confirm"] is True
 
 
 def test_rows_of_different_sheets_cannot_be_merged(bundle):
@@ -559,6 +639,23 @@ out({ text, boxes, created: calls.find(c => c.path === '/runs').body })
 """)
     assert "Review questions before answering" not in seen["text"] and seen["boxes"] == 1
     assert seen["created"] == {"name": "Audit", "source_ids": [3]}
+
+
+def test_the_run_list_shows_the_found_count_of_a_run_in_review(bundle):
+    seen = bundle("""
+const none = { answered: 0, suggested: 0, not_found: 0, errors: 0 }
+const items = [
+  { status: 'review_pending', progress: { ...none, total: 1200 } },
+  { status: 'review_pending', progress: { ...none, total: 0 } },
+  { status: 'review_pending' },
+  { status: 'cancelled', progress: { ...none, total: 5 } },
+  { status: 'finished', progress: { ...none, total: 5, answered: 3, suggested: 1, not_found: 1 } },
+].map((run, i) => ({ id: i + 1, name: `Run ${i + 1}`, ...run }))
+serve(() => ({ items, total: items.length }))
+await mount(ui.RunsPage, { me: editor })
+out(all('TableRow').slice(1).map(r => textOf(r.children[5].children)))
+""")
+    assert seen == ["1200 found", "–", "–", "–", "3 answered · 1 suggested · 1 not found"]
 
 
 def test_an_excluded_question_is_labelled_as_excluded_by_the_user(bundle):

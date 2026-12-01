@@ -13,11 +13,13 @@ import datetime as dt
 import re
 import unicodedata
 from pathlib import PurePath
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import case, delete, distinct, func, select, update
 from sqlalchemy.orm import Session
 
+from ..contexts.join import clamp_limit, join_question_context, texts_of
 from ..contexts.service import (
     MAX_CONTEXTS_PER_LEVEL,
     MAX_GROUP_CHARS,
@@ -29,6 +31,7 @@ from ..db.base import as_utc
 from ..db.models import Run, RunQuestion
 from ..db.scoped import new_scoped, scoped_select
 from ..extraction.questions import MAX_QUESTION_CHARS
+from ..pipeline.runtime import settings_map
 from ..sources.service import MAX_ID, like_pattern
 from . import lifecycle
 from .serialize import MAX_PAGE_SIZE
@@ -138,8 +141,11 @@ def summary(session: Session, project_id: int, run: Run) -> dict[str, Any]:
     )).one()
     groups = session.execute(rows.with_only_columns(distinct(RunQuestion.group))
                              .where(RunQuestion.group.is_not(None)).order_by(RunQuestion.group)).scalars().all()
-    files = session.execute(rows.with_only_columns(distinct(_file_of()))
-                            .where(_file_of().is_not(None)).order_by(_file_of())).scalars().all()
+    # One expression object: each new one binds the JSON key again, and PostgreSQL then does not find the ORDER BY
+    # expression in a SELECT DISTINCT list.
+    file_name = _file_of()
+    files = session.execute(rows.with_only_columns(distinct(file_name))
+                            .where(file_name.is_not(None)).order_by(file_name)).scalars().all()
     return {
         "summary": {"questions": int(questions), "groups": len(groups), "files": len(files),
                     "excluded": int(excluded), "duplicates": int(duplicates), "language": run.language},
@@ -182,7 +188,10 @@ def _body(payload: Any, required: set[str], optional: set[str] = frozenset()) ->
 
 
 def _has_control(value: str, allowed: frozenset[str] = frozenset()) -> bool:
-    return any(unicodedata.category(c) == "Cc" and c not in allowed for c in value)
+    """A control character outside ``allowed``, or one that the database or the workbook cannot take: a lone
+    surrogate, U+FFFE or U+FFFF."""
+    return any(ord(c) in (0xFFFE, 0xFFFF) or (unicodedata.category(c) in ("Cc", "Cs") and c not in allowed)
+               for c in value)
 
 
 def _text(value: Any, field: str = "text") -> str:
@@ -204,10 +213,13 @@ def _number(value: Any) -> str:
     return value
 
 
-def _group(value: Any) -> str | None:
-    """A group name, or ``None`` for a row without a group."""
+def _group(value: Any, stored: str | None = None) -> str | None:
+    """A group name, or ``None`` for a row without a group. A value equal to ``stored``, the group of the row or of
+    its anchor, as it is or trimmed, means that stored name: extraction keeps line breaks and edge spaces."""
     if value is None:
         return None
+    if stored is not None and value in (stored, stored.strip()):
+        return stored
     if not isinstance(value, str) or _has_control(value):
         raise ReviewRefused(400, "group is text without control characters")
     value = value.strip()
@@ -289,20 +301,31 @@ def _new_row_after(session: Session, project_id: int, run: Run, anchor: RunQuest
     return row
 
 
-def _remove(session: Session, project_id: int, run: Run, ids: list[int]) -> int:
-    """Delete rows; a duplicate mark that points at one of them is cleared first, so no row points at a gone row."""
+def _remove(session: Session, project_id: int, run: Run, ids: list[int], *, delete_rows: bool = True) -> int:
+    """Delete the rows ``ids``, or with ``delete_rows=False`` keep them because only their text or group changed.
+    Either way the duplicate marks that point at ``ids`` are cleared first, so no row points at a gone row or at
+    another text, and a group without a row loses its review contexts. Returns how many rows went."""
     scope = (RunQuestion.project_id == project_id, RunQuestion.run_id == run.id)
     session.execute(update(RunQuestion).where(*scope, RunQuestion.duplicate_of_id.in_(ids)).values(duplicate_of_id=None))
-    done = session.execute(delete(RunQuestion).where(*scope, RunQuestion.id.in_(ids)))
-    return int(done.rowcount or 0)
+    gone = 0
+    if delete_rows:
+        gone = int(session.execute(delete(RunQuestion).where(*scope, RunQuestion.id.in_(ids))).rowcount or 0)
+    stored = run.review_group_contexts or {}
+    if stored:
+        used = set(session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id,
+                                                 RunQuestion.group.in_(list(stored)))
+                                   .with_only_columns(RunQuestion.group)).scalars())
+        run.review_group_contexts = {name: versions for name, versions in stored.items() if name in used}
+        session.flush()
+    return gone
 
 
 # ------------------------------------------------------------------ writes
 
 
 def edit_question(session: Session, project_id: int, run: Run, question_id: int, payload: Any) -> RunQuestion:
-    """``{"text"?, "number"?, "group"?}``. A new text drops the translation, which no longer matches it;
-    a typed number is the user's, so it is no longer marked generated."""
+    """``{"text"?, "number"?, "group"?}``. A new text drops the translation, which no longer matches it, and the
+    duplicate marks from and to the row; a typed number is the user's, so it is no longer marked generated."""
     body = _body(payload, set(), {"text", "number", "group"})
     if not body:
         raise ReviewRefused(400, "nothing to change")
@@ -311,13 +334,17 @@ def edit_question(session: Session, project_id: int, run: Run, question_id: int,
         changes.update(text_original=_text(body["text"]), text_english=None)
     if "number" in body:
         changes.update(client_number=_number(body["number"]), number_generated=False)
-    if "group" in body:
-        changes["group"] = _group(body["group"])
     [row] = _rows(session, project_id, run, [_id(question_id, "id")])
+    if "group" in body:
+        changes["group"] = _group(body["group"], row.group)
+    reworded = changes.get("text_original", row.text_original) != row.text_original
+    if reworded:
+        changes["duplicate_of_id"] = None
     for key, value in changes.items():
         setattr(row, key, value)
     row.review_state = "edited"
     session.flush()
+    _remove(session, project_id, run, [row.id] if reworded else [], delete_rows=False)
     return row
 
 
@@ -326,8 +353,8 @@ def add_question(session: Session, project_id: int, run: Run, payload: Any) -> R
     body = _body(payload, {"after_id", "text"}, {"number", "group"})
     text = _text(body["text"])
     number = _number(body["number"]) if body.get("number") is not None else None
-    values: dict[str, Any] = {"group": _group(body["group"])} if "group" in body else {}
     [anchor] = _rows(session, project_id, run, [_id(body["after_id"], "after_id")])
+    values: dict[str, Any] = {"group": _group(body["group"], anchor.group)} if "group" in body else {}
     if number is None:
         number, generated = next_generated_number(session, project_id, run), True
     else:
@@ -372,7 +399,9 @@ def _merge_refusal(rows: list[RunQuestion]) -> str | None:
 def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -> RunQuestion:
     """``{"ids"}`` (2 to 200): the first row in ordinal order takes the texts of all, joined by a blank line, and
     keeps its number. Its note keeps the old notes of all rows in ordinal order, then a line with the other numbers,
-    so a repeated merge keeps the numbers of the earlier one; the other rows are deleted."""
+    so a repeated merge keeps the numbers of the earlier one; the other rows are deleted. It takes the distinct file
+    contexts of all rows and the newest attached version of each context, within the count and size limits of one
+    question. Its new text ends the duplicate marks from and to it."""
     ids = _ids(_body(payload, {"ids"})["ids"], minimum=2)
     rows = _rows(session, project_id, run, ids)
     refusal = _merge_refusal(rows)
@@ -381,26 +410,40 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     text = "\n\n".join(r.text_original for r in rows)
     if len(text) > MAX_QUESTION_CHARS:
         raise ReviewRefused(400, "the merged text is too long")
-    contexts = list(dict.fromkeys(int(i) for r in rows for i in r.context_version_ids or []))
+    attached = [int(i) for r in rows for i in r.context_version_ids or []]
+    texts = texts_of(session, project_id, set(attached))
+    context_of = {int(i): entry["context_id"] for i, entry in texts.items()}
+    # A later version has a higher id. An id without a stored version stays as its own entry (the negative key).
+    newest = {context_of.get(i, -i): i for i in sorted(attached)}
+    contexts = list(dict.fromkeys(newest[context_of.get(i, -i)] for i in attached))
     if len(contexts) > MAX_CONTEXTS_PER_LEVEL:
         raise ReviewRefused(400, f"the merged question would have more than {MAX_CONTEXTS_PER_LEVEL} contexts")
     first, others = rows[0], rows[1:]
+    file_context = "\n\n".join(dict.fromkeys(r.file_context for r in rows if (r.file_context or "").strip())) or None
+    limit = clamp_limit(settings_map(session, project_id).get("context.max_chars_per_question"))
+    snapshot = {"limit": limit, "run": run.extra_context, "texts": texts, "questions": {str(first.id): {"ids": contexts}}}
+    # A stand-in for the merged row: the row itself changes only after every check passed.
+    merged = SimpleNamespace(id=first.id, group=first.group, file_context=file_context)
+    if len(join_question_context(snapshot, merged).text) > limit:
+        raise ReviewRefused(400, "the question, run and file contexts of the merged question pass the size limit")
     numbers = [r.client_number for r in others if r.client_number]
     note_lines = [r.note for r in rows if r.note and r.note.strip()]
     if numbers:
         note_lines.append("Merged numbers: " + ", ".join(numbers))
     _remove(session, project_id, run, [r.id for r in others])
     first.text_original, first.text_english = text, None
-    first.context_version_ids = contexts
+    first.context_version_ids, first.file_context = contexts, file_context
     first.note = "\n".join(note_lines) or None
-    first.review_state = "merged"
+    first.review_state, first.duplicate_of_id = "merged", None
     session.flush()
+    _remove(session, project_id, run, [first.id], delete_rows=False)
     return first
 
 
 def split_question(session: Session, project_id: int, run: Run, payload: Any) -> tuple[RunQuestion, RunQuestion]:
     """``{"id", "texts": [first, second]}``: the row keeps the first text and its number; the second text becomes
-    the next row with a generated number. Both keep the contexts and the exclusion of the row they came from."""
+    the next row with a generated number. Both keep the contexts and the exclusion of the row they came from. A first
+    text other than the old one ends the duplicate marks from and to the row."""
     body = _body(payload, {"id", "texts"})
     texts = body["texts"]
     if not isinstance(texts, list) or len(texts) != 2:
@@ -408,25 +451,44 @@ def split_question(session: Session, project_id: int, run: Run, payload: Any) ->
     first_text, second_text = _text(texts[0], "each text"), _text(texts[1], "each text")
     [row] = _rows(session, project_id, run, [_id(body["id"], "id")])
     number = next_generated_number(session, project_id, run)
+    reworded = first_text != row.text_original
+    if reworded:
+        row.duplicate_of_id = None
     row.text_original, row.text_english, row.review_state = first_text, None, "split"
     second = _new_row_after(session, project_id, run, row, text_original=second_text, client_number=number,
                             number_generated=True, review_state="split", excluded_by_user=row.excluded_by_user,
                             context_version_ids=list(row.context_version_ids or []))
+    if reworded:
+        _remove(session, project_id, run, [row.id], delete_rows=False)
     return row, second
 
 
 def add_row_contexts(session: Session, project_id: int, run: Run, payload: Any) -> int:
-    """``{"ids", "context_ids"}``: add the current versions of the contexts to each row. Every row is checked
-    before any is written, so a row over the limit changes nothing."""
+    """``{"ids", "context_ids"}``: add the current versions of the contexts to each row; the current version takes
+    the place of an older one of the same context. Every row is checked, for the count and for the size limit of one
+    question, before any is written, so a row over a limit changes nothing."""
     body = _body(payload, {"ids", "context_ids"})
     ids = _ids(body["ids"])
     version_ids = _version_ids(session, project_id, _context_ids(body["context_ids"]))
     rows = _rows(session, project_id, run, ids)
-    wanted = {r.id: list(dict.fromkeys([*(int(i) for i in r.context_version_ids or []), *version_ids])) for r in rows}
+    held = {r.id: [int(i) for i in r.context_version_ids or []] for r in rows}
+    texts = texts_of(session, project_id, {*version_ids, *(i for found in held.values() for i in found)})
+    context_of = {int(i): entry["context_id"] for i, entry in texts.items()}
+    limit = clamp_limit(settings_map(session, project_id).get("context.max_chars_per_question"))
+    wanted: dict[int, list[int]] = {}
     for row in rows:
+        attached = [*held[row.id], *version_ids]
+        # A later version has a higher id, so the current one wins. An unknown id stays (the negative key).
+        newest = {context_of.get(i, -i): i for i in sorted(attached)}
+        wanted[row.id] = list(dict.fromkeys(newest[context_of.get(i, -i)] for i in attached))
         if len(wanted[row.id]) > MAX_CONTEXTS_PER_LEVEL:
             raise ReviewRefused(400, f"question {row.client_number or row.id} would have more than "
                                      f"{MAX_CONTEXTS_PER_LEVEL} contexts")
+        snapshot = {"limit": limit, "run": run.extra_context, "texts": texts,
+                    "questions": {str(row.id): {"ids": wanted[row.id]}}}
+        if len(join_question_context(snapshot, row).text) > limit:
+            raise ReviewRefused(400, "the question, run and file contexts of question "
+                                     f"{row.client_number or row.id} pass the size limit")
     for row in rows:
         row.context_version_ids = wanted[row.id]
     session.flush()
@@ -436,9 +498,12 @@ def add_row_contexts(session: Session, project_id: int, run: Run, payload: Any) 
 def set_group_contexts(session: Session, project_id: int, run: Run, payload: Any) -> dict[str, Any]:
     """``{"group", "context_ids"}``: replace the review contexts of one group of the run; an empty list clears it."""
     body = _body(payload, {"group", "context_ids"})
-    group = _group(body["group"])
-    if group is None:
-        raise ReviewRefused(400, f"group is 1 to {MAX_GROUP_CHARS} characters")
+    group = body["group"]
+    # The name is matched as stored: extraction keeps line breaks and edge spaces. The database takes no NUL and no
+    # lone surrogate, so no stored name holds one.
+    if (not isinstance(group, str) or not 1 <= len(group) <= MAX_GROUP_CHARS
+            or any(c == "\x00" or unicodedata.category(c) == "Cs" for c in group)):
+        raise ReviewRefused(400, f"group is a group name of 1 to {MAX_GROUP_CHARS} characters")
     version_ids = _version_ids(session, project_id, _context_ids(body["context_ids"]))
     known = session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id,
                                           RunQuestion.group == group).with_only_columns(RunQuestion.id).limit(1)).first()

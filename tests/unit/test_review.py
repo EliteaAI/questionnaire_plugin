@@ -7,7 +7,9 @@ from plugins.questionnaire_plugin.core.contexts import service as contexts
 from plugins.questionnaire_plugin.core.db.models import Run, RunQuestion
 from plugins.questionnaire_plugin.core.runs import lifecycle, review
 from plugins.questionnaire_plugin.core.runs.review import ReviewRefused
-from sqlalchemy import select
+from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
+from sqlalchemy import event, select
+from sqlalchemy.dialects.postgresql import psycopg
 
 PROJECT = 1
 NOW = dt.datetime(2026, 12, 1, 12, 0, tzinfo=dt.UTC)
@@ -201,6 +203,21 @@ def test_summary_of_a_run_without_rows_is_zero(session_factory):
             "questions": 0, "groups": 0, "files": 0, "excluded": 0, "duplicates": 0, "language": None}
 
 
+def test_summary_orders_the_file_names_by_the_selected_expression_on_postgresql(session_factory):
+    statements = []
+    with session_factory() as session:
+        run = make_run(session)
+        event.listen(session, "do_orm_execute", lambda state: statements.append(state.statement))
+        review.summary(session, PROJECT, run)
+    compiled = [str(s.compile(dialect=psycopg.dialect())) for s in statements]
+    [files] = [sql for sql in compiled if "location ->>" in sql]
+    selected = files.split("SELECT DISTINCT ", 1)[1].split(" AS anon", 1)[0]
+    ordered = files.split("ORDER BY ", 1)[1].strip()
+    # PostgreSQL takes the label or the very same expression; a second bind parameter makes it another expression.
+    assert ordered in (selected, "anon_1"), files
+    assert files.count("location ->> %(location_1)s") == files.count("location ->>"), files
+
+
 def test_list_pages_in_ordinal_order_with_the_total(session_factory):
     with session_factory() as session:
         run = make_run(session)
@@ -313,6 +330,34 @@ def test_edit_refuses_bad_input_and_changes_nothing(session_factory, body, messa
         error = refused(review.edit_question, session, PROJECT, run, row.id, body)
         assert (error.status, error.message) == (400, message)
         assert (row.text_original, row.review_state) == ("Keep?", "extracted")
+
+
+@pytest.mark.parametrize("bad", [chr(0xD800), chr(0xDFFF), chr(0xFFFE), chr(0xFFFF)],
+                         ids=["high-surrogate", "low-surrogate", "u-fffe", "u-ffff"])
+@pytest.mark.parametrize("write", [
+    lambda s, run, row, bad: review.edit_question(s, PROJECT, run, row.id, {"text": f"a{bad}"}),
+    lambda s, run, row, bad: review.edit_question(s, PROJECT, run, row.id, {"number": f"1{bad}"}),
+    lambda s, run, row, bad: review.edit_question(s, PROJECT, run, row.id, {"group": f"G{bad}"}),
+    lambda s, run, row, bad: review.add_question(s, PROJECT, run, {"after_id": row.id, "text": f"{bad}a"}),
+    lambda s, run, row, bad: review.add_question(s, PROJECT, run, {"after_id": row.id, "text": "a", "number": bad}),
+    lambda s, run, row, bad: review.add_question(s, PROJECT, run, {"after_id": row.id, "text": "a", "group": bad}),
+    lambda s, run, row, bad: review.split_question(s, PROJECT, run, {"id": row.id, "texts": ["a", f"b{bad}"]}),
+], ids=["edit-text", "edit-number", "edit-group", "add-text", "add-number", "add-group", "split-text"])
+def test_writes_refuse_characters_the_database_or_the_workbook_cannot_take(session_factory, write, bad):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Keep?")
+        assert refused(write, session, run, row, bad).status == 400
+        assert [r.text_original for r in rows_of(session, run)] == ["Keep?"]
+
+
+def test_edit_keeps_the_characters_next_to_the_refused_ones(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1)
+        text = "".join(chr(code) for code in (0xD7FF, 0xE000, 0xFFFD, 0x1FFFF))
+        review.edit_question(session, PROJECT, run, row.id, {"text": text})
+        assert row.text_original == text
 
 
 def test_edit_keeps_tabs_and_line_breaks_in_the_text(session_factory):
@@ -748,3 +793,323 @@ def test_group_contexts_refuse_a_group_the_run_does_not_have(session_factory, gr
         assert refused(review.set_group_contexts, session, PROJECT, run, {"group": group, "context_ids": []}).status \
             == status
         assert run.review_group_contexts == {}
+
+
+# ------------------------------------------------------------------ group names as extraction stores them
+
+# A Word heading with a line break, and a joined heading cut at the column width right after a space.
+STORED_GROUPS = ["Access control\nand logging", "g" * 254 + " "]
+STORED_IDS = ["line-break", "cut-at-a-space"]
+
+
+@pytest.mark.parametrize("group", STORED_GROUPS, ids=STORED_IDS)
+def test_group_contexts_take_a_stored_group_name_unchanged(session_factory, group):
+    with session_factory() as session:
+        run = make_run(session)
+        policy = make_context(session, "Policy")
+        make_row(session, run, 1, file=DOCX, group=group)
+        result = review.set_group_contexts(session, PROJECT, run, {"group": group, "context_ids": [policy.id]})
+        assert result["group"] == group
+        assert run.review_group_contexts == {group: [version_of(session, policy)]}
+
+
+@pytest.mark.parametrize("group, status", [
+    ("A\x00", 400), ("A\ud800", 400), ("g" * 256, 400), (" A", 404), ("a", 404),
+], ids=["nul", "surrogate", "over-cap", "not-trimmed", "other-case"])
+def test_group_contexts_match_the_stored_name_exactly(session_factory, group, status):
+    with session_factory() as session:
+        run = make_run(session)
+        make_row(session, run, 1, group="A")
+        assert refused(review.set_group_contexts, session, PROJECT, run, {"group": group, "context_ids": []}).status \
+            == status
+
+
+@pytest.mark.parametrize("group", STORED_GROUPS, ids=STORED_IDS)
+@pytest.mark.parametrize("sent", [str, str.strip], ids=["as-stored", "trimmed"])
+def test_add_keeps_the_stored_group_of_the_anchor(session_factory, group, sent):
+    with session_factory() as session:
+        run = make_run(session)
+        anchor = make_row(session, run, 1, file=DOCX, group=group)
+        added = review.add_question(session, PROJECT, run,
+                                    {"after_id": anchor.id, "text": "new", "group": sent(group)})
+        assert added.group == group
+
+
+@pytest.mark.parametrize("group", STORED_GROUPS, ids=STORED_IDS)
+@pytest.mark.parametrize("sent", [str, str.strip], ids=["as-stored", "trimmed"])
+def test_edit_keeps_the_stored_group_when_the_name_is_unchanged(session_factory, group, sent):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, file=DOCX, group=group)
+        review.edit_question(session, PROJECT, run, row.id, {"text": "new", "group": sent(group)})
+        assert row.group == group
+
+
+def test_add_refuses_a_new_group_name_with_a_line_break(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        anchor = make_row(session, run, 1, group=STORED_GROUPS[0])
+        error = refused(review.add_question, session, PROJECT, run,
+                        {"after_id": anchor.id, "text": "new", "group": "Other\nname"})
+        assert (error.status, error.message) == (400, "group is text without control characters")
+        assert len(rows_of(session, run)) == 1
+
+
+# ------------------------------------------------------------------ merge keeps the file contexts
+
+
+def test_merge_joins_the_distinct_file_contexts_in_ordinal_order(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        c = make_row(session, run, 3, file_context="Über die Größe")
+        a = make_row(session, run, 1, file_context="Scope")
+        b = make_row(session, run, 2, file_context="Scope")
+        d = make_row(session, run, 4, file_context=" \n ")
+        merged = review.merge_questions(session, PROJECT, run, {"ids": [d.id, c.id, b.id, a.id]})
+        session.commit()
+        assert merged.file_context == "Scope\n\nÜber die Größe"
+
+
+def test_merge_takes_the_file_context_of_a_later_row(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        a = make_row(session, run, 1)
+        b = make_row(session, run, 2, file_context="Only here")
+        assert review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]}).file_context == "Only here"
+
+
+def test_merge_without_file_contexts_leaves_none(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        a = make_row(session, run, 1)
+        b = make_row(session, run, 2, file_context="")
+        assert review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]}).file_context is None
+
+
+# ------------------------------------------------------------------ the size limit of one question
+
+LIMIT = 2000                                    # the smallest value the setting takes
+HEADER = len("Question context:\n")
+
+
+def make_sized_context(session, name, chars):
+    return contexts.create_context(session, PROJECT, 7, {"name": name, "text": "é" * chars})
+
+
+@pytest.mark.parametrize("over, ok", [(0, True), (1, False)], ids=["at-limit", "one-over-limit"])
+def test_row_contexts_hold_the_size_limit_of_the_project(session_factory, over, ok):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session)
+        big = make_sized_context(session, "Big", LIMIT - HEADER + over)
+        a, b = make_row(session, run, 1, number="1"), make_row(session, run, 2, number="2")
+        body = {"ids": [b.id, a.id], "context_ids": [big.id]}
+        if ok:
+            assert review.add_row_contexts(session, PROJECT, run, body) == 2
+        else:
+            error = refused(review.add_row_contexts, session, PROJECT, run, body)
+            assert (error.status, error.message) == (
+                400, "the question, run and file contexts of question 1 pass the size limit")
+            assert (a.context_version_ids, b.context_version_ids) == ([], [])
+
+
+@pytest.mark.parametrize("where", ["file", "run", "held"])
+def test_row_contexts_count_every_block_of_the_row_and_change_no_row(session_factory, where):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session, extra_context="r" * 1500 if where == "run" else None)
+        held = make_sized_context(session, "Held", 1500)
+        extra = make_sized_context(session, "Extra", 600)
+        a = make_row(session, run, 1, number="1", **({} if where == "run" else {"sheet": "S"}))
+        full = make_row(session, run, 2, number="2",
+                        file_context="f" * 1500 if where == "file" else None,
+                        context_version_ids=[version_of(session, held)] if where == "held" else [])
+        before = list(full.context_version_ids or [])
+        error = refused(review.add_row_contexts, session, PROJECT, run,
+                        {"ids": [a.id, full.id], "context_ids": [extra.id]})
+        # The run context is part of every row, so there the first row is already over.
+        assert f"of question {'1' if where == 'run' else '2'} pass the size limit" in error.message
+        assert (a.context_version_ids or [], full.context_version_ids or []) == ([], before)
+
+
+def test_row_contexts_without_a_setting_hold_the_default_limit(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        big = [make_sized_context(session, name, 15000) for name in ("One", "Two")]
+        a = make_row(session, run, 1)
+        error = refused(review.add_row_contexts, session, PROJECT, run,
+                        {"ids": [a.id], "context_ids": [c.id for c in big]})
+        assert error.status == 400
+
+
+@pytest.mark.parametrize("over, ok", [(0, True), (1, False)], ids=["at-limit", "one-over-limit"])
+def test_merge_holds_the_size_limit_of_the_project(session_factory, over, ok):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session)
+        one = make_sized_context(session, "One", 1000)
+        two = make_sized_context(session, "Two", LIMIT - HEADER - 1000 - len("\n\n") + over)
+        a = make_row(session, run, 1, text="a", context_version_ids=[version_of(session, one)])
+        b = make_row(session, run, 2, text="b", context_version_ids=[version_of(session, two)])
+        if ok:
+            assert len(review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]}).context_version_ids) == 2
+        else:
+            error = refused(review.merge_questions, session, PROJECT, run, {"ids": [a.id, b.id]})
+            assert (error.status, error.message) == (
+                400, "the question, run and file contexts of the merged question pass the size limit")
+            assert [(r.text_original, len(r.context_version_ids)) for r in rows_of(session, run)] == [("a", 1), ("b", 1)]
+
+
+def test_merge_counts_the_joined_file_contexts_against_the_limit(session_factory):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session)
+        a = make_row(session, run, 1, file_context="a" * 1000)
+        b = make_row(session, run, 2, file_context="b" * 1000)
+        assert refused(review.merge_questions, session, PROJECT, run, {"ids": [a.id, b.id]}).status == 400
+        assert [r.file_context for r in rows_of(session, run)] == ["a" * 1000, "b" * 1000]
+
+
+# ------------------------------------------------------------------ one version of each context
+
+
+def edit_context(session, context, text):
+    contexts.update_context(session, PROJECT, context, {"text": text})
+    return version_of(session, context)
+
+
+def test_row_contexts_replace_an_older_version_of_the_same_context(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        policy, glossary = make_context(session, "Policy"), make_context(session, "Glossary")
+        old, g = version_of(session, policy), version_of(session, glossary)
+        a = make_row(session, run, 1, context_version_ids=[old, g])
+        new = edit_context(session, policy, "Policy, second text")
+        review.add_row_contexts(session, PROJECT, run, {"ids": [a.id], "context_ids": [policy.id]})
+        assert a.context_version_ids == [new, g]
+
+
+def test_row_contexts_count_a_replaced_version_once_against_the_limits(session_factory):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session)
+        big = make_sized_context(session, "Big", 1500)
+        a = make_row(session, run, 1, context_version_ids=[version_of(session, big), *range(1000, 1019)])
+        new = edit_context(session, big, "n" * 1500)
+        review.add_row_contexts(session, PROJECT, run, {"ids": [a.id], "context_ids": [big.id]})
+        assert a.context_version_ids == [new, *range(1000, 1019)]
+
+
+@pytest.mark.parametrize("newest_first", [False, True], ids=["newest-on-the-later-row", "newest-on-the-first-row"])
+def test_merge_keeps_only_the_newest_version_of_each_context(session_factory, newest_first):
+    with session_factory() as session:
+        run = make_run(session)
+        policy, glossary = make_context(session, "Policy"), make_context(session, "Glossary")
+        old, g = version_of(session, policy), version_of(session, glossary)
+        new = edit_context(session, policy, "Policy, second text")
+        a = make_row(session, run, 1, context_version_ids=[new if newest_first else old, g])
+        b = make_row(session, run, 2, context_version_ids=[old if newest_first else new])
+        assert review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]}).context_version_ids == [new, g]
+
+
+# ------------------------------------------------------------------ contexts of a group that goes
+
+
+def grouped_run(session):
+    """Sheet rows in two groups with contexts: two rows in A, one in B."""
+    run = make_run(session)
+    policy = make_context(session, "Policy")
+    rows = [make_row(session, run, n, text=f"q{n}", group=g) for n, g in ((1, "A"), (2, "A"), (3, "B"))]
+    for group in ("A", "B"):
+        review.set_group_contexts(session, PROJECT, run, {"group": group, "context_ids": [policy.id]})
+    return run, rows, policy
+
+
+def stored_groups(session, run):
+    session.commit()
+    session.expire_all()
+    return sorted(run.review_group_contexts)
+
+
+@pytest.mark.parametrize("row, group, left", [(2, "C", ["A"]), (2, None, ["A"]), (0, "C", ["A", "B"])],
+                         ids=["last-row-renamed", "last-row-ungrouped", "one-of-two-renamed"])
+def test_a_group_rename_drops_the_contexts_of_a_group_without_a_row(session_factory, row, group, left):
+    with session_factory() as session:
+        run, rows, _ = grouped_run(session)
+        review.edit_question(session, PROJECT, run, rows[row].id, {"group": group})
+        assert stored_groups(session, run) == left
+
+
+@pytest.mark.parametrize("gone, left", [([0], ["A", "B"]), ([0, 1], ["B"]), ([0, 1, 2], [])],
+                         ids=["one-of-two", "whole-group", "every-row"])
+def test_delete_drops_the_contexts_of_a_group_without_a_row(session_factory, gone, left):
+    with session_factory() as session:
+        run, rows, _ = grouped_run(session)
+        review.delete_questions(session, PROJECT, run, {"ids": [rows[i].id for i in gone]})
+        assert stored_groups(session, run) == left
+
+
+def test_merge_drops_the_contexts_of_a_group_without_a_row(session_factory):
+    with session_factory() as session:
+        run, rows, _ = grouped_run(session)
+        review.merge_questions(session, PROJECT, run, {"ids": [rows[1].id, rows[2].id]})
+        assert stored_groups(session, run) == ["A"]
+
+
+# ------------------------------------------------------------------ duplicate marks
+
+
+def marked_rows(session):
+    """Row 2 repeats row 1, row 3 repeats row 2, row 5 repeats row 4."""
+    run = make_run(session)
+    one = make_row(session, run, 1, text="one", group="G")
+    two = make_row(session, run, 2, text="two", group="G", duplicate_of_id=one.id)
+    make_row(session, run, 3, text="three", group="G", duplicate_of_id=two.id)
+    four = make_row(session, run, 4, text="four", group="G")
+    make_row(session, run, 5, text="five", group="G", duplicate_of_id=four.id)
+    return run, rows_of(session, run)
+
+
+def marks(session, run):
+    session.commit()
+    session.expire_all()
+    return {r.text_original: r.duplicate_of_id is not None for r in rows_of(session, run)}
+
+
+def test_edit_of_the_text_clears_the_marks_in_both_directions(session_factory):
+    with session_factory() as session:
+        run, rows = marked_rows(session)
+        review.edit_question(session, PROJECT, run, rows[1].id, {"text": "rewritten"})
+        assert marks(session, run) == {"one": False, "rewritten": False, "three": False, "four": False, "five": True}
+
+
+@pytest.mark.parametrize("body", [{"text": "  two  "}, {"number": "7"}, {"group": "H"}],
+                         ids=["same-text", "number", "group"])
+def test_edit_that_keeps_the_text_keeps_the_marks(session_factory, body):
+    with session_factory() as session:
+        run, rows = marked_rows(session)
+        review.edit_question(session, PROJECT, run, rows[1].id, body)
+        assert marks(session, run) == {"one": False, "two": True, "three": True, "four": False, "five": True}
+
+
+def test_split_that_changes_the_text_clears_the_marks_in_both_directions(session_factory):
+    with session_factory() as session:
+        run, rows = marked_rows(session)
+        review.split_question(session, PROJECT, run, {"id": rows[1].id, "texts": ["t", "wo"]})
+        assert marks(session, run) == {
+            "one": False, "t": False, "wo": False, "three": False, "four": False, "five": True}
+
+
+def test_split_that_keeps_the_first_text_keeps_the_marks(session_factory):
+    with session_factory() as session:
+        run, rows = marked_rows(session)
+        review.split_question(session, PROJECT, run, {"id": rows[1].id, "texts": ["two", "more"]})
+        assert marks(session, run) == {
+            "one": False, "two": True, "more": False, "three": True, "four": False, "five": True}
+
+
+def test_merge_clears_the_marks_of_the_merged_row_in_both_directions(session_factory):
+    with session_factory() as session:
+        run, rows = marked_rows(session)
+        review.merge_questions(session, PROJECT, run, {"ids": [rows[1].id, rows[3].id]})
+        assert marks(session, run) == {"one": False, "two\n\nfour": False, "three": False, "five": False}

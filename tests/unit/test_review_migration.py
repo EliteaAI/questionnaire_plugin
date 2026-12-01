@@ -80,6 +80,14 @@ def test_migration_follows_0006_and_leaves_one_head():
     assert len(script.get_heads()) == 1
 
 
+def test_migration_exports_exactly_the_names_alembic_reads():
+    module = _load()
+    # A list, because code analysis reads no other form of __all__ as a set of exports.
+    assert isinstance(module.__all__, list)
+    assert sorted(module.__all__) == ["branch_labels", "depends_on", "down_revision", "revision"]
+    assert all(hasattr(module, name) for name in module.__all__)
+
+
 @pytest.mark.parametrize(("table", "name", "type_sql", "nullable"), COLUMNS, ids=[column[1] for column in COLUMNS])
 def test_model_column_matches_the_migration(table, name, type_sql, nullable):
     column = models.Base.metadata.tables[table].c[name]

@@ -21,6 +21,8 @@ revision: str = "0007_question_review"  # NOSONAR
 down_revision: str | None = "0006_catalog_item_search"  # NOSONAR
 branch_labels: str | Sequence[str] | None = None  # NOSONAR
 depends_on: str | Sequence[str] | None = None  # NOSONAR
+# Listed as exports so that code analysis does not report them as unused.
+__all__ = ["branch_labels", "depends_on", "down_revision", "revision"]
 
 JSON_TYPE = sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql")
 

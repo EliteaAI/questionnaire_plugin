@@ -63,7 +63,7 @@ function Filters() {
 function questionsText(run) {
   const p = run.progress
   if (!p) return DASH
-  if (String(run.status).toLowerCase().replace(/[\s-]+/g, '_') === 'review_questions') {
+  if (run.status === 'review_pending') {
     return p.total ? `${p.total} found` : DASH
   }
   if (!p.answered && !p.suggested && !p.not_found && !p.errors) return DASH

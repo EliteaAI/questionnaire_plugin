@@ -24,7 +24,8 @@ const NOTICES = { pause: 'Pause requested. It takes effect between batches.', ca
 // Well inside the 120 seconds after which the server frees a review lock that nobody renewed.
 const LOCK_MS = 45000
 
-// The review of the extracted questions. An editor holds the edit lock while this is on screen.
+// The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
+// lock and reads the review again instead.
 function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const [review, setReview] = useState(null)
   const [claimed, setClaimed] = useState(null)
@@ -44,6 +45,8 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
         if (editor) {
           setClaimed({ editor_id: editor.id, editor_name: editor.name, mine: false })
           setLockError(null)
+          // The holder may be changing the list that this page can only read.
+          setVersion(value => value + 1)
         } else if (error.status === 409) {
           // A refusal without an editor means the questions are confirmed, so the run has moved on.
           onClosed()
@@ -55,7 +58,14 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   }, [runId, onClosed])
 
   useEffect(() => {
-    if (!me.can_edit) return undefined
+    if (!me.can_edit) {
+      // A run in review is not polled, so only this tells a viewer about a new editor, a changed list or a confirm.
+      const timer = setInterval(() => {
+        setVersion(value => value + 1)
+        onClosed()
+      }, LOCK_MS)
+      return () => clearInterval(timer)
+    }
     claim()
     const timer = setInterval(claim, LOCK_MS)
     // keepalive lets the request finish while the page closes. A failed unlock needs no action: the lock runs out.
@@ -67,9 +77,9 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
       // Released after the claim in flight, which would otherwise take the lock again.
       claiming.current.then(release)
     }
-  }, [me.can_edit, runId, claim])
+  }, [me.can_edit, runId, claim, onClosed])
 
-  // A new holder may have changed the list, so the summary and the rows are read again.
+  // A new holder or a new `version` means the list may have changed, so the summary and the rows are read again.
   const holder = claimed?.editor_id
   useEffect(() => {
     const controller = new AbortController()
