@@ -522,7 +522,9 @@ class SourceService:
         """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
 
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
-        and the ``index_data`` parameters of the same scope; ``call`` runs one toolkit tool with a reply.
+        the ``index_data`` parameters of the same scope and the keys of the items that readers are
+        restricted on; ``call`` runs one toolkit tool with a reply. Those keys are marked removed and
+        committed at once.
 
         The listing can take minutes, so the source is claimed (and committed) first: a second
         sync, a PATCH or a run sees ``indexing`` at once. Every failure after the claim stores the
@@ -543,7 +545,16 @@ class SourceService:
                 _check_invocation(listing, "listing refused")
                 return listing.result
 
-            entries, capped, scope_params = lister(call, scope)
+            entries, capped, scope_params, restricted = lister(call, scope)
+            listed_rows = (CatalogItem.source_id == source_id, CatalogItem.removed_at.is_(None))
+            hidden = scoped_query(session, CatalogItem, project_id, *listed_rows,
+                                  CatalogItem.item_key.in_(restricted)).all()
+            if hidden:
+                for row in hidden:
+                    row.removed_at = utcnow()
+                source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
+                # A restriction holds even when the rest of this sync fails, which rolls the session back.
+                session.commit()
             if not entries:
                 raise SourceError(EMPTY_MESSAGES[source.type])
             clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
@@ -557,6 +568,7 @@ class SourceService:
             # limit counts the rows the tool returned: rows dropped as unusable still fill it. After a scope
             # change the old rows belong to another scope, so they go even when the listing is capped.
             self._write_catalog(session, project_id, source, sync, entries, capped=capped, scope_changed=clean_marked)
+            sync.removed += len(hidden)
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
                 tool_params={"index_name": source.index_name or index_name(source.id), "clean_index": decision == DECISION_CLEAN,
@@ -580,7 +592,8 @@ class SourceService:
     # ----------------------------------------------------------------- listers
 
     @staticmethod
-    def _list_sharepoint(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+    def _list_sharepoint(call: Callable,
+                         scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any], set[str]]:
         location = {k: v for k, v in (("folder_name", scope.get("path")), ("form_name", scope.get("library"))) if v}
         file_types = list(scope.get("file_types") or [])
         category_field = scope.get("category_field")
@@ -592,17 +605,23 @@ class SourceService:
                                                      **library_fields, **types_param}))
         index_location = {k: v for k, v in (("path", scope.get("path")), ("form_name", scope.get("library"))) if v}
         return (_sharepoint_entries(rows), len(rows) >= SHAREPOINT_LIMIT_FILES,
-                {"limit_files": SHAREPOINT_LIMIT_FILES, **index_location, **types_param})
+                {"limit_files": SHAREPOINT_LIMIT_FILES, **index_location, **types_param}, set())
 
     @staticmethod
-    def _list_confluence(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
-        """Pages of the scope that carry no read restriction, through the generic REST tool, one search reply per call."""
-        cql = _confluence_cql(scope)
-        search = {"cql": cql, "limit": CONFLUENCE_PAGE_SIZE,
-                  "expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}
+    def _list_confluence(call: Callable,
+                         scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any], set[str]]:
+        """Pages of the scope without a read restriction, through the generic REST tool, one search reply per call.
+
+        ``index_data`` gets the ids of exactly these pages, for every scope: a restricted, deleted or
+        unreadable page is never asked for.
+        """
+        search = {"cql": _confluence_cql(scope), "limit": CONFLUENCE_PAGE_SIZE,
+                  "expand": ",".join(("version", *(f"{page}restrictions.read.restrictions.{kind}"
+                                                   for page in ("", "ancestors.") for kind in ("user", "group"))))}
         paging: dict[str, str] = {}
         seen: list[dict[str, str]] = []
         entries: list[dict[str, Any]] = []
+        restricted: set[str] = set()
         rows = 0
         # A reply either ends the loop or moves to a new position; the range bounds a server that keeps moving.
         for _ in range(ATLASSIAN_LIMIT_ITEMS):
@@ -610,7 +629,9 @@ class SourceService:
                 "method": "GET", "relative_url": CONFLUENCE_SEARCH_URL, "params": json.dumps({**search, **paging})}))
             links = _as_dict(reply.get("_links"))
             rows += len(reply["results"])
-            entries += _confluence_entries(reply["results"], links.get("base"))
+            readable, closed = _confluence_entries(reply["results"], links.get("base"))
+            entries += readable
+            restricted |= closed
             if not links.get("next") or rows >= ATLASSIAN_LIMIT_ITEMS:
                 break
             paging = _next_paging(links["next"])
@@ -619,21 +640,19 @@ class SourceService:
             seen.append(paging)
         else:
             raise PlatformError("the Confluence listing did not advance", kind="bad_payload")
-        if scope.get("space_key"):
-            selection = {"space_key": scope["space_key"]}
-        elif scope.get("include_children"):
-            selection = {"cql": cql}   # the loader's page_ids take no child pages
-        else:
-            selection = {"page_ids": list(scope.get("page_ids") or [])}
-        return (entries[:ATLASSIAN_LIMIT_ITEMS], rows >= ATLASSIAN_LIMIT_ITEMS,
-                {**selection, "max_pages": ATLASSIAN_LIMIT_ITEMS})
+        # A page that one reply shows as restricted stays out, whatever another reply says about it.
+        entries = [entry for entry in entries if entry["key"] not in restricted][:ATLASSIAN_LIMIT_ITEMS]
+        return (entries, rows >= ATLASSIAN_LIMIT_ITEMS,
+                {"page_ids": list(dict.fromkeys(entry["key"] for entry in entries)),
+                 "max_pages": ATLASSIAN_LIMIT_ITEMS}, restricted)
 
     @staticmethod
-    def _list_jira(call: Callable, scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+    def _list_jira(call: Callable,
+                   scope: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, dict[str, Any], set[str]]:
         jql = _effective_jql(scope)
         rows = _listing_rows(call("search_using_jql", {"jql": jql, "limit": ATLASSIAN_LIMIT_ITEMS}))
         return (_jira_entries(rows)[:ATLASSIAN_LIMIT_ITEMS], len(rows) >= ATLASSIAN_LIMIT_ITEMS,
-                {"jql": jql, "max_total_issues": ATLASSIAN_LIMIT_ITEMS})
+                {"jql": jql, "max_total_issues": ATLASSIAN_LIMIT_ITEMS}, set())
 
     def _claim_listing(self, session: Session, project_id: int, source: Source) -> None:
         """Take the sync slot with one conditional UPDATE, so two requests cannot both list."""
@@ -1104,20 +1123,28 @@ def _jira_entries(rows: list[Any]) -> list[dict[str, Any]]:
     return entries
 
 
-def _confluence_entries(rows: list[Any], base: Any) -> list[dict[str, Any]]:
-    """Catalog entries from the pages of one search reply.
+def _confluence_entries(rows: list[Any], base: Any) -> tuple[list[dict[str, Any]], set[str]]:
+    """Catalog entries and restricted page keys from the pages of one search reply.
 
-    A row is dropped without an id or a title, and unless it shows that no user or group restriction limits
-    who reads it: indexing leaves restricted pages out, so the items must not name them.
+    A row without an id is dropped. A page is restricted unless the row shows its parents, and shows for the
+    page and for every parent that no user or group restriction limits who reads it: a parent's restriction
+    holds for its child pages, and restricted content must be neither indexed nor named. An open row
+    without a title is dropped.
     """
-    entries = []
+    entries, restricted = [], set()
     for row in map(_as_dict, rows):
         key = str(row.get("id") or "").strip()
-        name = str(row.get("title") or "").strip()
-        if not key or not name:
+        if not key:
             continue
-        read = _as_dict(_as_dict(_as_dict(row.get("restrictions")).get("read")).get("restrictions"))
-        if any(_as_dict(read.get(kind)).get("results") != [] for kind in ("user", "group")):
+        parents = row.get("ancestors")
+        if not isinstance(parents, list) or any(
+                _as_dict(_as_dict(_as_dict(_as_dict(_as_dict(page).get("restrictions")).get("read"))
+                                  .get("restrictions")).get(kind)).get("results") != []
+                for page in (row, *parents) for kind in ("user", "group")):
+            restricted.add(key[:1024])
+            continue
+        name = str(row.get("title") or "").strip()
+        if not name:
             continue
         webui = _as_dict(row.get("_links")).get("webui")
         # Only a path is added to the base, so a row cannot name another host.
@@ -1125,7 +1152,7 @@ def _confluence_entries(rows: list[Any], base: Any) -> list[dict[str, Any]]:
         number = _as_dict(row.get("version")).get("number")
         entries.append({"key": key[:1024], "name": name[:1024], "url": link.strip() if safe_link(link) else None,
                         "version": "" if number is None else str(number)[:255], "metadata": {}})
-    return entries
+    return entries, restricted
 
 
 def _as_dict(value: Any) -> dict[str, Any]:

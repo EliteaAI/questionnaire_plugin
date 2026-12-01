@@ -664,7 +664,7 @@ def _atlassian_client(app):
          "data": {"token": "hidden-confluence-token"}},
         {"type": "jira", "elitea_title": "jira-cred", "label": "Jira", "project_id": 1, "shared": False,
          "data": {"token": "hidden-jira-token"}}]
-    open_page = {"id": "1", "title": "Home", "restrictions": {"read": {"restrictions": {
+    open_page = {"id": "1", "title": "Home", "ancestors": [], "restrictions": {"read": {"restrictions": {
         "user": {"results": []}, "group": {"results": []}}}}}
     app.platform.tool_results["execute_generic_confluence"] = (
         f'HTTP: GETrest/api/content/search -> 200OK{json.dumps({"results": [open_page]})}')

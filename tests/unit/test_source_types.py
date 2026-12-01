@@ -1119,9 +1119,18 @@ def _read_rules(user=(), group=()):
     return {"read": {"restrictions": {"user": {"results": list(user)}, "group": {"results": list(group)}}}}
 
 
-def _page(number, **restricted_to):
+def _page(number, ancestors=(), **restricted_to):
     return {"id": str(number), "title": f"Page {number}", "version": {"number": 3},
-            "_links": {"webui": f"/spaces/DOCS/pages/{number}"}, "restrictions": _read_rules(**restricted_to)}
+            "_links": {"webui": f"/spaces/DOCS/pages/{number}"}, "restrictions": _read_rules(**restricted_to),
+            "ancestors": list(ancestors)}
+
+
+def _parent(**restricted_to):
+    return {"id": "9", "restrictions": _read_rules(**restricted_to)}
+
+
+EXPAND = ("version,restrictions.read.restrictions.user,restrictions.read.restrictions.group,"
+          "ancestors.restrictions.read.restrictions.user,ancestors.restrictions.read.restrictions.group")
 
 
 def _search_reply(results, next_link=None, status="200OK"):
@@ -1297,7 +1306,7 @@ def test_personal_credentials_are_never_offered_for_confluence_or_jira(session_f
 def test_confluence_space_sync_lists_pages_into_the_catalog_then_indexes(session_factory):
     rows = [_page(1), _page(2), _page(2), "junk", {"id": "3"}, {"title": "no id"},
             {"id": "4", "title": "Zażółć" * 300, "_links": {"webui": "javascript:alert(1)"}, "version": "x",
-             "restrictions": _read_rules()}]
+             "restrictions": _read_rules(), "ancestors": []}]
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply(rows)})
     sid = _add(session_factory, fake, "confluence")
     with session_factory() as s:
@@ -1309,10 +1318,10 @@ def test_confluence_space_sync_lists_pages_into_the_catalog_then_indexes(session
     assert listing["tool_params"]["method"] == "GET"
     assert listing["tool_params"]["relative_url"] == "rest/api/content/search"
     assert json.loads(listing["tool_params"]["params"]) == {
-        "cql": 'space = "DOCS" AND type = page', "limit": 100,
-        "expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}
+        "cql": 'space = "DOCS" AND type = page', "limit": 100, "expand": EXPAND}
     assert index["tool_name"] == "index_data" and index["tool_params"] == {
-        "index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10, "space_key": "DOCS", "max_pages": 1000}
+        "index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10, "page_ids": ["1", "2", "4"],
+        "max_pages": 1000}
     assert listing["mcp_tokens"] is None and index["mcp_tokens"] is None
     with session_factory() as s:
         items = {i.item_key: i for i in s.query(CatalogItem).filter_by(source_id=sid)}
@@ -1322,20 +1331,21 @@ def test_confluence_space_sync_lists_pages_into_the_catalog_then_indexes(session
         assert len(items["4"].name) == 1024 and items["4"].url is None and items["4"].version == ""
 
 
-@pytest.mark.parametrize("include_children, cql, index_scope", [
-    (False, "type = page AND id in (11,22)", {"page_ids": ["11", "22"]}),
-    (True, "type = page AND (id in (11,22) OR ancestor in (11,22))",
-     {"cql": "type = page AND (id in (11,22) OR ancestor in (11,22))"}),
+@pytest.mark.parametrize("include_children, cql, listed", [
+    # page 22 of the stored list is deleted or unreadable: the listing does not return it
+    (False, "type = page AND id in (11,22)", [11]),
+    (True, "type = page AND (id in (11,22) OR ancestor in (11,22))", [11, 33]),
 ])
-def test_confluence_pages_with_children_index_by_ancestor_cql(session_factory, include_children, cql, index_scope):
-    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(11)])})
+def test_confluence_page_list_indexes_exactly_the_listed_pages(session_factory, include_children, cql, listed):
+    reply = _search_reply([_page(number) for number in listed])
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": reply})
     sid = _add(session_factory, fake, "confluence", credential="conf-cred", page_ids=["11", "22"],
                include_children=include_children)
     _sync(session_factory, fake, sid)
     listing, index = _toolkit_calls(fake)
     assert json.loads(listing["tool_params"]["params"])["cql"] == cql
     assert index["tool_params"] == {"index_name": f"qsrc{sid}", "clean_index": True, "progress_step": 10,
-                                    "max_pages": 1000, **index_scope}
+                                    "max_pages": 1000, "page_ids": [str(number) for number in listed]}
 
 
 @pytest.mark.parametrize("paging, link", [
@@ -1348,8 +1358,7 @@ def test_confluence_listing_follows_the_next_link_until_it_is_absent(session_fac
     sid = _add(session_factory, fake, "confluence")
     outcome = _sync(session_factory, fake, sid)
     sent = [json.loads(c["tool_params"]["params"]) for c in _toolkit_calls(fake)[:-1]]
-    first = {"cql": 'space = "DOCS" AND type = page', "limit": 100,
-             "expand": "version,restrictions.read.restrictions.user,restrictions.read.restrictions.group"}
+    first = {"cql": 'space = "DOCS" AND type = page', "limit": 100, "expand": EXPAND}
     assert sent == [first, {**first, **paging}] and outcome.item_count == 2
     with session_factory() as s:
         assert s.query(SourceSync).one().report.get("capped") is None
@@ -1408,7 +1417,85 @@ def test_confluence_page_not_shown_as_open_to_read_stays_out_of_the_items(sessio
     assert outcome.item_count == 1 and outcome.message == "indexing 1 pages"
     with session_factory() as s:
         assert [i.item_key for i in s.query(CatalogItem).filter_by(source_id=sid)] == ["1"]
-    assert "include_restricted_content" not in _toolkit_calls(fake)[-1]["tool_params"]
+    index = _toolkit_calls(fake)[-1]["tool_params"]
+    assert index["page_ids"] == ["1"] and "include_restricted_content" not in index
+
+
+@pytest.mark.parametrize("ancestors", [
+    [_parent(user=["u1"])],
+    [_parent(), _parent(group=["staff"])],
+    # a parent without both empty lists does not show that it is open
+    [{"id": "9"}], [_parent(), "junk"], [{"id": "9", "restrictions": {"read": {"restrictions": {}}}}],
+    # a row that does not show its parents
+    None, "none", {}, "absent",
+])
+def test_confluence_page_below_a_restricted_or_unshown_parent_stays_out(session_factory, ancestors):
+    child = _page(2)
+    if ancestors == "absent":
+        del child["ancestors"]
+    else:
+        child["ancestors"] = ancestors
+    reply = _search_reply([_page(1, ancestors=[_parent(), _parent()]), child])
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": reply})
+    sid = _add(session_factory, fake, "confluence")
+    outcome = _sync(session_factory, fake, sid)
+    assert outcome.item_count == 1 and outcome.message == "indexing 1 pages"
+    with session_factory() as s:
+        assert [i.item_key for i in s.query(CatalogItem).filter_by(source_id=sid)] == ["1"]
+    assert _toolkit_calls(fake)[-1]["tool_params"]["page_ids"] == ["1"]
+
+
+@pytest.mark.parametrize("rows", [
+    [_page(1), _page(2), _page(2, user=["u1"])],
+    [_page(2, user=["u1"]), _page(1), _page(2)],
+], ids=["restricted-last", "restricted-first"])
+def test_a_confluence_page_shown_both_ways_counts_as_restricted(session_factory, rows):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply(rows)})
+    sid = _add(session_factory, fake, "confluence")
+    assert _sync(session_factory, fake, sid).item_count == 1
+    assert _toolkit_calls(fake)[-1]["tool_params"]["page_ids"] == ["1"]
+
+
+def _refuse_index_start(fake):
+    run_tool = fake.test_toolkit_tool
+
+    def refusing(project_id, **kwargs):
+        if kwargs["tool_name"] == "index_data":
+            raise PlatformError("refused", kind="tool_failed")
+        return run_tool(project_id, **kwargs)
+
+    fake.test_toolkit_tool = refusing
+
+
+@pytest.mark.parametrize("second, refused, raises, live", [
+    # the whole listing is restricted
+    ([_page(1, user=["u1"]), _page(2, ancestors=[_parent(user=["u1"])])], False, SourceError, set()),
+    # the listing stops at its limit and no longer reaches page 1: only the restricted page goes
+    ([_page(2, group=["staff"])] + [_page(n) for n in range(100, 1099)], False, None, {"1"}),
+    # a later step fails: the restriction still holds
+    ([_page(1), _page(2, user=["u1"])], True, PlatformError, {"1"}),
+], ids=["all-restricted", "capped", "index-refused"])
+def test_a_newly_restricted_confluence_page_leaves_the_items_whatever_happens_next(
+        session_factory, second, refused, raises, live):
+    replies = [_search_reply([_page(1), _page(2)]), _search_reply(second)]
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": lambda config, params: replies.pop(0)})
+    sid = _add(session_factory, fake, "confluence")
+    _sync(session_factory, fake, sid)
+    _settle(session_factory, sid)
+    if refused:
+        _refuse_index_start(fake)
+    if raises:
+        with pytest.raises(raises):
+            _sync(session_factory, fake, sid)
+    else:
+        _sync(session_factory, fake, sid)
+    assert not _live(session_factory, sid, "2")
+    assert {key for key in ("1", "2") if _live(session_factory, sid, key)} == live
+    with session_factory() as s:
+        if raises:
+            assert s.get(Source, sid).item_count == len(live)
+        else:
+            assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().removed == 1
 
 
 def test_confluence_page_restricted_after_a_sync_leaves_the_items(session_factory):
