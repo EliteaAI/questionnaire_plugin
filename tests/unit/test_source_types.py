@@ -1470,7 +1470,7 @@ def _refuse_index_start(fake):
 @pytest.mark.parametrize("second, refused, raises, live", [
     # the whole listing is restricted
     ([_page(1, user=["u1"]), _page(2, ancestors=[_parent(user=["u1"])])], False, SourceError, set()),
-    # the listing stops at its limit and no longer reaches page 1: only the restricted page goes
+    # the listing stops at its limit, no longer reaches page 1 and finds no index: only the restricted page goes
     ([_page(2, group=["staff"])] + [_page(n) for n in range(100, 1099)], False, None, {"1"}),
     # a later step fails: the restriction still holds
     ([_page(1), _page(2, user=["u1"])], True, PlatformError, {"1"}),
@@ -1777,7 +1777,7 @@ def test_listing_at_the_limit_ends_partial_for_pages_and_issues(session_factory,
     assert len(_toolkit_calls(fake)) == (11 if source_type == "confluence" else 2)
     message = f"the listing stopped at 1000 {items}; narrow {narrow}"
     assert outcome.message == message and outcome.item_count == 1000
-    assert _live(session_factory, sid, "older")      # a capped listing removes nothing
+    assert _live(session_factory, sid, "older")      # no index was removed, so a capped listing removes nothing
     with session_factory() as s:
         source = s.get(Source, sid)
         assert (source.status, source.error, source.item_count) == ("partial", message, 1000)
