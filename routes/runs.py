@@ -9,7 +9,7 @@ runner deletes it on a terminal state.
 """
 
 import flask
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from pylon.core.tools import log, web
 
@@ -27,7 +27,7 @@ from ..core.extraction.questions import LANG_CODE_RE
 from ..core.pipeline.runtime import runs_bucket, settings_map
 from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
-from ..core.runs import lifecycle
+from ..core.runs import lifecycle, review
 from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import MAX_NAME_LENGTH, clamp_page, run_to_dict
 from ..web.auth import current_actor
@@ -44,11 +44,29 @@ ANSWER_STATUSES = frozenset({"answered", "suggested", "not_found", "error"})
 MAX_SEARCH_CHARS = 200
 
 
-def _run_or_404(session, actor, run_id):
+def run_or_404(session, actor, run_id):
     run = scoped_get(session, Run, actor.project_id, run_id)
     if run is None:
         flask.abort(_error(404, "not found"))
     return run
+
+
+def review_refusal(exc: review.ReviewRefused):
+    """The answer to a refused review call; a 409 of another editor's lock names that editor."""
+    return _error(exc.status, exc.message, **({"editor": exc.editor} if exc.editor else {}))
+
+
+def review_editor_name(module, actor, run_id) -> str | None:
+    """The name to store with the caller's review lock, read before the transaction that takes the lock, so the
+    platform call (up to its timeout) never holds the row lock. A live holder keeps its stored name without a call;
+    a run that is not in review gets ``None``, because ``review.claim`` refuses it anyway."""
+    with module.session_factory() as session:
+        run = run_or_404(session, actor, run_id)
+        if run.status != lifecycle.REVIEW_PENDING:
+            return None
+        if review.lock_live(run, utcnow()) and run.review_editor_id == actor.user_id:
+            return run.review_editor_name
+    return module.user_name_of(actor.user_id) or f"User {actor.user_id}"
 
 
 def _event(session, actor, run, message, stage=None, **data):
@@ -96,7 +114,7 @@ class Route:
                 return _error(400, f"{name!r}: only plain .xlsx and .docx file names are accepted")
             names.append(name.strip())
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if run.status != lifecycle.DRAFT:
                 return _error(409, "files can only be added to a draft run")
             existing = [f for f in (run.files or []) if f.get("name") not in names]
@@ -127,10 +145,18 @@ class Route:
     def api_run_start(self, run_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
+            if run.status == lifecycle.REVIEW_PENDING:
+                # The row lock orders Confirm against a review write that takes the review lock at the same moment.
+                session.refresh(run, with_for_update=True)
             after_review = run.status == lifecycle.REVIEW_PENDING
             if run.status != lifecycle.DRAFT and not after_review:
                 return _error(409, f"run is {run.status}")
+            if after_review:
+                try:
+                    review.confirm_check(session, actor.project_id, run, actor.user_id, utcnow())
+                except review.ReviewRefused as exc:
+                    return review_refusal(exc)
             if not after_review and not run.files:
                 return _error(400, "add at least one file first")
             if not run.source_ids:
@@ -181,7 +207,7 @@ class Route:
                 payload.get("review_questions", False), bool):
             return _error(400, 'body must be empty or {"review_questions": true|false}')
         with self.session_factory() as session:
-            original = _run_or_404(session, actor, run_id)
+            original = run_or_404(session, actor, run_id)
             if original.status not in lifecycle.CLONABLE:
                 return _error(409, "a run can be cloned only when it is finished, failed, cancelled or waiting for review")
             if original.queued_at is None:
@@ -211,7 +237,7 @@ class Route:
     def api_run_resume(self, run_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if run.status not in (lifecycle.PAUSED, lifecycle.FAILED):
                 return _error(409, f"run is {run.status}, only paused or failed runs resume")
             if run.lease_until is not None and as_utc(run.lease_until) > utcnow():
@@ -239,7 +265,7 @@ class Route:
     def api_run_pause(self, run_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if run.status not in lifecycle.WORKER_STAGES and run.status != lifecycle.QUEUED:
                 return _error(409, f"run is {run.status}")
             if run.status == lifecycle.QUEUED:
@@ -254,7 +280,7 @@ class Route:
     def api_run_cancel(self, run_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if lifecycle.is_terminal(run.status):
                 return _error(409, f"run is {run.status}")
             if run.status in lifecycle.USER_DRIVEN:
@@ -273,14 +299,21 @@ class Route:
 
     @web.route("/backend/runs/<int:run_id>/questions/<int:question_id>/contexts", methods=["PUT"])
     def api_run_question_contexts(self, run_id, question_id):
-        """Attach contexts to one question before answering starts: ``{"context_ids": [id]}``."""
+        """Attach contexts to one question before answering starts: ``{"context_ids": [id]}``. While the questions
+        are in review the call takes the review lock like every review write, so the one-editor rule has no side door."""
         actor = current_actor()
         try:
             context_ids = validate_context_ids(_json_body())
         except ContextError as exc:
             return _error(400, str(exc))
+        name = review_editor_name(self, actor, run_id)
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
+            if run.status == lifecycle.REVIEW_PENDING:
+                try:
+                    review.claim(session, actor.project_id, run.id, actor.user_id, name, utcnow())
+                except review.ReviewRefused as exc:
+                    return review_refusal(exc)
             question = scoped_get(session, RunQuestion, actor.project_id, question_id)
             if question is None or question.run_id != run.id:
                 return _error(404, "not found")
@@ -295,7 +328,7 @@ class Route:
                 return _error(409, "answering has started")
             session.commit()
             session.refresh(question)
-            body = _question_dict(question)
+            body = question_dict(question)
         return body
 
     @web.route("/backend/runs/<int:run_id>/contexts", methods=["GET"])
@@ -303,7 +336,7 @@ class Route:
         """The context texts the run used; empty until answering starts."""
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             return dict(run.context_snapshot or {})
 
     @web.route("/backend/runs/<int:run_id>/language", methods=["POST"])
@@ -317,7 +350,7 @@ class Route:
         if not LANG_CODE_RE.match(code):
             return _error(400, 'body must be {"language": "<2 or 3 letter language code>"}')
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if run.status in LANGUAGE_LOCKED_STATUSES or not (run.progress or {}).get("total"):
                 return _error(409, "the language can be changed after the questions are extracted")
             if run.language != code:
@@ -343,7 +376,7 @@ class Route:
         if order not in ("question", "recent"):
             return _error(400, "order must be question or recent")
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             base = (scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id)
                     .outerjoin(RunAnswer, (RunAnswer.run_question_id == RunQuestion.id) & RunAnswer.is_final.is_(True)))
             criteria = []
@@ -354,7 +387,8 @@ class Route:
                 criteria.append(RunQuestion.text_original.ilike(like) | RunAnswer.answer_en.ilike(like)
                                 | RunQuestion.client_number.ilike(like))
             if status == "pending":
-                criteria.append(RunAnswer.id.is_(None))
+                # An excluded row is never answered, so it is not waiting for an answer either.
+                criteria.extend((RunAnswer.id.is_(None), RunQuestion.excluded_by_user.is_(False)))
             elif status:
                 criteria.append(RunAnswer.status == status)
             if order == "recent":
@@ -371,20 +405,24 @@ class Route:
                 select(RunAnswer.status, func.count()).where(RunAnswer.run_id == run.id, RunAnswer.is_final.is_(True))
                 .group_by(RunAnswer.status)):
                 counts[st] = int(n)
-            total_questions = session.execute(select(func.count()).select_from(
-                scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id).subquery())).scalar_one()
-            counts["pending"] = max(0, int(total_questions) - sum(v for k, v in counts.items() if k != "pending"))
+            total_questions, excluded = session.execute(
+                scoped_select(RunQuestion, actor.project_id, RunQuestion.run_id == run.id).with_only_columns(
+                    func.count(),
+                    func.coalesce(func.sum(case((RunQuestion.excluded_by_user.is_(True), 1), else_=0)), 0))).one()
+            answered = sum(v for k, v in counts.items() if k != "pending")
+            counts["excluded"] = int(excluded)
+            counts["pending"] = max(0, int(total_questions) - int(excluded) - answered)
             groups = [g for (g,) in session.execute(
                 select(RunQuestion.group).where(RunQuestion.run_id == run.id, RunQuestion.project_id == actor.project_id)
                 .distinct().order_by(RunQuestion.group)) if g]
-            items = [{"question": _question_dict(r), "answer": _answer_dict(answers.get(r.id))} for r in rows]
+            items = [{"question": question_dict(r), "answer": _answer_dict(answers.get(r.id))} for r in rows]
         return {"items": items, "total": int(total), "limit": limit, "offset": offset, "counts": counts, "groups": groups}
 
     @web.route("/backend/runs/<int:run_id>/exports", methods=["GET"])
     def api_run_exports(self, run_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             rows = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                                    .order_by(RunExport.id.desc())).scalars().all()
             return {"items": [export_to_dict(e) for e in rows]}
@@ -393,7 +431,7 @@ class Route:
     def api_run_export_create(self, run_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if run.status == lifecycle.DRAFT:
                 return _error(409, "the run has not started")
             try:
@@ -410,7 +448,7 @@ class Route:
     def api_run_export_download(self, run_id, export_id):
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             export = scoped_get(session, RunExport, actor.project_id, export_id)
             if export is None or export.run_id != run.id:
                 return _error(404, "not found")
@@ -429,7 +467,7 @@ class Route:
         uses it when no export exists: the platform refuses a file write to that role."""
         actor = current_actor()
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if run.status == lifecycle.DRAFT:
                 return _error(409, "the run has not started")
             built = build_workbook(session, actor.project_id, run)
@@ -447,11 +485,12 @@ def _xlsx_response(data: bytes, filename: str):
     return response
 
 
-def _question_dict(q: RunQuestion) -> dict:
+def question_dict(q: RunQuestion) -> dict:
     return {"id": q.id, "ordinal": q.ordinal, "client_number": q.client_number, "number_generated": q.number_generated,
             "text_original": q.text_original, "text_english": q.text_english, "group": q.group,
             "file_context": q.file_context, "location": q.location, "excluded_by_user": q.excluded_by_user,
-            "duplicate_of_id": q.duplicate_of_id, "context_version_ids": list(q.context_version_ids or [])}
+            "duplicate_of_id": q.duplicate_of_id, "context_version_ids": list(q.context_version_ids or []),
+            "note": q.note, "review_state": q.review_state}
 
 
 def _answer_dict(a: RunAnswer | None) -> dict | None:

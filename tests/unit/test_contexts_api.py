@@ -1,9 +1,12 @@
 """Context routes: CRUD, copy, soft delete with confirmation, config attach, question attach, the run snapshot."""
 
+import datetime as dt
+
 import pytest
 from sqlalchemy import select
 
 from plugins.questionnaire_plugin.core.contexts import service
+from plugins.questionnaire_plugin.core.db.base import as_utc, utcnow
 from plugins.questionnaire_plugin.core.db.models import (
     Config, ConfigVersion, Context, ContextVersion, Run, RunQuestion, Source,
 )
@@ -237,6 +240,43 @@ def test_question_attach_before_answering_and_refused_after(env):
     assert late.status_code == 409 and late.get_json()["error"] == "answering has started"
 
 
+def _hold_review(sf, rid, user, seconds):
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.review_editor_id, run.review_editor_name = user, "Ada"
+        run.review_lock_until = utcnow() + dt.timedelta(seconds=seconds)
+        s.commit()
+
+
+def test_question_attach_in_review_is_refused_while_another_editor_holds_the_review(env):
+    c, _, sf = env
+    created = new_context(c)
+    rid, qid = new_run_with_question(c, sf, status="review_pending")
+    _hold_review(sf, rid, ADMIN, 60)
+    response = c.put(f"/backend/runs/{rid}/questions/{qid}/contexts", json={"context_ids": [created["id"]]}, headers=hdr(EDITOR))
+    assert response.status_code == 409, response.get_json()
+    assert response.get_json()["editor"] == {"id": ADMIN, "name": "Ada"}
+    with sf() as s:
+        assert s.get(RunQuestion, qid).context_version_ids == []
+        assert s.get(Run, rid).review_editor_id == ADMIN
+
+
+@pytest.mark.parametrize("holder", [None, (EDITOR, 60), (ADMIN, -60)], ids=["free", "own_live", "other_expired"])
+def test_question_attach_in_review_takes_the_review_lock(env, holder):
+    c, _, sf = env
+    created = new_context(c)
+    rid, qid = new_run_with_question(c, sf, status="review_pending")
+    if holder:
+        _hold_review(sf, rid, *holder)
+    response = c.put(f"/backend/runs/{rid}/questions/{qid}/contexts", json={"context_ids": [created["id"]]}, headers=hdr(EDITOR))
+    assert response.status_code == 200, response.get_json()
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.review_editor_id == EDITOR
+        assert run.review_editor_name == ("Ada" if holder == (EDITOR, 60) else f"User {EDITOR}")
+        assert as_utc(run.review_lock_until) > utcnow() + dt.timedelta(seconds=100)
+
+
 def test_question_attach_is_refused_while_a_worker_stage_runs(env):
     c, _, sf = env
     created = new_context(c)
@@ -386,6 +426,7 @@ def test_start_after_review_keeps_the_pinned_version_when_the_config_or_a_contex
     with sf() as s:                    # the worker has extracted the questions and parked the run
         run = s.get(Run, rid)
         run.status, run.stage, run.worker_credential = "review_pending", None, None
+        s.add(RunQuestion(project_id=P1, run_id=rid, ordinal=1, text_original="Is there a handbook?", location={}))
         s.commit()
     second = new_context(c, name="Two")
     assert c.put(f"/backend/configs/{config_id}/contexts", json={"overall_context_ids": [second["id"]]},

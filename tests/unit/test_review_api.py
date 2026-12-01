@@ -1,0 +1,491 @@
+"""Question review routes: the list, the one-editor lock, every change, and who may call them."""
+
+import datetime as dt
+import time
+
+import pytest
+from plugins.questionnaire_plugin.core.db.base import utcnow
+from plugins.questionnaire_plugin.core.db.models import Run, RunQuestion, Source
+from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
+from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
+from plugins.questionnaire_plugin.core.runs import lifecycle
+from plugins.questionnaire_plugin.core.settings import Settings
+from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
+from plugins.questionnaire_plugin.tests.unit.test_api_authz import (
+    ADMIN,
+    EDITOR,
+    P1,
+    P2,
+    SECRET,
+    STRANGER,
+    VIEWER,
+    hdr,
+)
+from plugins.questionnaire_plugin.tests.unit.test_runs_api import KEY
+from sqlalchemy import insert, select
+
+NAMES = {EDITOR: "Eddie Editor", ADMIN: "Ada Admin"}
+HELD = "another editor is reviewing the questions"
+CONFIRMED = "the questions are confirmed"
+FREE = {"editor_id": None, "editor_name": None, "until": None, "mine": False}
+# number, text, group, file, sheet
+ROWS = [
+    ("K01", "Is there a handbook?", "Vendor", "brind.xlsx", "Sheet1"),
+    ("K02", "How often is it reviewed?", "Vendor", "brind.xlsx", "Sheet1"),
+    ("K03", "Is 100% of the data encrypted?", "Site", "brind.xlsx", "Sheet2"),
+    ("W01", "Who approves the policy?", "Policy", "policy.docx", "Table 1"),
+    ("W02", "Is the approval_recorded flag set?", "Policy", "policy.docx", "Text"),
+]
+
+
+@pytest.fixture
+def env(session_factory, sqlite_url):
+    settings = Settings(database_url=sqlite_url, ui_host_shared_secret=SECRET, platform_api_url="http://platform",
+                        credential_key=KEY)
+    roles = StaticRoleResolver({(P1, ADMIN): ["admin"], (P1, EDITOR): ["editor"], (P1, VIEWER): ["viewer"],
+                                (P2, ADMIN): ["admin"]})
+    lookups = []
+
+    def user_name_of(user_id):
+        lookups.append(user_id)
+        return NAMES.get(user_id)
+
+    app, _ = make_plugin_app(session_factory, settings, roles, platform=FakePlatformClient(), user_name_of=user_name_of)
+    with session_factory() as s:
+        s.add(Source(project_id=P1, name="Lib", type="uploaded_files", scope={}, status="ok"))
+        s.commit()
+    return app.test_client(), session_factory, lookups
+
+
+def seed(sf, status=lifecycle.REVIEW_PENDING, **fields):
+    """A run in ``status`` with the rows of ``ROWS``: K02 is marked a duplicate of K01 and K03 is excluded."""
+    with sf() as s:
+        run = Run(project_id=P1, name="Brind", status=status, language="de", **fields)
+        s.add(run)
+        s.flush()
+        rows = {}
+        for ordinal, (number, text, group, file, sheet) in enumerate(ROWS, start=1):
+            rows[number] = RunQuestion(project_id=P1, run_id=run.id, ordinal=ordinal, client_number=number,
+                                       text_original=text, group=group,
+                                       location={"file": file, "sheet": sheet, "row": ordinal + 1})
+            s.add(rows[number])
+            s.flush()
+        rows["K02"].duplicate_of_id = rows["K01"].id
+        rows["K03"].excluded_by_user = True
+        s.commit()
+        return run.id, {number: row.id for number, row in rows.items()}
+
+
+def hold(sf, rid, user, seconds, name="Holder"):
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.review_editor_id, run.review_editor_name = user, name
+        run.review_lock_until = utcnow() + dt.timedelta(seconds=seconds)
+        s.commit()
+
+
+def stored_lock(sf, rid):
+    with sf() as s:
+        run = s.get(Run, rid)
+        return run.review_editor_id, run.review_editor_name
+
+
+def context_id(c):
+    created = c.post("/backend/contexts", json={"name": "Glossary", "text": "Acme means Acme Corp."}, headers=hdr(EDITOR))
+    assert created.status_code == 201, created.get_json()
+    return created.get_json()["id"]
+
+
+def numbers(c, rid, query="", user=VIEWER):
+    page = c.get(f"/backend/runs/{rid}/review/questions{query}", headers=hdr(user))
+    assert page.status_code == 200, page.get_json()
+    return [item["client_number"] for item in page.get_json()["items"]]
+
+
+WRITES = ["lock", "add", "edit", "delete", "exclude", "include", "merge", "split", "contexts", "group_contexts"]
+
+
+def write_call(name, rid, ids, context):
+    """Method, path and body of one review write on the seeded rows; each one succeeds on a free lock."""
+    base = f"/backend/runs/{rid}/review"
+    return {
+        "lock": ("POST", f"{base}/lock", None),
+        "add": ("POST", f"{base}/questions", {"after_id": ids["K01"], "text": "Is there a deputy?"}),
+        "edit": ("PATCH", f"{base}/questions/{ids['K01']}", {"text": "Is there a written handbook?"}),
+        "delete": ("POST", f"{base}/delete", {"ids": [ids["K02"]]}),
+        "exclude": ("POST", f"{base}/exclude", {"ids": [ids["K01"]]}),
+        "include": ("POST", f"{base}/include", {"ids": [ids["K03"]]}),
+        "merge": ("POST", f"{base}/merge", {"ids": [ids["K01"], ids["K02"]]}),
+        "split": ("POST", f"{base}/split", {"id": ids["K01"], "texts": ["Is there a handbook?", "Who owns it?"]}),
+        "contexts": ("POST", f"{base}/contexts", {"ids": [ids["K01"]], "context_ids": [context]}),
+        "group_contexts": ("POST", f"{base}/group-contexts", {"group": "Vendor", "context_ids": [context]}),
+    }[name]
+
+
+def send(c, call, user=EDITOR, project=P1):
+    method, path, body = call
+    return c.open(path, method=method, json=body, headers=hdr(user, project=project))
+
+
+def question_rows(sf, rid):
+    with sf() as s:
+        return [(q.client_number, q.text_original, q.excluded_by_user, list(q.context_version_ids or []))
+                for q in s.execute(select(RunQuestion).where(RunQuestion.run_id == rid)
+                                   .order_by(RunQuestion.ordinal)).scalars()]
+
+
+# ------------------------------------------------------------------ reads
+
+
+def test_review_summary_shows_counts_filters_and_a_free_lock_to_a_viewer(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    response = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER))
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert body["summary"] == {"questions": 5, "groups": 3, "files": 2, "excluded": 1, "duplicates": 1, "language": "de"}
+    assert (body["groups"], body["files"]) == (["Policy", "Site", "Vendor"], ["brind.xlsx", "policy.docx"])
+    assert (body["lock"], body["group_contexts"]) == (FREE, {})
+
+
+def test_review_summary_shows_the_live_holder_and_hides_an_expired_one(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    hold(sf, rid, ADMIN, 60, "Ada Admin")
+    lock = c.get(f"/backend/runs/{rid}/review", headers=hdr(EDITOR)).get_json()["lock"]
+    assert (lock["editor_id"], lock["editor_name"], lock["mine"]) == (ADMIN, "Ada Admin", False) and lock["until"]
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(ADMIN)).get_json()["lock"]["mine"] is True
+    hold(sf, rid, ADMIN, -1, "Ada Admin")
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(EDITOR)).get_json()["lock"] == FREE
+
+
+def test_question_list_pages_in_order_and_shows_the_review_fields(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    page = c.get(f"/backend/runs/{rid}/review/questions?limit=2&offset=1", headers=hdr(VIEWER)).get_json()
+    assert (page["total"], page["limit"], page["offset"]) == (5, 2, 1)
+    assert [i["client_number"] for i in page["items"]] == ["K02", "K03"]
+    first = page["items"][0]
+    assert (first["duplicate_of_id"], first["note"], first["review_state"]) == (ids["K01"], None, "extracted")
+    clamped = c.get(f"/backend/runs/{rid}/review/questions?limit=9999&offset=-4", headers=hdr(VIEWER)).get_json()
+    assert (clamped["limit"], clamped["offset"], len(clamped["items"])) == (200, 0, 5)
+    assert c.get(f"/backend/runs/{rid}/review/questions?limit=abc", headers=hdr(VIEWER)).get_json()["limit"] == 50
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("?group=Vendor", ["K01", "K02"]),
+    ("?file=policy.docx", ["W01", "W02"]),
+    ("?duplicates=1", ["K02"]),
+    ("?excluded=1", ["K03"]),
+    ("?q=HANDBOOK", ["K01"]),
+    ("?q=w0", ["W01", "W02"]),
+    ("?q=100%25", ["K03"]),
+    ("?q=%25", ["K03"]),
+    ("?q=_", ["W02"]),
+    ("?q=%5C", []),
+    ("?group=Vendor&q=often", ["K02"]),
+    ("?group=Nobody", []),
+    ("?duplicates=0&excluded=0", ["K01", "K02", "K03", "W01", "W02"]),
+], ids=["group", "file", "duplicates", "excluded", "search_case", "search_number", "search_percent_text",
+        "search_percent_alone", "search_underscore", "search_backslash", "group_and_search", "unknown_group", "flags_off"])
+def test_question_list_filters_and_searches_literally(env, query, expected):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    assert numbers(c, rid, query) == expected
+
+
+@pytest.mark.parametrize("query", ["?q=" + "x" * 201, "?group=" + "g" * 256, "?file=" + "f" * 256],
+                         ids=["search", "group", "file"])
+def test_question_list_refuses_a_filter_over_its_bound(env, query):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    refused = c.get(f"/backend/runs/{rid}/review/questions{query}", headers=hdr(VIEWER))
+    assert refused.status_code == 400, refused.get_json()
+
+
+def test_question_list_accepts_a_search_at_its_bound(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    assert numbers(c, rid, "?q=" + "x" * 200) == []
+
+
+def test_review_reads_of_a_confirmed_run_still_answer(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, status=lifecycle.FINISHED)
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["questions"] == 5
+    assert len(numbers(c, rid)) == 5
+
+
+def test_question_list_of_3400_rows_answers_each_filter_in_under_two_seconds(env):
+    c, sf, _ = env
+    with sf() as s:
+        run = Run(project_id=P1, name="Large", status=lifecycle.REVIEW_PENDING)
+        s.add(run)
+        s.flush()
+        rid = run.id
+        s.execute(insert(RunQuestion), [
+            {"project_id": P1, "run_id": rid, "ordinal": i, "client_number": f"N{i:04d}",
+             "text_original": f"Question {i} about 50% of the controls_{i % 7}?", "group": f"Group {i % 40}",
+             "location": {"file": "brind.xlsx" if i % 2 else "other.xlsx", "sheet": "Sheet1", "row": i + 1},
+             "excluded_by_user": i % 10 == 0}
+            for i in range(1, 3401)])
+        s.commit()
+    for query in ("", "?offset=3350", "?group=Group+7", "?file=other.xlsx", "?duplicates=1", "?excluded=1",
+                  "?q=50%25", "?q=controls_3", "?q=N3399"):
+        started = time.perf_counter()
+        page = c.get(f"/backend/runs/{rid}/review/questions{query}", headers=hdr(VIEWER))
+        elapsed = time.perf_counter() - started
+        assert page.status_code == 200 and elapsed < 2.0, (query, elapsed)
+    assert c.get(f"/backend/runs/{rid}/review/questions?excluded=1", headers=hdr(VIEWER)).get_json()["total"] == 340
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["questions"] == 3400
+
+
+# ------------------------------------------------------------------ who may call
+
+
+@pytest.mark.parametrize("name", WRITES)
+def test_a_viewer_is_refused_every_review_write(env, name):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    refused = send(c, write_call(name, rid, ids, 1), user=VIEWER)
+    assert refused.status_code == 403, refused.get_json()
+    assert stored_lock(sf, rid) == (None, None)
+
+
+@pytest.mark.parametrize("name", [*WRITES, "unlock", "summary", "list"])
+def test_review_routes_hide_a_run_of_another_project(env, name):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    call = {"unlock": ("POST", f"/backend/runs/{rid}/review/unlock", None),
+            "summary": ("GET", f"/backend/runs/{rid}/review", None),
+            "list": ("GET", f"/backend/runs/{rid}/review/questions", None)}.get(name) or write_call(name, rid, ids, 1)
+    response = send(c, call, user=ADMIN, project=P2)
+    assert response.status_code == 404, response.get_json()
+    method, path, body = call
+    assert c.open(path, method=method, json=body).status_code == 403      # no proxy secret
+    assert c.open(path, method=method, json=body, headers=hdr(STRANGER)).status_code == 403      # no role
+    assert stored_lock(sf, rid) == (None, None)
+
+
+@pytest.mark.parametrize("name", WRITES)
+def test_every_review_write_is_refused_while_another_editor_holds_the_lock(env, name):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    hold(sf, rid, ADMIN, 60, "Ada Admin")
+    before = question_rows(sf, rid)
+    refused = send(c, write_call(name, rid, ids, context_id(c)))
+    assert refused.status_code == 409, refused.get_json()
+    assert refused.get_json()["editor"] == {"id": ADMIN, "name": "Ada Admin"} and refused.get_json()["error"] == HELD
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (ADMIN, "Ada Admin")
+
+
+@pytest.mark.parametrize("status", [lifecycle.CHECKING_CONFIG, lifecycle.ANSWERING, lifecycle.FINISHED,
+                                    lifecycle.CANCELLED])
+@pytest.mark.parametrize("name", WRITES)
+def test_every_review_write_is_refused_once_the_questions_are_confirmed(env, name, status):
+    c, sf, lookups = env
+    rid, ids = seed(sf, status=status)
+    before = question_rows(sf, rid)
+    refused = send(c, write_call(name, rid, ids, context_id(c)))
+    assert refused.status_code == 409 and refused.get_json()["error"] == CONFIRMED, refused.get_json()
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (None, None)
+    assert lookups == []        # no platform call for a run that is not in review
+
+
+@pytest.mark.parametrize("name", WRITES)
+def test_every_review_write_takes_a_free_lock_with_the_editor_name(env, name):
+    c, sf, lookups = env
+    rid, ids = seed(sf)
+    done = send(c, write_call(name, rid, ids, context_id(c)))
+    assert done.status_code == (201 if name == "add" else 200), done.get_json()
+    assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor") and lookups == [EDITOR]
+
+
+@pytest.mark.parametrize("name", WRITES)
+def test_every_review_write_takes_over_an_expired_lock(env, name):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    hold(sf, rid, ADMIN, -1, "Ada Admin")
+    done = send(c, write_call(name, rid, ids, context_id(c)))
+    assert done.status_code in (200, 201), done.get_json()
+    assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+
+
+@pytest.mark.parametrize("name", [n for n in WRITES if n != "lock"])
+@pytest.mark.parametrize("body", [{}, [], "text", {"unknown": 1}], ids=["empty", "list", "string", "unknown_key"])
+def test_every_review_write_refuses_a_bad_body_and_takes_no_lock(env, name, body):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    method, path, _good = write_call(name, rid, ids, 1)
+    before = question_rows(sf, rid)
+    refused = c.open(path, method=method, json=body, headers=hdr(EDITOR))
+    assert refused.status_code == 400, refused.get_json()
+    assert c.open(path, method=method, data="not json", headers=hdr(EDITOR)).status_code == 400
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (None, None)
+
+
+# ------------------------------------------------------------------ the lock
+
+
+def test_lock_names_the_holder_refuses_a_second_editor_and_unlock_frees_only_your_own(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    taken = c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(EDITOR))
+    assert taken.status_code == 200, taken.get_json()
+    lock = taken.get_json()
+    assert (lock["editor_id"], lock["editor_name"], lock["mine"]) == (EDITOR, "Eddie Editor", True)
+    until = dt.datetime.fromisoformat(lock["until"])
+    assert dt.timedelta(seconds=110) < until - utcnow() <= dt.timedelta(seconds=120)
+    second = c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(ADMIN))
+    assert second.status_code == 409 and second.get_json()["editor"] == {"id": EDITOR, "name": "Eddie Editor"}
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(ADMIN)).status_code == 204
+    assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(EDITOR)).status_code == 204
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(ADMIN)).get_json()["lock"] == FREE
+    assert c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(ADMIN)).get_json()["editor_name"] == "Ada Admin"
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(VIEWER)).status_code == 403
+
+
+def test_lock_shows_the_user_id_when_the_platform_knows_no_name(env, monkeypatch):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    monkeypatch.delitem(NAMES, EDITOR)
+    lock = c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(EDITOR)).get_json()
+    assert lock["editor_name"] == f"User {EDITOR}" and stored_lock(sf, rid) == (EDITOR, f"User {EDITOR}")
+
+
+def test_the_holder_renews_the_lock_without_a_second_name_lookup(env):
+    c, sf, lookups = env
+    rid, ids = seed(sf)
+    assert c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(EDITOR)).status_code == 200
+    with sf() as s:
+        first = s.get(Run, rid).review_lock_until
+    assert send(c, write_call("edit", rid, ids, 1)).status_code == 200
+    assert c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(EDITOR)).status_code == 200
+    with sf() as s:
+        assert s.get(Run, rid).review_lock_until >= first
+    assert lookups == [EDITOR] and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+
+
+def test_unlock_of_a_confirmed_run_changes_nothing(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, status=lifecycle.ANSWERING)
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(EDITOR)).status_code == 204
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.ANSWERING
+
+
+def test_a_refused_change_by_the_holder_keeps_the_lock(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    assert c.post(f"/backend/runs/{rid}/review/lock", headers=hdr(EDITOR)).status_code == 200
+    refused = c.patch(f"/backend/runs/{rid}/review/questions/{ids['K01']}", json={"text": ""}, headers=hdr(EDITOR))
+    assert refused.status_code == 400, refused.get_json()
+    assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+
+
+# ------------------------------------------------------------------ the changes
+
+
+def test_saved_review_changes_show_after_the_user_leaves_and_comes_back(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    edited = c.patch(f"/backend/runs/{rid}/review/questions/{ids['K01']}",
+                     json={"text": "Is there a written handbook?", "number": "K-01", "group": "Policy"}, headers=hdr(EDITOR))
+    assert edited.status_code == 200, edited.get_json()
+    assert (edited.get_json()["client_number"], edited.get_json()["review_state"]) == ("K-01", "edited")
+    added = c.post(f"/backend/runs/{rid}/review/questions", json={"after_id": ids["K01"], "text": "Is there a deputy?"},
+                   headers=hdr(EDITOR))
+    assert added.status_code == 201 and added.get_json()["client_number"] == "gen-1", added.get_json()
+    assert added.get_json()["number_generated"] is True and added.get_json()["review_state"] == "added"
+    split = c.post(f"/backend/runs/{rid}/review/split", json={"id": ids["W01"], "texts": ["Who approves it?", "When?"]},
+                   headers=hdr(EDITOR))
+    assert split.status_code == 200, split.get_json()
+    assert [i["client_number"] for i in split.get_json()["items"]] == ["W01", "gen-2"]
+    assert c.post(f"/backend/runs/{rid}/review/unlock", headers=hdr(EDITOR)).status_code == 204
+    back = c.application.test_client()
+    page = back.get(f"/backend/runs/{rid}/review/questions", headers=hdr(EDITOR)).get_json()
+    assert [(i["client_number"], i["text_original"]) for i in page["items"]] == [
+        ("K-01", "Is there a written handbook?"), ("gen-1", "Is there a deputy?"), ("K02", "How often is it reviewed?"),
+        ("K03", "Is 100% of the data encrypted?"), ("W01", "Who approves it?"), ("gen-2", "When?"),
+        ("W02", "Is the approval_recorded flag set?")]
+    assert back.get(f"/backend/runs/{rid}/review", headers=hdr(EDITOR)).get_json()["lock"] == FREE
+
+
+def test_delete_exclude_and_include_report_how_many_rows_changed(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    excluded = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": [ids["K01"], ids["W01"]]}, headers=hdr(EDITOR))
+    assert excluded.status_code == 200 and excluded.get_json() == {"updated": 2}, excluded.get_json()
+    included = c.post(f"/backend/runs/{rid}/review/include", json={"ids": [ids["K03"]]}, headers=hdr(EDITOR))
+    assert included.get_json() == {"updated": 1}
+    deleted = c.post(f"/backend/runs/{rid}/review/delete", json={"ids": [ids["K01"]]}, headers=hdr(EDITOR))
+    assert deleted.status_code == 200 and deleted.get_json() == {"deleted": 1}, deleted.get_json()
+    assert numbers(c, rid, "?excluded=1") == ["W01"]
+    assert numbers(c, rid, "?duplicates=1") == []        # K02 pointed at the deleted K01
+    missing = c.post(f"/backend/runs/{rid}/review/delete", json={"ids": [ids["K01"]]}, headers=hdr(EDITOR))
+    assert missing.status_code == 404 and missing.get_json()["error"] == "question not found"
+
+
+@pytest.mark.parametrize("ids_of", [lambda i: [i["K01"]] * 2, lambda i: [], lambda i: [i["K01"], 0], lambda i: ["1"],
+                                    lambda i: list(range(1, 202))],
+                         ids=["duplicate", "empty", "zero", "string", "over_the_cap"])
+def test_bulk_writes_refuse_bad_ids(env, ids_of):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    refused = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": ids_of(ids)}, headers=hdr(EDITOR))
+    assert refused.status_code == 400, refused.get_json()
+
+
+def test_bulk_write_takes_200_ids_and_refuses_an_id_of_another_run(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    _other, other_ids = seed(sf)
+    refused = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": [ids["K01"], other_ids["K01"]]}, headers=hdr(EDITOR))
+    assert refused.status_code == 404, refused.get_json()
+    at_cap = c.post(f"/backend/runs/{rid}/review/exclude", json={"ids": list(range(1, 201))}, headers=hdr(EDITOR))
+    assert at_cap.status_code == 404, at_cap.get_json()        # within the cap: refused only for the unknown ids
+
+
+def test_merge_joins_rows_of_one_sheet_and_refuses_two_sheets(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    refused = c.post(f"/backend/runs/{rid}/review/merge", json={"ids": [ids["K02"], ids["K03"]]}, headers=hdr(EDITOR))
+    assert refused.status_code == 400 and refused.get_json()["error"] == "rows must be in one file and sheet"
+    merged = c.post(f"/backend/runs/{rid}/review/merge", json={"ids": [ids["K02"], ids["K01"]]}, headers=hdr(EDITOR))
+    assert merged.status_code == 200, merged.get_json()
+    body = merged.get_json()
+    assert (body["client_number"], body["review_state"], body["note"]) == ("K01", "merged", "Merged numbers: K02")
+    assert body["text_original"] == "Is there a handbook?\n\nHow often is it reviewed?"
+    docx = c.post(f"/backend/runs/{rid}/review/merge", json={"ids": [ids["W01"], ids["W02"]]}, headers=hdr(EDITOR))
+    assert docx.status_code == 200 and docx.get_json()["client_number"] == "W01", docx.get_json()
+    assert numbers(c, rid) == ["K01", "K03", "W01"]
+
+
+def test_row_and_group_contexts_are_saved_on_the_review(env):
+    c, sf, _ = env
+    rid, ids = seed(sf)
+    context = context_id(c)
+    rows = c.post(f"/backend/runs/{rid}/review/contexts", json={"ids": [ids["K01"], ids["K02"]], "context_ids": [context]},
+                  headers=hdr(EDITOR))
+    assert rows.status_code == 200 and rows.get_json() == {"updated": 2}, rows.get_json()
+    group = c.post(f"/backend/runs/{rid}/review/group-contexts", json={"group": "Vendor", "context_ids": [context]},
+                   headers=hdr(EDITOR))
+    assert group.status_code == 200, group.get_json()
+    version_ids = group.get_json()["context_version_ids"]
+    assert group.get_json()["group"] == "Vendor" and len(version_ids) == 1
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["group_contexts"] == {"Vendor": version_ids}
+    listed = c.get(f"/backend/runs/{rid}/review/questions?group=Vendor", headers=hdr(VIEWER)).get_json()["items"]
+    assert [i["context_version_ids"] for i in listed] == [version_ids, version_ids]
+    unknown = c.post(f"/backend/runs/{rid}/review/group-contexts", json={"group": "Nobody", "context_ids": [context]},
+                     headers=hdr(EDITOR))
+    assert unknown.status_code == 404, unknown.get_json()
+    gone = c.post(f"/backend/runs/{rid}/review/contexts", json={"ids": [ids["K01"]], "context_ids": [999]}, headers=hdr(EDITOR))
+    assert gone.status_code == 400, gone.get_json()
+
+
+def test_edit_of_an_unknown_question_is_not_found(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf)
+    missing = c.patch(f"/backend/runs/{rid}/review/questions/9999", json={"text": "Q?"}, headers=hdr(EDITOR))
+    assert missing.status_code == 404 and missing.get_json()["error"] == "question not found", missing.get_json()

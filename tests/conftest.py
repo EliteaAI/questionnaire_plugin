@@ -84,10 +84,11 @@ def session_factory(sqlite_url):
     engine.dispose()
 
 
-def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm=None):
+def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm=None, user_name_of=None):
     """Flask app with the plugin's real routes and guard, bound to a fake Module.
 
     ``platform`` is the FakePlatformClient the routes get from ``module.platform_client()``.
+    ``user_name_of`` stands in for the platform name lookup (``user_id -> name or None``); the default knows no name.
     """
     import flask
     import importlib
@@ -99,7 +100,7 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
     from plugins.questionnaire_plugin.web.auth import install_guard
 
     route_modules = [importlib.import_module(f"plugins.questionnaire_plugin.routes.{name}")
-                     for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation", "contexts")]
+                     for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation", "contexts", "review")]
 
     class FakeModule(DescriptorMethod):
         pass
@@ -116,6 +117,7 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
     if llm is None:
         del module.llm_client
     module.credential_box = lambda: CredentialBox(settings.credential_key) if settings.credential_key else None
+    module.user_name_of = user_name_of if user_name_of is not None else (lambda _user_id: None)
     for mod in route_modules:
         for name, fn in inspect.getmembers(mod.Route, inspect.isfunction):
             setattr(module, name, functools.partial(fn, module))
