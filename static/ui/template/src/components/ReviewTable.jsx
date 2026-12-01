@@ -274,9 +274,10 @@ function ReviewRow({ row, readOnly, blocked, selected, onSelect, onOpen }) {
 // `heldUntil` is a ref with the time, on the browser clock, when the lock of the last successful renewal runs out.
 // `onExpired` renews that lock when a write finds that the time has passed.
 // `summaryRead` is true when `groups`, `files` and `groupContexts` come from a read that is still current.
+// `onUnread` gets true while the rows are being read and after a read that failed, and false when they are current.
 export default function ReviewTable({
   runId, readOnly, heldUntil, summaryRead, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused,
-  onExpired, onBusy,
+  onExpired, onBusy, onUnread,
 }) {
   const [query, setQuery] = useState(NO_QUERY)
   const [search, setSearch] = useState('')
@@ -341,6 +342,7 @@ export default function ReviewTable({
   // No dialog opens and no bulk action runs while the rows are being read, or after a read that failed: the user
   // would act on old rows, and a dialog from an old row could save old values over newer ones.
   const unread = loading || Boolean(loadError)
+  useEffect(() => { onUnread(unread) }, [unread])
 
   const show = change => {
     setQuery(prev => ({ ...prev, offset: 0, ...change }))

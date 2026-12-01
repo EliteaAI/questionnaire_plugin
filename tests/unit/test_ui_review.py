@@ -1449,6 +1449,57 @@ out({{ before, after: confirm() }})
     assert seen == {"before": False, "after": True}
 
 
+# Only the rows are held back or refused, so the summary is read and cannot be what disables Confirm.
+@pytest.mark.parametrize("cause", [
+    "await click('Exclude')",
+    "world.lock = held; await tick(); world.lock = mine; await tick()",
+    "await change(checkbox('Excluded only'), true)",
+], ids=["after-a-write", "after-a-claim", "after-a-filter"])
+@pytest.mark.parametrize("read", ["new Promise(() => {})", "{ refused: 500, body: { error: 'boom' } }"],
+                         ids=["pending", "failed"])
+def test_confirm_waits_until_the_rows_are_read_again(bundle, cause, read):
+    seen = bundle(f"""
+await open()
+const confirm = () => button('{CONFIRM}').props.disabled
+await change(checkbox('Select question N1'), true)
+const before = confirm()
+world.refuse['GET /runs/7/review/questions'] = {read}
+{cause}
+out({{ before, after: confirm() }})
+""")
+    assert seen == {"before": False, "after": True}
+
+
+def test_confirm_waits_for_the_first_read_of_the_rows(bundle):
+    seen = bundle(f"""
+let answer
+world.refuse['GET /runs/7/review/questions'] = new Promise(resolve => {{ answer = resolve }})
+await open()
+const confirm = () => button('{CONFIRM}').props.disabled
+const waiting = confirm()
+answer({{ items: world.rows, total: 2 }})
+await settle()
+out({{ waiting, read: confirm() }})
+""")
+    assert seen == {"waiting": True, "read": False}
+
+
+def test_a_retry_that_reads_the_rows_lets_confirm_start_answering(bundle):
+    seen = bundle(f"""
+world.refuse['GET /runs/7/review/questions'] = {{ refused: 500, body: {{ error: 'boom' }} }}
+await open()
+const confirm = () => button('{CONFIRM}').props.disabled
+await click('Retry')
+const again = confirm()
+delete world.refuse['GET /runs/7/review/questions']
+await click('Retry')
+const fixed = confirm()
+await click('{CONFIRM}')
+out({{ again, fixed, starts: calls.filter(c => c.path === '/runs/7/start').length }})
+""")
+    assert seen == {"again": True, "fixed": False, "starts": 1}
+
+
 # A second tab of the same browser on the same server.
 SECOND = f"""
 const second = await import('./bundle.mjs?second')

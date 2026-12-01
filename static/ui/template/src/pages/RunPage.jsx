@@ -31,9 +31,10 @@ let releasing = Promise.resolve()
 
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
 // lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change, and
-// while the summary is not read. `onNotSent` gets the reason when a confirm is not sent.
+// while the summary or the rows are not read. `onNotSent` gets the reason when a confirm is not sent.
 function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClosed }) {
   const [writing, setWriting] = useState(false)
+  const [rowsUnread, setRowsUnread] = useState(true)
   const [review, setReview] = useState(null)
   const [summaryRead, setSummaryRead] = useState(false)
   const [claimed, setClaimed] = useState(null)
@@ -161,7 +162,7 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClos
           <Typography id="review-h" component="h2" variant="h2">Review questions</Typography>
           <Typography color="text.secondary">{summaryText(review?.summary)}</Typography>
         </Box>
-        {me.can_edit && <Button variant="contained" disabled={busy || writing || readOnly || !summaryRead} onClick={confirmQuestions}>Confirm and start answering</Button>}
+        {me.can_edit && <Button variant="contained" disabled={busy || writing || readOnly || !summaryRead || rowsUnread} onClick={confirmQuestions}>Confirm and start answering</Button>}
       </Box>
       {held && <Alert severity="warning" variant="outlined">{held}</Alert>}
       {lockError && <Alert severity="error" variant="outlined">{lockError}</Alert>}
@@ -178,7 +179,7 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onNotSent, onClos
         runId={runId} readOnly={readOnly} heldUntil={heldUntil} summaryRead={summaryRead}
         groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
         version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
-        onExpired={claim} onBusy={setWriting}
+        onExpired={claim} onBusy={setWriting} onUnread={setRowsUnread}
       />
     </Box>
   )
