@@ -149,7 +149,8 @@ function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, on
   const gone = cut ? unlisted.filter(id => deleted[id]) : unlisted
   const held = stored.filter(id => !gone.includes(id))
   const chosen = (picked ?? held).filter(id => !gone.includes(id))
-  const changed = picked !== null && (chosen.length !== held.length || chosen.some(id => !held.includes(id)))
+  // Compared with all the stored ids: a save drops a deleted context, so that alone is a change.
+  const changed = chosen.length !== stored.length || chosen.some(id => !stored.includes(id))
 
   useEffect(() => {
     if (!unchecked) return undefined
@@ -261,7 +262,8 @@ function ReviewRow({ row, readOnly, busy, selected, onSelect, onOpen }) {
 }
 
 // The extracted questions of a run before they are confirmed. `version` changes when the rows must be read again.
-export default function ReviewTable({ runId, readOnly, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused }) {
+// `onBusy` gets true when a write starts and false when it ends, so the page can hold back what must come after it.
+export default function ReviewTable({ runId, readOnly, groups = [], files = [], groupContexts = {}, version, onChanged, onRefused, onBusy }) {
   const [query, setQuery] = useState(NO_QUERY)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState({ items: [], total: 0 })
@@ -329,6 +331,7 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
   // A refused write keeps the dialog open. The rows are read again either way.
   async function save(path, body, method = apiPost) {
     setBusy(true)
+    onBusy(true)
     setError(null)
     try {
       await method(`/runs/${runId}/review/${path}`, body)
@@ -339,6 +342,7 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
       onRefused(err)
     }
     setBusy(false)
+    onBusy(false)
     onChanged()
   }
 

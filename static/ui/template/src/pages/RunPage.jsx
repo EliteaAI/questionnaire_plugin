@@ -28,8 +28,9 @@ const LOCK_MS = 45000
 let releasing = Promise.resolve()
 
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
-// lock and reads the review again instead.
+// lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change.
 function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
+  const [writing, setWriting] = useState(false)
   const [review, setReview] = useState(null)
   const [claimed, setClaimed] = useState(null)
   const [lockError, setLockError] = useState(null)
@@ -116,14 +117,14 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
           <Typography id="review-h" component="h2" variant="h2">Review questions</Typography>
           <Typography color="text.secondary">{summaryText(review?.summary)}</Typography>
         </Box>
-        {me.can_edit && <Button variant="contained" disabled={busy || readOnly} onClick={confirmQuestions}>Confirm and start answering</Button>}
+        {me.can_edit && <Button variant="contained" disabled={busy || writing || readOnly} onClick={confirmQuestions}>Confirm and start answering</Button>}
       </Box>
       {held && <Alert severity="warning" variant="outlined">{held}</Alert>}
       {lockError && <Alert severity="error" variant="outlined">{lockError}</Alert>}
       {loadError && <Alert severity="error" variant="outlined">{loadError}</Alert>}
       <ReviewTable
         runId={runId} readOnly={readOnly} groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
-        version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
+        version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal} onBusy={setWriting}
       />
     </Box>
   )

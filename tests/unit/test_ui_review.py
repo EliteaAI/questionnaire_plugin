@@ -363,6 +363,24 @@ out(textOf())
     assert "another editor is reviewing the questions" in seen and "Ann is editing the questions" in seen
 
 
+@pytest.mark.parametrize("answer", ["{}", "{ refused: 500, body: { error: 'boom' } }"], ids=["saved", "failed"])
+def test_confirm_waits_until_a_table_write_ends(bundle, answer):
+    seen = bundle(f"const answer = {answer}\n" + """
+let end
+world.refuse['POST /runs/7/review/exclude'] = new Promise(resolve => { end = resolve })
+await open()
+const confirm = () => button('Confirm and start answering').props.disabled
+const idle = confirm()
+await change(checkbox('Select question N1'), true)
+await click('Exclude')
+const waiting = confirm()
+end(answer)
+await settle()
+out({ idle, waiting, ended: confirm() })
+""")
+    assert seen == {"idle": False, "waiting": True, "ended": False}
+
+
 def test_a_row_shows_its_number_place_context_note_and_marks(bundle):
     seen = bundle("""
 world.rows = [row(1, {
@@ -630,9 +648,24 @@ await click('Save')
 out({ opened, sent: sent('POST'), asked: calls.filter(c => c.path.startsWith('/contexts/')).length })
 """)
     assert said in seen["opened"]["text"]
-    assert seen["opened"]["bank"] is True and seen["opened"]["save"] is True
+    assert seen["opened"]["bank"] is True and seen["opened"]["save"] is False
     assert seen["sent"] == [["/runs/7/review/group-contexts", {"group": "Security", "context_ids": [31, 32]}]]
     assert seen["asked"] == 0      # a whole list already shows which contexts are gone
+
+
+def test_a_group_with_only_a_deleted_context_can_be_saved_empty(bundle):
+    seen = bundle("""
+world.contexts = { items: [], total: 0 }
+world.contextIds = { Security: [99] }
+await open()
+await click('Group contexts')
+const opened = { text: textOf(), save: button('Save').props.disabled }
+await click('Save')
+out({ opened, sent: sent('POST') })
+""")
+    assert "1 context of this group was deleted. Saving drops it." in seen["opened"]["text"]
+    assert seen["opened"]["save"] is False
+    assert seen["sent"] == [["/runs/7/review/group-contexts", {"group": "Security", "context_ids": []}]]
 
 
 def test_a_context_outside_a_cut_list_is_kept_and_a_deleted_one_is_not(bundle):
