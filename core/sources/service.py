@@ -8,7 +8,8 @@ toolkit of that type with a credential reference, lists the files (``get_files_l
 (``execute_generic_confluence``) or issues (``search_using_jql``) into ``catalog_item`` and
 then runs ``index_data``. A ``confluence`` or ``jira`` sync removes the source's index
 (``remove_index``) before that, so each index holds the current list only; searches find
-nothing from the source until the new index is ready. ``other_toolkit``: reads the index of a
+nothing from the source until the new index is ready; the sync is refused while a run that has
+not ended uses the source. ``other_toolkit``: reads the index of a
 toolkit the user already has; it never creates a toolkit, never indexes and stores no
 credential.
 
@@ -21,6 +22,7 @@ carries only the stored settings, never a connection string. ``check_changes`` i
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -36,11 +38,12 @@ from sqlalchemy import distinct, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from ..db.base import as_utc, utcnow
-from ..db.models import CatalogItem, Source, SourceSync
+from ..db.models import CatalogItem, Run, Source, SourceSync
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name
 from ..platform.errors import NotFound, PlatformError, PlatformTimeout
+from ..runs import lifecycle
 
 log = logging.getLogger(__name__)
 
@@ -148,7 +151,7 @@ class SourceError(ValueError):
 
 
 class SyncRunning(SourceError):
-    """The source is busy with a sync; the API answers 409 instead of 400."""
+    """The source is busy with a sync, or a run uses it; the API answers 409 instead of 400."""
 
 
 def bucket_name(project_id: int, source_id: int) -> str:
@@ -524,10 +527,13 @@ class SourceService:
                      mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
         """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
 
-        A Confluence or Jira source that has an index removes it after the listing, so content that left
-        the source stops being found; ``status`` is committed as ``new`` first. A listing that raises
-        keeps the index. When the listing is capped or empty, the items it did not return are marked
-        removed and committed after the index removal.
+        A Confluence or Jira sync is refused with ``SyncRunning``, before anything is written, while a run
+        that is neither finished nor cancelled holds the source in its sources snapshot.
+
+        After the listing and the read of the index state, a Confluence or Jira sync commits ``status``
+        as ``new`` and removes the index when there is one, so content that left the source stops being
+        found. Then, with or without an index, the items the listing did not return are marked removed
+        and committed. A listing or an index state read that raises keeps the index.
 
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
         the ``index_data`` parameters of the same scope and the keys of the items that readers are
@@ -539,6 +545,13 @@ class SourceService:
         sync, a PATCH or a run sees ``indexing`` at once. Every failure after the claim stores the
         error and releases the claim here, because the callers roll the session back.
         """
+        if source.type != SOURCE_TYPE_SHAREPOINT:
+            # A run with the source in its snapshot searches the index until it ends, and a resume skips its sync.
+            open_runs = scoped_select(Run, project_id, Run.status.not_in(lifecycle.TERMINAL)).order_by(Run.id)
+            for run in session.execute(open_runs.with_only_columns(Run.id, Run.sources_snapshot)):
+                if str(source.id) in (run.sources_snapshot or {}):
+                    raise SyncRunning(f"run #{run.id} is using this source; sync it again when that run has "
+                                      "finished or is cancelled")
         self._claim_listing(session, project_id, source)
         source_id = source.id
         try:
@@ -567,26 +580,26 @@ class SourceService:
                 source.status = "new"
                 session.commit()
             target = source.index_name or index_name(source.id)
-            if (source.type != SOURCE_TYPE_SHAREPOINT
-                    and self.platform.index_meta(project_id, source.toolkit_id, index_name=target).state != "not_found"):
-                # Committed before the removal: a run must not reuse an index that this sync took away, even
-                # when the removal times out or the sync fails or stops later.
+            if source.type != SOURCE_TYPE_SHAREPOINT:
+                indexed = self.platform.index_meta(project_id, source.toolkit_id, index_name=target).state != "not_found"
+                # Committed before the removal: a run must not reuse an index that is gone or that this sync takes
+                # away, even when the removal times out or the sync fails or stops later.
                 source.status = "new"
                 session.commit()
-                removal = self.platform.test_toolkit_tool(
-                    project_id, toolkit_config=config, tool_name="remove_index", tool_params={"index_name": target},
-                    await_response=True, mcp_tokens=mcp_tokens)
-                _check_invocation(removal, "remove_index refused")
-                if capped or not entries:
-                    # The index is gone, so no search finds an unlisted row. A capped catalog write keeps such rows
-                    # and an empty listing raises before the write: they go here, committed against a later failure.
-                    unlisted = CatalogItem.item_key.not_in([entry["key"] for entry in entries])
-                    gone = scoped_query(session, CatalogItem, project_id, *listed_rows, unlisted).all()
-                    for row in gone:
-                        row.removed_at = utcnow()
-                    hidden += gone
-                    source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
-                    session.commit()
+                if indexed:
+                    removal = self.platform.test_toolkit_tool(
+                        project_id, toolkit_config=config, tool_name="remove_index",
+                        tool_params={"index_name": target}, await_response=True, mcp_tokens=mcp_tokens)
+                    _check_invocation(removal, "remove_index refused")
+                # No index holds an unlisted row now. A capped catalog write would keep such a row, and a later
+                # failure would leave it listed, so these rows go here, committed.
+                unlisted = CatalogItem.item_key.not_in([entry["key"] for entry in entries])
+                gone = scoped_query(session, CatalogItem, project_id, *listed_rows, unlisted).all()
+                for row in gone:
+                    row.removed_at = utcnow()
+                hidden += gone
+                source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
+                session.commit()
             if not entries:
                 raise SourceError(EMPTY_MESSAGES[source.type])
             clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
@@ -597,11 +610,14 @@ class SourceService:
             session.add(sync)
             session.flush()
             # A listing that hit the limit may be missing items, so the catalog write removes no row it did not
-            # see (a removed index took those out above). The limit counts the rows the tool returned: rows
+            # see (for Confluence and Jira those went above). The limit counts the rows the tool returned: rows
             # dropped as unusable still fill it. After a scope change the old rows belong to another scope, so
             # they go even when the listing is capped.
-            self._write_catalog(session, project_id, source, sync, entries, capped=capped, scope_changed=clean_marked)
+            count = self._write_catalog(session, project_id, source, sync, entries, capped=capped,
+                                        scope_changed=clean_marked)
             sync.removed += len(hidden)
+            if source.type != SOURCE_TYPE_SHAREPOINT:
+                source.item_count = count   # the count set above lacks the new rows
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
                 tool_params={"index_name": target, "clean_index": decision == DECISION_CLEAN,
@@ -1142,7 +1158,10 @@ def _sharepoint_entries(rows: list[Any]) -> list[dict[str, Any]]:
             continue
         category = _category_value(row.get("category"))
         link = row.get("Link") or row.get("link")
-        entries.append({"key": key[:1024], "name": name[:1024], "url": link.strip() if safe_link(link) else None,
+        url = None
+        with contextlib.suppress(ValueError):     # a host that does not parse leaves the item without a link
+            url = link.strip() if safe_link(link) else None
+        entries.append({"key": key[:1024], "name": name[:1024], "url": url,
                         "version": str(row.get("Modified") or row.get("modified") or "")[:255],
                         "metadata": {"category": category} if category else {}})
     return entries
@@ -1157,8 +1176,10 @@ def _jira_entries(rows: list[Any]) -> list[dict[str, Any]]:
             continue
         summary = str(row.get("summary") or "").strip()
         link = row.get("url")
-        entries.append({"key": key[:1024], "name": (f"{key}: {summary}" if summary else key)[:1024],
-                        "url": link.strip() if safe_link(link) else None,
+        url = None
+        with contextlib.suppress(ValueError):     # a host that does not parse leaves the item without a link
+            url = link.strip() if safe_link(link) else None
+        entries.append({"key": key[:1024], "name": (f"{key}: {summary}" if summary else key)[:1024], "url": url,
                         "version": str(row.get("updated") or "")[:255], "metadata": {}})
     return entries
 
@@ -1190,7 +1211,10 @@ def _confluence_entries(rows: list[Any], base: Any) -> tuple[list[dict[str, Any]
         # Only a path is added to the base, so a row cannot name another host.
         link = base + webui if isinstance(base, str) and isinstance(webui, str) and webui.startswith("/") else None
         number = _as_dict(row.get("version")).get("number")
-        entries.append({"key": key[:1024], "name": name[:1024], "url": link.strip() if safe_link(link) else None,
+        url = None
+        with contextlib.suppress(ValueError):     # a host that does not parse leaves the item without a link
+            url = link.strip() if safe_link(link) else None
+        entries.append({"key": key[:1024], "name": name[:1024], "url": url,
                         "version": "" if number is None else str(number)[:255], "metadata": {}})
     return entries, restricted
 
@@ -1236,10 +1260,13 @@ def _confluence_search_reply(text: Any) -> dict[str, Any]:
 
 
 def _next_paging(link: Any) -> dict[str, str]:
-    """The paging position of a ``_links.next`` address; its path and search text are never followed."""
-    if not isinstance(link, str):
-        return {}
-    query = parse_qs(urlparse(link).query)
+    """The paging position of a ``_links.next`` address; its path and search text are never followed.
+
+    An address that is not text or does not parse gives no position."""
+    query: dict[str, list[str]] = {}
+    if isinstance(link, str):
+        with contextlib.suppress(ValueError):
+            query = parse_qs(urlparse(link).query)
     return {key: query[key][0] for key in ("start", "cursor") if key in query}
 
 

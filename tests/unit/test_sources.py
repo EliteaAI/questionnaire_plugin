@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, Source, SourceSync
+from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
 from plugins.questionnaire_plugin.core.platform.errors import PlatformError
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
@@ -733,6 +733,23 @@ def test_catalog_search_finds_a_jira_issue_by_name(app):
     assert c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR)).status_code == 202
     found = c.get(f"/backend/sources/{sid}/catalog", query_string={"q": "rotate"}, headers=hdr(VIEWER)).get_json()
     assert [(i["key"], i["name"]) for i in found["items"]] == [("OPS-7", "OPS-7: Rotate the keys")]
+
+
+def test_sync_of_a_source_that_a_run_uses_answers_409_and_names_the_run(app, session_factory):
+    c = _atlassian_client(app)
+    sid = c.post("/backend/sources", json=LISTED_BODIES["jira"], headers=hdr(EDITOR)).get_json()["id"]
+    with session_factory() as s:
+        run = Run(project_id=1, name="Run", status="paused", source_ids=[sid], files=[],
+                  sources_snapshot={str(sid): {"index_name": f"qsrc{sid}"}})
+        s.add(run)
+        s.commit()
+        run_id = run.id
+    calls = len(app.platform.calls)
+    reply = c.post(f"/backend/sources/{sid}/sync", json={}, headers=hdr(EDITOR))
+    assert reply.status_code == 409, reply.data
+    assert reply.get_json()["error"] == (
+        f"run #{run_id} is using this source; sync it again when that run has finished or is cancelled")
+    assert len(app.platform.calls) == calls
 
 
 def test_sync_conflict_answers_409_by_error_type(app):

@@ -1387,6 +1387,7 @@ def test_confluence_listing_follows_the_next_link_until_it_is_absent(session_fac
 
 @pytest.mark.parametrize("link", [
     "/rest/api/content/search?start=100", "/rest/api/content/search?limit=100", {"href": "x"},
+    "//[wiki.example/search?start=100",     # urlparse raises ValueError on the unclosed bracket
 ])
 def test_confluence_listing_that_does_not_advance_fails_instead_of_looping(session_factory, link):
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([], link)})
@@ -1491,8 +1492,8 @@ def _refuse_index_start(fake):
 @pytest.mark.parametrize("second, failing, raises, live", [
     # the whole listing is restricted
     ([_page(1, user=["u1"]), _page(2, ancestors=[_parent(user=["u1"])])], None, SourceError, set()),
-    # the listing stops at its limit, no longer reaches page 1 and finds no index: only the restricted page goes
-    ([_page(2, group=["staff"])] + [_page(n) for n in range(100, 1099)], None, None, {"1"}),
+    # the listing stops at its limit, no longer reaches page 1 and finds no index: both pages go
+    ([_page(2, group=["staff"])] + [_page(n) for n in range(100, 1099)], None, None, set()),
     # a later step fails: the restriction still holds
     ([_page(1), _page(2, user=["u1"])], "index_data", PlatformError, {"1"}),
     # the index state cannot be read, so the old index may still hold the page
@@ -1523,7 +1524,7 @@ def test_a_newly_restricted_confluence_page_leaves_the_items_whatever_happens_ne
             # a run must sync this source again instead of reusing its index
             assert source.status not in INDEX_OK_STATUSES and source.sync_lock_until is None
         else:
-            assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().removed == 1
+            assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().removed == 2
 
 
 def test_confluence_page_restricted_after_a_sync_leaves_the_items(session_factory):
@@ -1805,11 +1806,145 @@ def test_listing_at_the_limit_ends_partial_for_pages_and_issues(session_factory,
     assert len(_toolkit_calls(fake)) == (11 if source_type == "confluence" else 2)
     message = f"the listing stopped at 1000 {items}; narrow {narrow}"
     assert outcome.message == message and outcome.item_count == 1000
-    assert _live(session_factory, sid, "older")      # no index was removed, so a capped listing removes nothing
+    assert not _live(session_factory, sid, "older")      # no index holds it, so it goes although the listing is capped
     with session_factory() as s:
         source = s.get(Source, sid)
         assert (source.status, source.error, source.item_count) == ("partial", message, 1000)
         assert s.query(SourceSync).one().report["capped"] is True
+
+
+@pytest.mark.parametrize("failing", ["empty", "index_data"])
+@pytest.mark.parametrize("index", ["present", "absent"])
+@pytest.mark.parametrize("source_type, kept", [("confluence", "1"), ("jira", "OPS-1")])
+def test_a_failed_confluence_or_jira_resync_lists_nothing_that_the_listing_did_not_return(
+        session_factory, source_type, kept, index, failing):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _row(session_factory, sid, "older")
+    _settle(session_factory, sid, item_count=2)
+    if index == "absent":
+        fake.index_states[1] = ["not_found"]
+    if failing == "empty":
+        fake.tool_results.update(execute_generic_confluence=_search_reply([]), search_using_jql=[])
+        raises, live = SourceError, set()
+    else:
+        _refuse_index_start(fake)
+        raises, live = PlatformError, {kept}
+    with pytest.raises(raises):
+        _sync(session_factory, fake, sid)
+    assert _live_keys(session_factory, sid) == live
+    assert ("remove_index" in [c["tool_name"] for c in _toolkit_calls(fake)]) is (index == "present")
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.item_count, source.status, source.sync_lock_until) == (len(live), "error", None)
+
+
+@pytest.mark.parametrize("index", ["present", "absent"])
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_confluence_or_jira_resync_counts_each_removed_item_once_and_shows_the_listed_count(
+        session_factory, source_type, index):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _row(session_factory, sid, "older")
+    _row(session_factory, sid, "oldest")
+    _settle(session_factory, sid, item_count=3)
+    if index == "absent":
+        fake.index_states[1] = ["not_found"]
+    fake.tool_results.update(execute_generic_confluence=_search_reply([_page(1), _page(3)]),
+                             search_using_jql=[_issue(1), _issue(3)])
+    _sync(session_factory, fake, sid)
+    assert len(_live_keys(session_factory, sid)) == 2
+    with session_factory() as s:
+        sync = s.query(SourceSync).order_by(SourceSync.id.desc()).first()
+        assert (sync.added, sync.removed, s.get(Source, sid).item_count) == (1, 2, 2)
+
+
+def _run_holding(session_factory, project_id, status, source_id):
+    """A run that passed its sync stage for the source: the source is in its snapshot."""
+    with session_factory() as s:
+        run = Run(project_id=project_id, name="Run", status=status, source_ids=[source_id], files=[],
+                  sources_snapshot={str(source_id): {"index_name": f"qsrc{source_id}"}})
+        s.add(run)
+        s.commit()
+        return run.id
+
+
+@pytest.mark.parametrize("status", sorted(lifecycle.ALL_STATUSES - lifecycle.TERMINAL - {lifecycle.DRAFT}))
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_confluence_or_jira_resync_is_refused_while_a_run_uses_the_source(session_factory, source_type, status):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    first = _run_holding(session_factory, P, status, sid)
+    _run_holding(session_factory, P, status, sid)
+    with pytest.raises(SyncRunning, match=f"run #{first} is using this source"):
+        _sync(session_factory, fake, sid)
+    assert fake.calls == []
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.error, source.sync_state, source.sync_lock_until) == ("ok", None, "idle", None)
+        assert s.query(SourceSync).count() == 1
+
+
+@pytest.mark.parametrize("project_id, status, offset", [
+    (P, lifecycle.FINISHED, 0), (P, lifecycle.CANCELLED, 0), (P, lifecycle.ANSWERING, 100), (2, lifecycle.ANSWERING, 0),
+], ids=["finished", "cancelled", "run-of-another-source", "run-of-another-project"])
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_confluence_or_jira_resync_goes_on_when_no_open_run_uses_the_source(
+        session_factory, source_type, project_id, status, offset):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    _run_holding(session_factory, project_id, status, sid + offset)
+    assert _sync(session_factory, fake, sid).status == "running"
+    assert "remove_index" in [c["tool_name"] for c in _toolkit_calls(fake)]
+
+
+def test_a_sharepoint_resync_goes_on_while_a_run_uses_the_source(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed")]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    _run_holding(session_factory, P, lifecycle.ANSWERING, sid)
+    assert _sync(session_factory, fake, sid).status == "running"
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_run_syncs_a_new_confluence_or_jira_source_itself(session_factory, source_type):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(1)]),
+                                         "search_using_jql": [_issue(1)]},
+                           index_states={1: ["not_found", IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=1)]})
+    sid = _add(session_factory, fake, source_type)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    execute()
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot[str(sid)]["item_count"] == 1
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_run_that_must_sync_a_source_in_use_fails_and_names_the_other_run(session_factory, source_type):
+    fake = _atlassian_fake()
+    sid = _add(session_factory, fake, source_type)
+    fake.calls.clear()
+    other = _run_holding(session_factory, P, lifecycle.PAUSED, sid)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    with pytest.raises(SyncFailed, match=f"Listed: run #{other} is using this source"):
+        execute()
+    assert fake.calls == []
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot == {}
+
+
+@pytest.mark.parametrize("source_type, bad, good_key", [
+    ("sharepoint", "/a/Bad.pdf", "/a/Good.pdf"), ("jira", "OPS-1", "OPS-2"), ("confluence", "1", None)])
+def test_a_link_that_does_not_parse_leaves_the_item_without_a_link(session_factory, source_type, bad, good_key):
+    broken = "https://[wiki.example/wiki"      # urlsplit raises ValueError on the unclosed bracket
+    if source_type == "sharepoint":
+        fake = _fake(tool_results={"get_files_list": [{"Name": "Bad.pdf", "Path": bad, "Link": broken},
+                                                      {"Name": "Good.pdf", "Path": good_key, "Link": "https://x/g"}]})
+        sid = _sharepoint(session_factory, fake)
+    else:
+        fake = _atlassian_fake(tool_results={
+            "execute_generic_confluence": _search_reply([_page(1)]).replace("https://wiki.example/wiki", broken),
+            "search_using_jql": [_issue(1, url=broken), _issue(2)]})
+        sid = _add(session_factory, fake, source_type)
+    _sync(session_factory, fake, sid)
+    with session_factory() as s:
+        links = {row.item_key: row.url for row in s.query(CatalogItem).filter_by(source_id=sid)}
+    assert links[bad] is None and (good_key is None or links[good_key])
 
 
 @pytest.mark.parametrize("source_type, items", [("confluence", "pages"), ("jira", "issues")])
