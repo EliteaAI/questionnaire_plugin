@@ -3,6 +3,7 @@ before answering starts, and the run records which index it used."""
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from ..db.base import utcnow
@@ -14,9 +15,11 @@ from ..sources.service import (
     INDEX_OK_STATUSES,
     SOURCE_TYPE_CONFLUENCE,
     SOURCE_TYPE_JIRA,
+    SYNC_STATE_ERROR,
     SYNC_STATE_INDEXING,
     SourceError,
     SourceService,
+    is_syncing,
 )
 from .stages import RunContext
 
@@ -47,10 +50,12 @@ class SyncStage:
         try:
             service = SourceService(clients.platform)
             for source_id in source_ids:
-                # A source in the snapshot is done, also after an interruption. The steps repeat when ``_save`` refuses
-                # a source that a sync took after it was read.
+                told_to_wait = False   # a wait for a listing is logged once, not on every poll
+                # A source in the snapshot is done, also after an interruption. The steps repeat while another sync lists
+                # the source, and when ``_save`` refuses a source that a sync took after it was read.
                 while str(source_id) not in snapshot:
                     ctx.check()
+                    listed_elsewhere = False   # another sync is still listing: there is no sync row to wait for
                     with ctx.session_factory() as session:
                         source = scoped_get(session, Source, ctx.project_id, source_id)
                         if source is None or source.is_deleted or not source.enabled:
@@ -60,7 +65,8 @@ class SyncStage:
                                                SourceSync.status.in_(("running", "finalising"))).first()
                         if running is None:
                             # A Confluence or Jira sync removes the index after its listing, so a source still marked as
-                            # indexing is not reused: start_sync refuses a live lock and takes over an expired one.
+                            # indexing is not reused: start_sync refuses a live lock, so the run waits, and it takes over
+                            # an expired one.
                             listing = (source.type in (SOURCE_TYPE_CONFLUENCE, SOURCE_TYPE_JIRA)
                                        and source.sync_state == SYNC_STATE_INDEXING)
                             if source.last_sync_at is not None and source.status in ("ok", "partial") and not listing:
@@ -73,11 +79,28 @@ class SyncStage:
                                                              run_id=ctx.run_id)
                             except SourceError as exc:
                                 session.rollback()
-                                raise SyncFailed(f"{name}: {exc}") from exc
-                            session.commit()
-                            ctx.event(f"{name}: {outcome.message} ({outcome.decision})", sync_id=outcome.sync_id)
+                                # A live claim now belongs to another sync, so the run waits for it. A listing claim is
+                                # not renewed: that wait ends at its expiry at the latest.
+                                listed_type = source.type in (SOURCE_TYPE_CONFLUENCE, SOURCE_TYPE_JIRA)
+                                if not (listed_type and is_syncing(source)):
+                                    raise SyncFailed(f"{name}: {exc}") from exc
+                                listed_elsewhere = True
+                            else:
+                                session.commit()
+                                ctx.event(f"{name}: {outcome.message} ({outcome.decision})", sync_id=outcome.sync_id)
                         else:
                             ctx.event(f"{name}: waiting for the sync already running", sync_id=running.id)
+                    if listed_elsewhere:
+                        if not told_to_wait:
+                            ctx.event(f"{name}: waiting for the sync already running")
+                            told_to_wait = True
+                        (self.sleep or time.sleep)(self.poll_seconds)
+                        with ctx.session_factory() as session:
+                            source = scoped_get(session, Source, ctx.project_id, source_id)
+                            # A failed listing leaves no sync row, only this state. The run does not repeat it.
+                            if source.sync_state == SYNC_STATE_ERROR:
+                                raise SyncFailed(f"{name}: sync failed: {source.error}")
+                        continue
                     outcome = service.wait_for_sync(ctx.session_factory, ctx.project_id, source_id,
                                                     poll_seconds=self.poll_seconds,
                                                     timeout_seconds=SYNC_TIMEOUT_SECONDS,
@@ -87,7 +110,14 @@ class SyncStage:
                     if outcome.status != "finished":
                         raise SyncFailed(f"{name}: sync failed: {outcome.message}")
                     ctx.event(f"{name}: {outcome.message}", sync_id=outcome.sync_id)
-                    self._save(ctx, snapshot, source_id, outcome.decision)
+                    if not self._save(ctx, snapshot, source_id, outcome.decision):
+                        # The Sources list poll can record the end of a sync first, and the wait then reads "already
+                        # synced". The newest row is the awaited sync or a later one: a failed one is not repeated.
+                        with ctx.session_factory() as session:
+                            rows = scoped_query(session, SourceSync, ctx.project_id, SourceSync.source_id == source_id)
+                            newest = rows.order_by(SourceSync.id.desc()).first()
+                            if newest.status == "failed":
+                                raise SyncFailed(f"{name}: sync failed: {newest.report['error']}")
         finally:
             clients.close()
 
