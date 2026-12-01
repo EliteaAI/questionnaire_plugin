@@ -274,7 +274,7 @@ def validate_config_contexts(payload: Any) -> dict[str, Any]:
     return out
 
 
-def _current_version_ids(session: Session, project_id: int, context_ids: list[int]) -> dict[int, int]:
+def current_version_ids(session: Session, project_id: int, context_ids: list[int]) -> dict[int, int]:
     """Version id of the current text of each live context; an unknown, deleted or foreign id is refused."""
     if not context_ids:
         return {}
@@ -293,7 +293,7 @@ def set_config_contexts(session: Session, project_id: int, user_id: int | None, 
     """Write a new config version that copies the latest one with the contexts changed."""
     latest = latest_config_version(session, project_id, config)
     wanted = list(data.get("overall", [])) + [i for ids in data.get("groups", {}).values() for i in ids]
-    current = _current_version_ids(session, project_id, wanted)
+    current = current_version_ids(session, project_id, wanted)
     overall = ([current[i] for i in data["overall"]] if "overall" in data
                else [int(i) for i in (latest.overall_context_version_ids if latest else None) or []])
     if "groups" in data:
@@ -324,7 +324,7 @@ def set_question_contexts(session: Session, project_id: int, run: Run, question:
     The check and the write are one conditional update: Resume, Start or a second attach can
     change the run between a read and a write.
     """
-    current = _current_version_ids(session, project_id, context_ids)
+    current = current_version_ids(session, project_id, context_ids)
     version_ids = [current[i] for i in context_ids]
     texts = texts_of(session, project_id, set(version_ids))
     snapshot = {"limit": limit, "run": run.extra_context, "texts": texts, "questions": {str(question.id): {"ids": version_ids}}}

@@ -200,3 +200,48 @@ def test_snapshot_keeps_the_text_of_a_deleted_context(session_factory):
         assert built["run"] == "run text" and built["limit"] == 30000
         assert built["texts"][str(version[overall.id])]["name"] == "Overall"
         assert join.cut_questions(built) == []
+
+
+def add_context_versions(session, *names):
+    """One context per name; the ids of their versions, in the order of the names."""
+    made = [make_context(session, name=name, text=f"{name} text") for name in names]
+    by_context = {v.context_id: v.id for v in session.execute(select(ContextVersion)).scalars()}
+    return [by_context[c.id] for c in made]
+
+
+def test_snapshot_adds_review_group_contexts_after_the_configured_ones_without_duplicates(session_factory):
+    with session_factory() as session:
+        configured, added, other = add_context_versions(session, "Configured", "Added", "Other")
+        config = make_config(session, groups=[("Sheet", [configured])])
+        run = Run(project_id=PROJECT, name="r", config_id=config.id, status="draft",
+                  config_version_id=session.execute(select(ConfigVersion.id)).scalar_one(),
+                  review_group_contexts={"Sheet": [added, configured, added], "Prüfung": [other]})
+        session.add(run)
+        session.flush()
+        rows = [RunQuestion(project_id=PROJECT, run_id=run.id, ordinal=i, text_original="Q?", group=group)
+                for i, group in enumerate(["Sheet", "Prüfung", "sheet", None], start=1)]
+        session.add_all(rows)
+        session.flush()
+        built = join.build_snapshot(session, run, limit=30000)
+        assert built["groups"] == {"Sheet": [configured, added], "Prüfung": [other]}
+        assert [join.join_question_context(built, row).text for row in rows] == [
+            "Group context:\nConfigured text\n\nAdded text", "Group context:\nOther text", "", ""]
+
+
+def test_snapshot_loads_review_group_contexts_of_a_run_without_a_configuration(session_factory):
+    with session_factory() as session:
+        (own,) = add_context_versions(session, "Own")
+        foreign_context = service.create_context(session, PROJECT + 1, 7, {"name": "Foreign", "text": "foreign text"})
+        foreign = session.execute(select(ContextVersion.id).where(ContextVersion.context_id == foreign_context.id)
+                                  ).scalar_one()
+        run = Run(project_id=PROJECT, name="r", status="draft",
+                  review_group_contexts={"Sheet": [own, foreign], "Empty": []})
+        session.add(run)
+        session.flush()
+        row = RunQuestion(project_id=PROJECT, run_id=run.id, ordinal=1, text_original="Q?", group="Sheet")
+        session.add(row)
+        session.flush()
+        built = join.build_snapshot(session, run, limit=30000)
+        assert list(built["texts"]) == [str(own)]
+        assert join.join_question_context(built, row).text == "Group context:\nOwn text"
+        assert built["groups"]["Empty"] == []

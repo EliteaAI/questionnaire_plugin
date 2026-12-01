@@ -974,7 +974,7 @@ def _category_value(value: Any) -> str | None:
     return value.strip()[:MAX_CATEGORY_VALUE].strip() or None
 
 
-def _like_pattern(q: str) -> str:
+def like_pattern(q: str) -> str:
     """``%q%`` for a LIKE with ``\\`` as the escape: the user's ``%``, ``_`` and ``\\`` match themselves."""
     return "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
@@ -995,7 +995,7 @@ def search_catalog(session: Session, project_id: int, source: Source, *, q: str,
     live = scoped_select(CatalogItem, project_id, CatalogItem.source_id == source.id, CatalogItem.removed_at.is_(None))
     found = live
     if q:
-        found = found.where(func.lower(CatalogItem.name).like(_like_pattern(q), escape="\\"))
+        found = found.where(func.lower(CatalogItem.name).like(like_pattern(q), escape="\\"))
     if category:
         found = found.where(category_of == category)
     total = session.execute(select(func.count()).select_from(found.subquery())).scalar_one()

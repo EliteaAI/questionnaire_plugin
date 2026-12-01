@@ -120,6 +120,9 @@ def build_snapshot(session: Session, run: Run, *, limit: int) -> dict[str, Any]:
             overall = [int(i) for i in version.overall_context_version_ids or []]
             for entry in version.group_contexts or []:
                 groups[str(entry.get("group"))] = [int(i) for i in entry.get("context_version_ids") or []]
+    # Contexts chosen for a group in the review add to the configured ones; one in both lists is sent once.
+    for group, ids in (run.review_group_contexts or {}).items():
+        groups[group] = list(dict.fromkeys(groups.get(group, []) + [int(i) for i in ids or []]))
     questions = session.execute(
         scoped_select(RunQuestion, run.project_id, RunQuestion.run_id == run.id, RunQuestion.excluded_by_user.is_(False))
         .order_by(RunQuestion.ordinal)).scalars().all()

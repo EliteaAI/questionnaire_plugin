@@ -135,29 +135,32 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
     answer_rows = issue_rows = 0
 
     for q in questions:
-        answer = answers_by_question_id.get(q.id)
+        # A row the user excluded goes into the file without an answer, even when an attempt is stored for it.
+        answer = None if q.excluded_by_user else answers_by_question_id.get(q.id)
         status = _status(q, answer)
         counts[status] = counts.get(status, 0) + 1
         refs = list(answer.references or []) if answer is not None else []
         flags = ", ".join(answer.flags or []) if answer is not None else ""
         loc = q.location or {}
         location = " / ".join(str(loc[k]) for k in ("file", "sheet", "row") if loc.get(k) not in (None, ""))
-        note = ""
+        reason = ""
         if answer is not None:
-            note = answer.error if status == "error" and answer.error else (answer.not_found_reason or "")
+            reason = answer.error if status == "error" and answer.error else (answer.not_found_reason or "")
+        note = "\n".join(part for part in (q.note, reason) if part)
         number = _number(q)
         _append(answers_ws, [
             number, q.group, q.text_original, q.file_context,
             answer.answer_en if answer is not None else None,
             answer.answer_local if answer is not None and has_local else None,
             "\n".join(_reference_line(r) for r in refs) or None,
-            status, flags or None, answer.search_step if answer is not None else None,
+            "Excluded by user" if q.excluded_by_user else status, flags or None,
+            answer.search_step if answer is not None else None,
             location or None, note or None,
         ], answers_wrap)
         answer_rows += 1
         refs_total += len(refs)
         if answer is not None and (status in _ISSUE_STATUSES or answer.flags):
-            _append(issues_ws, [number, q.group, q.text_original, status, flags or None, note or None,
+            _append(issues_ws, [number, q.group, q.text_original, status, flags or None, reason or None,
                                 answer.search_step], issues_wrap)
             issue_rows += 1
         for r in refs:
