@@ -92,7 +92,7 @@ class Route:
         try:
             data = validate_new_run(_json_body())
         except ValidationFailure as exc:
-            return _error(400, str(exc))
+            return _error(400, exc.message)
         with self.session_factory() as session:
             if data["source_ids"]:
                 found = {s.id for s in session.execute(scoped_select(

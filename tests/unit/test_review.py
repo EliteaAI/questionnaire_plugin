@@ -580,6 +580,25 @@ def test_merge_of_word_rows_in_two_groups_of_one_table_is_refused(session_factor
         assert (error.status, error.message) == (400, "rows must be in one file and group")
 
 
+@pytest.mark.parametrize("flags", [(True, False), (False, True)], ids=["excluded-first", "included-first"])
+def test_merge_of_an_excluded_and_an_included_row_is_refused_until_both_match(session_factory, flags):
+    with session_factory() as session:
+        run = make_run(session)
+        a = make_row(session, run, 1, text="First", number="1", note="Kept", excluded_by_user=flags[0])
+        b = make_row(session, run, 2, text="Second", number="2", excluded_by_user=flags[1])
+        ids = {"ids": [a.id, b.id]}
+        error = refused(review.merge_questions, session, PROJECT, run, ids)
+        assert (error.status, error.message) == (
+            400, "include or exclude the rows first: excluded and included rows cannot be merged")
+        session.expire_all()
+        assert [(r.text_original, r.excluded_by_user, r.note, r.review_state) for r in rows_of(session, run)] == [
+            ("First", flags[0], "Kept", "extracted"), ("Second", flags[1], None, "extracted")]
+        review.set_excluded(session, PROJECT, run, ids, flags[0])
+        merged = review.merge_questions(session, PROJECT, run, ids)
+        assert (merged.text_original, merged.excluded_by_user) == ("First\n\nSecond", flags[0])
+        assert len(rows_of(session, run)) == 1
+
+
 def test_merge_with_an_upper_case_suffix_follows_the_file_type(session_factory):
     with session_factory() as session:
         run = make_run(session)

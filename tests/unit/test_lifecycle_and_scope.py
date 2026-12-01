@@ -58,6 +58,16 @@ def test_validation_and_paging():
     assert clamp_page("abc", "1") == (50, 0)
 
 
+@pytest.mark.parametrize("body, message", [
+    ({"name": ""}, "name is required"),
+    ({"name": "x", "Prüfung": 1}, "unknown fields: ['Prüfung']"),
+], ids=["fixed-text", "text-with-a-non-ascii-key"])
+def test_a_refused_run_body_carries_the_text_for_the_client(body, message):
+    with pytest.raises(ValidationFailure) as refused:
+        validate_new_run(body)
+    assert (refused.value.message, str(refused.value)) == (message, message)
+
+
 def test_descriptor_shape_and_redaction():
     d = build_descriptor("http://q:8080", "s3cret-s3cret-s3cret")
     assert d["name"] == "questionnaire"

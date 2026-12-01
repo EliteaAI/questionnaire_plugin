@@ -80,7 +80,11 @@ def clamp_page(limit: Any, offset: Any) -> tuple[int, int]:
 
 
 class ValidationFailure(ValueError):
-    pass
+    """A refused request body; a route answers with ``message``, never with the text of the exception object."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
 
 
 MAX_SOURCES_PER_RUN = 10

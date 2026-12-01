@@ -60,11 +60,14 @@ class Route:
 
     @web.route(f"{RUN}/questions", methods=["GET"])
     def api_review_questions(self, run_id):
-        """One page of the rows: ``limit``, ``offset``, ``group``, ``file``, ``duplicates=1``, ``excluded=1``, ``q``."""
+        """One page of the rows: ``limit``, ``offset``, ``group``, ``file``, ``duplicates=1``, ``excluded=1``, ``q``.
+        A filter over its bound or with a NUL character, which PostgreSQL cannot compare, is refused with 400."""
         actor = current_actor()
         args = flask.request.args
         limit, offset = clamp_page(args.get("limit"), args.get("offset"))
         group, file, query = args.get("group") or None, args.get("file") or None, args.get("q") or None
+        if any("\x00" in (value or "") for value in (group, file, query)):
+            return _error(400, "group, file and the search take no NUL character")
         if len(group or "") > MAX_GROUP_CHARS or len(file or "") > MAX_FILE_NAME:
             return _error(400, f"group and file are at most {MAX_GROUP_CHARS} characters")
         if len(query or "") > MAX_SEARCH_CHARS:

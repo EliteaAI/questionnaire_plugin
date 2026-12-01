@@ -401,12 +401,15 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     keeps its number. Its note keeps the old notes of all rows in ordinal order, then a line with the other numbers,
     so a repeated merge keeps the numbers of the earlier one; the other rows are deleted. It takes the distinct file
     contexts of all rows and the newest attached version of each context, within the count and size limits of one
-    question. Its new text ends the duplicate marks from and to it."""
+    question. Its new text ends the duplicate marks from and to it. Excluded and included rows are not merged, so no
+    text changes between answered and not answered without the user's choice."""
     ids = _ids(_body(payload, {"ids"})["ids"], minimum=2)
     rows = _rows(session, project_id, run, ids)
     refusal = _merge_refusal(rows)
     if refusal:
         raise ReviewRefused(400, refusal)
+    if len({r.excluded_by_user for r in rows}) != 1:
+        raise ReviewRefused(400, "include or exclude the rows first: excluded and included rows cannot be merged")
     text = "\n\n".join(r.text_original for r in rows)
     if len(text) > MAX_QUESTION_CHARS:
         raise ReviewRefused(400, "the merged text is too long")

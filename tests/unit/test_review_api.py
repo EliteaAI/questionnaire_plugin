@@ -203,6 +203,16 @@ def test_question_list_refuses_a_filter_over_its_bound(env, query):
     assert refused.status_code == 400, refused.get_json()
 
 
+@pytest.mark.parametrize("query", ["?q=%00", "?q=hand%00book", "?group=Vendor%00", "?file=%00brind.xlsx"],
+                         ids=["search_only_nul", "search_inside", "group_last", "file_first"])
+def test_question_list_refuses_a_nul_in_a_filter_before_any_read(env, query):
+    c, _sf, _ = env
+    # No such run: a 400 and not a 404 shows that the value is refused before the run is read.
+    refused = c.get(f"/backend/runs/9999/review/questions{query}", headers=hdr(VIEWER))
+    assert refused.status_code == 400, refused.get_json()
+    assert refused.get_json()["error"] == "group, file and the search take no NUL character"
+
+
 def test_question_list_accepts_a_search_at_its_bound(env):
     c, sf, _ = env
     rid, _ids = seed(sf)
