@@ -173,8 +173,8 @@ const mine = { editor_id: 1, editor_name: 'Me', until: 'later', mine: true }
 const held = { refused: 409, body: { error: 'another editor is reviewing the questions', editor: { id: 2, name: 'Ann' } } }
 const world = {
   status: 'review_pending', rows: [row(1), row(2)], total: 2, lock: mine, view: { editor_id: null, mine: false },
-  groups: ['Security', 'constructor'], groupContexts: { Security: [5, 6] }, refuse: {},
-  contexts: { items: [{ id: 31, name: 'Bank' }, { id: 32, name: 'Cloud' }], total: 2 },
+  groups: ['Security', 'constructor'], versionIds: { Security: [105, 106] }, contextIds: { Security: [31, 32] },
+  refuse: {}, contexts: { items: [{ id: 31, name: 'Bank' }, { id: 32, name: 'Cloud' }], total: 2 },
 }
 serve((method, path) => {
   const route = path.split('?')[0]
@@ -182,7 +182,7 @@ serve((method, path) => {
   if (route === '/runs/7') return { id: 7, name: 'Run', status: world.status, language: 'hu', progress: { total: 2 }, exports: [] }
   if (route === '/runs/7/review') return {
     summary: { questions: 1200, groups: 1, files: 2, language: 'hu' }, groups: world.groups, files: ['a.xlsx'],
-    group_contexts: world.groupContexts, lock: world.view,
+    group_contexts: world.versionIds, group_context_ids: world.contextIds, lock: world.view,
   }
   if (route === '/runs/7/review/questions' && method === 'GET') return { items: world.rows, total: world.total }
   if (route === '/runs/7/review/lock') return world.lock
@@ -559,26 +559,118 @@ def test_row_and_group_contexts_are_sent_and_an_empty_group_choice_clears_it(bun
     seen = bundle("""
 await open()
 await click('Contexts of question N1')
+const fresh = [checkbox('Bank').props.checked, checkbox('Cloud').props.checked]
 const none = button('Save').props.disabled
+await change(checkbox('Cloud'), true)
+await change(checkbox('Cloud'), false)
+const undone = button('Save').props.disabled
 await change(checkbox('Cloud'), true)
 await click('Save')
 await click('Group contexts')
 const count = textOf()
-await change(field('review-context-group'), 'constructor')
-const nothing = button('Save').props.disabled
-await change(field('review-context-group'), 'Security')
+await change(checkbox('Bank'), false)
+await change(checkbox('Cloud'), false)
 await click('Save')
 await click('Group contexts')
-await change(checkbox('Bank'), true)
+await change(checkbox('Cloud'), false)
 await click('Save')
-out({ none, nothing, count, sent: sent('POST') })
+out({ fresh, none, undone, count, sent: sent('POST') })
 """)
-    assert seen["none"] is True and seen["nothing"] is True
+    assert seen["fresh"] == [False, False] and seen["none"] is True and seen["undone"] is True
     assert "This group has 2 contexts. Saving replaces them." in seen["count"]
+    assert "deleted" not in seen["count"]
     assert seen["sent"] == [
         ["/runs/7/review/contexts", {"ids": [1], "context_ids": [32]}],
         ["/runs/7/review/group-contexts", {"group": "Security", "context_ids": []}],
         ["/runs/7/review/group-contexts", {"group": "Security", "context_ids": [31]}]]
+
+
+def test_the_group_dialog_ticks_the_contexts_of_the_group_and_saves_only_a_change(bundle):
+    seen = bundle("""
+world.groups = ['Security', 'Privacy', 'constructor']
+world.contextIds = { Security: [31], Privacy: [32] }
+await open()
+await click('Group contexts')
+const state = () => [checkbox('Bank').props.checked, checkbox('Cloud').props.checked, button('Save').props.disabled]
+const opened = state()
+await change(checkbox('Cloud'), true)
+const ticked = state()
+await change(checkbox('Cloud'), false)
+const undone = state()
+await change(checkbox('Cloud'), true)
+await change(field('review-context-group'), 'Privacy')
+const other = state()
+await change(field('review-context-group'), 'constructor')
+const empty = state()
+await change(field('review-context-group'), 'Security')
+const back = state()
+await change(checkbox('Cloud'), true)
+await click('Save')
+out({ opened, ticked, undone, other, empty, back, sent: sent('POST') })
+""")
+    assert seen["opened"] == [True, False, True] and seen["ticked"] == [True, True, False]
+    assert seen["undone"] == [True, False, True]
+    assert seen["other"] == [False, True, True] and seen["empty"] == [False, False, True]
+    assert seen["back"] == [True, False, True]
+    assert seen["sent"] == [["/runs/7/review/group-contexts", {"group": "Security", "context_ids": [31, 32]}]]
+
+
+@pytest.mark.parametrize("held, said", [
+    ([31, 99], "1 context of this group was deleted. Saving drops it."),
+    ([97, 31, 99], "2 contexts of this group were deleted. Saving drops them."),
+], ids=["one", "many"])
+def test_a_deleted_context_of_a_group_is_named_and_never_sent(bundle, held, said):
+    seen = bundle(f"const ids = {held}\n" + """
+world.contextIds = { Security: ids }
+await open()
+await click('Group contexts')
+const opened = { text: textOf(), bank: checkbox('Bank').props.checked, save: button('Save').props.disabled }
+await change(checkbox('Cloud'), true)
+await click('Save')
+out({ opened, sent: sent('POST'), asked: calls.filter(c => c.path.startsWith('/contexts/')).length })
+""")
+    assert said in seen["opened"]["text"]
+    assert seen["opened"]["bank"] is True and seen["opened"]["save"] is True
+    assert seen["sent"] == [["/runs/7/review/group-contexts", {"group": "Security", "context_ids": [31, 32]}]]
+    assert seen["asked"] == 0      # a whole list already shows which contexts are gone
+
+
+def test_a_context_outside_a_cut_list_is_kept_and_a_deleted_one_is_not(bundle):
+    seen = bundle("""
+world.contexts = { ...world.contexts, total: 250 }
+world.contextIds = { Security: [31, 70, 99] }
+let answer
+world.refuse['GET /contexts/70'] = new Promise(resolve => { answer = resolve })
+world.refuse['GET /contexts/99'] = { refused: 404, body: { error: 'not found' } }
+await open()
+await click('Group contexts')
+await change(checkbox('Cloud'), true)
+const waiting = { text: textOf(), save: button('Save').props.disabled }
+answer({ id: 70, name: 'Old' })
+await settle()
+const known = { text: textOf(), save: button('Save').props.disabled }
+await click('Save')
+out({ waiting, known, sent: sent('POST'), asked: calls.filter(c => c.path.startsWith('/contexts/')).map(c => c.path) })
+""")
+    assert "Loading contexts" in seen["waiting"]["text"] and seen["waiting"]["save"] is True
+    assert "Loading contexts" not in seen["known"]["text"] and seen["known"]["save"] is False
+    assert "1 context of this group was deleted. Saving drops it." in seen["known"]["text"]
+    assert seen["sent"] == [["/runs/7/review/group-contexts", {"group": "Security", "context_ids": [31, 70, 32]}]]
+    assert seen["asked"] == ["/contexts/70", "/contexts/99"]
+
+
+def test_a_group_context_that_cannot_be_checked_blocks_the_save(bundle):
+    seen = bundle("""
+world.contexts = { ...world.contexts, total: 250 }
+world.contextIds = { Security: [70] }
+world.refuse['GET /contexts/70'] = { refused: 500, body: { error: 'boom' } }
+await open()
+await click('Group contexts')
+await change(checkbox('Cloud'), true)
+out({ text: textOf(), save: button('Save').props.disabled })
+""")
+    assert "Could not load the contexts" in seen["text"] and "was deleted" not in seen["text"]
+    assert seen["save"] is True
 
 
 def test_the_lock_is_released_only_after_a_claim_in_flight_answers(bundle):
@@ -593,6 +685,28 @@ await settle()
 out({ early, late: posts('unlock').length })
 """)
     assert seen == {"early": 0, "late": 1}
+
+
+@pytest.mark.parametrize("answer", ["{}", "{ refused: 500, body: { error: 'boom' } }"], ids=["released", "failed"])
+def test_a_quick_return_takes_the_lock_only_after_the_release_answers(bundle, answer):
+    seen = bundle(f"const answer = {answer}\n" + """
+let free
+world.refuse['POST /runs/7/review/unlock'] = new Promise(resolve => { free = resolve })
+await open()
+await unmount()
+await open()
+await unmount()
+await open()
+const order = () => calls.filter(c => /\\/(un)?lock$/.test(c.path)).map(c => c.path.split('/').at(-1))
+const waiting = order()
+delete world.refuse['POST /runs/7/review/unlock']
+free(answer)
+await settle()
+out({ waiting, order: order(), edit: Boolean(button('Edit question N1')) })
+""")
+    assert seen["waiting"] == ["lock", "unlock"]
+    assert seen["order"] == ["lock", "unlock", "lock", "unlock", "lock"]
+    assert seen["edit"] is True
 
 
 def test_an_empty_list_says_whether_a_filter_hides_the_rows(bundle):
@@ -632,15 +746,22 @@ out({ page, dialog: textOf(), save: button('Save').props.disabled })
 def test_no_more_than_twenty_contexts_can_be_chosen_and_a_cut_list_is_named(bundle):
     seen = bundle("""
 world.contexts = { items: Array.from({ length: 22 }, (_, i) => ({ id: i + 1, name: `C${i + 1}` })), total: 250 }
+world.contextIds = { Security: Array.from({ length: 20 }, (_, i) => i + 1) }
 await open()
 await click('Contexts of question N1')
 for (let i = 1; i <= 20; i++) await change(checkbox(`C${i}`), true)
 const over = checkbox('C21').props.disabled
 const chosen = checkbox('C20').props.disabled
 await change(checkbox('C20'), false)
-out({ over, chosen, freed: checkbox('C21').props.disabled, text: textOf(), path: calls.find(c => c.path.startsWith('/contexts')).path })
+const freed = checkbox('C21').props.disabled
+const text = textOf()
+await click('Cancel')
+await click('Group contexts')
+const full = [checkbox('C20').props.checked, checkbox('C20').props.disabled, checkbox('C21').props.disabled]
+out({ over, chosen, freed, full, text, path: calls.find(c => c.path.startsWith('/contexts')).path })
 """)
     assert (seen["over"], seen["chosen"], seen["freed"]) == (True, False, False)
+    assert seen["full"] == [True, False, True]
     assert "Showing the 22 last updated of 250 contexts." in seen["text"] and seen["path"] == "/contexts?limit=200"
 
 

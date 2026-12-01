@@ -118,47 +118,84 @@ function QuestionDialog({ kind, row, blocked, error, onSave, onClose }) {
 }
 
 // With `ids` the chosen contexts are added to those rows; without it they replace the contexts of one group.
+// `groupContexts` maps a group to the ids of the contexts it has, deleted ones included.
 function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, onClose }) {
   const [list, setList] = useState({ items: null, total: 0, error: null })
-  const [picked, setPicked] = useState([])
+  // Null until the user changes a tick, so the ticks are the contexts of the group until then.
+  const [picked, setPicked] = useState(null)
   const [group, setGroup] = useState(groups[0] || '')
+  // By context id, for the contexts that a cut list does not show: true when the context was deleted.
+  const [deleted, setDeleted] = useState({})
+  const failed = err => {
+    if (err.name === 'AbortError') return
+    setList(prev => ({ ...prev, error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load the contexts. Close this and try again.' }))
+  }
 
   useEffect(() => {
     const controller = new AbortController()
     apiGet(`/contexts?limit=${CONTEXTS_PAGE}`, { signal: controller.signal })
       .then(data => setList({ items: data.items || [], total: data.total, error: null }))
-      .catch(err => {
-        if (err.name === 'AbortError') return
-        setList({ items: null, total: 0, error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load the contexts. Close this and try again.' })
-      })
+      .catch(failed)
     return () => controller.abort()
   }, [])
 
   // A group name is user text, so only an own key of the map counts.
-  const current = !ids && Object.hasOwn(groupContexts, group) ? groupContexts[group].length : 0
-  const pick = (id, on) => setPicked(prev => (on ? [...prev, id] : prev.filter(item => item !== id)))
+  const stored = !ids && Object.hasOwn(groupContexts, group) ? groupContexts[group] : []
+  // The list has live contexts only. One that a cut list does not show can still be live, so it is asked for by id.
+  const unlisted = list.items ? stored.filter(id => !list.items.some(item => item.id === id)) : []
+  const cut = list.total > (list.items?.length ?? 0)
+  const unchecked = cut ? unlisted.filter(id => !(id in deleted)).join() : ''
+  // The server refuses a deleted context, so it is never ticked and never sent.
+  const gone = cut ? unlisted.filter(id => deleted[id]) : unlisted
+  const held = stored.filter(id => !gone.includes(id))
+  const chosen = (picked ?? held).filter(id => !gone.includes(id))
+  const changed = picked !== null && (chosen.length !== held.length || chosen.some(id => !held.includes(id)))
+
+  useEffect(() => {
+    if (!unchecked) return undefined
+    const controller = new AbortController()
+    Promise.all(unchecked.split(',').map(id => apiGet(`/contexts/${id}`, { signal: controller.signal })
+      .then(() => [id, false], err => {
+        if (err.status !== 404) throw err
+        return [id, true]
+      })))
+      .then(found => setDeleted(prev => ({ ...prev, ...Object.fromEntries(found) })))
+      .catch(failed)
+    return () => controller.abort()
+  }, [unchecked])
+
+  const pick = (id, on) => setPicked(on ? [...chosen, id] : chosen.filter(item => item !== id))
+  const choose = name => {
+    setGroup(name)
+    setPicked(null)
+  }
   const save = () => (ids
-    ? onSave('contexts', { ids, context_ids: picked })
-    : onSave('group-contexts', { group, context_ids: picked }))
+    ? onSave('contexts', { ids, context_ids: chosen })
+    : onSave('group-contexts', { group, context_ids: chosen }))
 
   return (
     <ReviewDialog
       title={ids ? 'Add contexts' : 'Group contexts'} error={error || list.error}
-      saveDisabled={blocked || (picked.length === 0 && current === 0)} onSave={save} onClose={onClose}
+      saveDisabled={blocked || !changed || Boolean(unchecked)} onSave={save} onClose={onClose}
     >
       {!ids && (
         <Field id="review-context-group" label="Group">
-          <TextField id="review-context-group" select SelectProps={{ native: true }} size="small" fullWidth value={group} onChange={event => setGroup(event.target.value)}>
+          <TextField id="review-context-group" select SelectProps={{ native: true }} size="small" fullWidth value={group} onChange={event => choose(event.target.value)}>
             {groups.map(name => <option key={name} value={name}>{name}</option>)}
           </TextField>
         </Field>
       )}
-      {current > 0 && (
+      {stored.length > 0 && (
         <Typography variant="body2">
-          This group has {current === 1 ? '1 context' : `${current} contexts`}. Saving replaces them. Choose none to remove them.
+          This group has {stored.length === 1 ? '1 context' : `${stored.length} contexts`}. Saving replaces them. Choose none to remove them.
         </Typography>
       )}
-      {!list.items && !list.error && <Typography role="status" color="text.secondary">Loading contexts</Typography>}
+      {gone.length > 0 && (
+        <Typography variant="body2">
+          {gone.length === 1 ? '1 context of this group was deleted. Saving drops it.' : `${gone.length} contexts of this group were deleted. Saving drops them.`}
+        </Typography>
+      )}
+      {(!list.items || unchecked) && !list.error && <Typography role="status" color="text.secondary">Loading contexts</Typography>}
       {list.items?.length === 0 && <Typography color="text.secondary">No contexts yet. Add them on the Contexts page.</Typography>}
       <Box sx={{ display: 'flex', flexDirection: 'column' }}>
         {(list.items || []).map(item => (
@@ -166,7 +203,7 @@ function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, on
             key={item.id} label={item.name}
             control={(
               <Checkbox
-                size="small" checked={picked.includes(item.id)} disabled={!picked.includes(item.id) && picked.length >= CONTEXTS_MAX}
+                size="small" checked={chosen.includes(item.id)} disabled={!chosen.includes(item.id) && chosen.length >= CONTEXTS_MAX}
                 onChange={event => pick(item.id, event.target.checked)}
               />
             )}

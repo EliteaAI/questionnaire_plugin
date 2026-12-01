@@ -23,6 +23,9 @@ const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
 // Well inside the 120 seconds after which the server frees a review lock that nobody renewed.
 const LOCK_MS = 45000
+// The release by the review that was left last. It outlives the page, because the next claim must reach the server
+// after it: a release that arrived later would free the new lock.
+let releasing = Promise.resolve()
 
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
 // lock and reads the review again instead.
@@ -35,7 +38,8 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
   const claiming = useRef(null)
 
   const claim = useCallback(() => {
-    claiming.current = apiPost(`/runs/${runId}/review/lock`)
+    claiming.current = releasing
+      .then(() => apiPost(`/runs/${runId}/review/lock`))
       .then(lock => {
         setClaimed(lock)
         setLockError(null)
@@ -75,7 +79,7 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
       clearInterval(timer)
       window.removeEventListener('pagehide', release)
       // Released after the claim in flight, which would otherwise take the lock again.
-      claiming.current.then(release)
+      releasing = claiming.current.then(release)
     }
   }, [me.can_edit, runId, claim, onClosed])
 
@@ -118,7 +122,7 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
       {lockError && <Alert severity="error" variant="outlined">{lockError}</Alert>}
       {loadError && <Alert severity="error" variant="outlined">{loadError}</Alert>}
       <ReviewTable
-        runId={runId} readOnly={readOnly} groups={review?.groups} files={review?.files} groupContexts={review?.group_contexts}
+        runId={runId} readOnly={readOnly} groups={review?.groups} files={review?.files} groupContexts={review?.group_context_ids}
         version={`${version}:${holder}`} onChanged={() => setVersion(value => value + 1)} onRefused={afterRefusal}
       />
     </Box>
