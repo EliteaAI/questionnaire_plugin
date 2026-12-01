@@ -1479,6 +1479,29 @@ def test_scope_change_of_confluence_or_jira_cleans_the_next_index(session_factor
         assert "clean_next_sync" not in s.get(Source, sid).scope
 
 
+@pytest.mark.parametrize("source_type, created, sent", [
+    ("confluence", {"space_key": "DOCS"}, {"space_key": "DOCS", "page_ids": [], "include_children": False}),
+    ("confluence", {"page_ids": ["11"]}, {"space_key": "", "page_ids": ["11"], "include_children": False}),
+    ("jira", {"project_key": "OPS"}, {"project_key": "OPS", "jql": ""}),
+])
+def test_a_rename_that_repeats_every_setting_keeps_the_index(session_factory, source_type, created, sent):
+    """The edit form sends every setting of the type on each save, also the ones never stored."""
+    fake = _atlassian_fake()
+    credential = SCOPES[source_type]["credential"]
+    sid = _add(session_factory, fake, source_type, **created, credential=credential)
+    _settle(session_factory, sid)
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        body = {"name": "Renamed", "settings": {**sent, "credential": credential}}
+        SourceService(fake).patch_source(P, source, validate_source_patch(body, source.type))
+        s.commit()
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.name, source.status) == ("Renamed", "ok")
+        assert "clean_next_sync" not in source.scope
+    assert not [c for c in fake.calls if c[0] == "update_toolkit"]
+
+
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
 def test_confluence_and_jira_replies_hold_no_secret(session_factory, source_type):
     fake = _atlassian_fake()
