@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Alert, Box, Button, FormControl, FormControlLabel, FormLabel, MenuItem, Paper, Radio, RadioGroup, TextField, Typography } from '@mui/material'
+import AtlassianSourceFields, { atlassianComplete, atlassianForm, atlassianSettings, isAtlassianType } from './AtlassianSourceFields.jsx'
 import Field from './Field.jsx'
 import FileTypesField from './FileTypesField.jsx'
 import ToolkitIndexFields from './ToolkitIndexFields.jsx'
@@ -9,16 +10,19 @@ import { DEFAULT_FILE_TYPES } from '../lib/sourceFileTypes.js'
 const TYPE_OPTIONS = [
   { value: 'uploaded_files', label: 'Uploaded files' },
   { value: 'sharepoint', label: 'SharePoint' },
+  { value: 'confluence', label: 'Confluence' },
+  { value: 'jira', label: 'Jira' },
   { value: 'other_toolkit', label: 'Existing toolkit' },
 ]
 
-// Inline card for a new source. SharePoint and toolkit sources ask the platform for their pickers.
+// Inline card for a new source. SharePoint, Confluence, Jira and toolkit sources ask the platform for their pickers.
 export default function AddSourceCard({ onCreated, onCancel }) {
   const [name, setName] = useState('')
   const [type, setType] = useState('uploaded_files')
   const [role, setRole] = useState('primary')
   const [sp, setSp] = useState({ site_url: '', path: '', library: '', category_field: '', credential: '' })
   const [fileTypes, setFileTypes] = useState(DEFAULT_FILE_TYPES)
+  const [atlassian, setAtlassian] = useState(() => atlassianForm())
   const [toolkitId, setToolkitId] = useState('')
   const [indexName, setIndexName] = useState('')
   const [credentials, setCredentials] = useState([])
@@ -36,6 +40,7 @@ export default function AddSourceCard({ onCreated, onCancel }) {
 
   function pickType(value) {
     setType(value)
+    setAtlassian(atlassianForm())   // a credential of one type is not valid for another
     setError(null)
   }
 
@@ -44,6 +49,7 @@ export default function AddSourceCard({ onCreated, onCancel }) {
       const next = { ...sp, site_url: sp.site_url.trim(), category_field: sp.category_field.trim() }
       return fileTypes.length > 0 ? { ...next, file_types: fileTypes } : next
     }
+    if (isAtlassianType(type)) return atlassianSettings(type, atlassian)
     if (type === 'other_toolkit') return { toolkit_id: Number(toolkitId), index_name: indexName }
     return {}
   }
@@ -51,6 +57,7 @@ export default function AddSourceCard({ onCreated, onCancel }) {
   const complete = name.trim() && (
     type === 'uploaded_files'
     || (type === 'sharepoint' && sp.site_url.trim() && sp.credential)
+    || (isAtlassianType(type) && atlassianComplete(type, atlassian))
     || (type === 'other_toolkit' && toolkitId && indexName)
   )
 
@@ -107,6 +114,9 @@ export default function AddSourceCard({ onCreated, onCancel }) {
             </Field>
             <FileTypesField idPrefix="s" value={fileTypes} onChange={setFileTypes} />
           </>
+        )}
+        {isAtlassianType(type) && (
+          <AtlassianSourceFields key={type} idPrefix="s" type={type} value={atlassian} onChange={setAtlassian} />
         )}
         {type === 'other_toolkit' && (
           <ToolkitIndexFields idPrefix="s" toolkitId={toolkitId} indexName={indexName}

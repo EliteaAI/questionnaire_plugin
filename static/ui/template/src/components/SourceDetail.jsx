@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   Alert, Box, Button, CircularProgress, FormControlLabel, MenuItem, Paper, Switch, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography,
 } from '@mui/material'
+import AtlassianSourceFields, { atlassianComplete, atlassianForm, atlassianSettings, isAtlassianType } from './AtlassianSourceFields.jsx'
 import DropZone from './DropZone.jsx'
 import Field from './Field.jsx'
 import FileTypesField from './FileTypesField.jsx'
@@ -40,9 +41,11 @@ function SourceSettings({ source, onSaved }) {
   const [fileTypes, setFileTypes] = useState(storedTypes)
   const [credential, setCredential] = useState(source.credential?.elitea_title || '')
   const [credentials, setCredentials] = useState([])
+  const [atlassianValues, setAtlassianValues] = useState(() => atlassianForm(source.settings || {}, source.credential?.elitea_title || ''))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const sharepoint = source.type === 'sharepoint'
+  const atlassian = isAtlassianType(source.type)
   const otherToolkit = source.type === 'other_toolkit'
   const running = source.syncing === true
   const toolkitChanged = otherToolkit && (toolkit.toolkitId !== source.settings?.toolkit_id || toolkit.indexName !== source.settings?.index_name)
@@ -69,6 +72,7 @@ function SourceSettings({ source, onSaved }) {
       // Untouched boxes send nothing, so an old source keeps indexing every file type.
       if (!sameTypes(fileTypes, storedTypes)) body.settings.file_types = fileTypes
     }
+    if (atlassian) body.settings = atlassianSettings(source.type, atlassianValues)
     // Sent only when changed, so a toolkit removed in ELITEA does not block a rename.
     if (toolkitChanged) body.settings = { toolkit_id: Number(toolkit.toolkitId), index_name: toolkit.indexName }
     try {
@@ -118,13 +122,18 @@ function SourceSettings({ source, onSaved }) {
           <FileTypesField idPrefix="d" value={fileTypes} onChange={setFileTypes} />
         </>
       )}
+      {atlassian && <AtlassianSourceFields idPrefix="d" type={source.type} value={atlassianValues} onChange={setAtlassianValues} />}
       {running && <Typography color="text.secondary">Settings can change when the sync ends.</Typography>}
-      <Box><Button type="submit" variant="contained" disabled={busy || running || !name.trim() || (otherToolkit && !toolkit.indexName)}>Save settings</Button></Box>
+      <Box>
+        <Button type="submit" variant="contained" disabled={busy || running || !name.trim() || (otherToolkit && !toolkit.indexName)
+          || (atlassian && !atlassianComplete(source.type, atlassianValues))}>Save settings</Button>
+      </Box>
     </Box>
   )
 }
 
-// Items a source listed (uploaded files and SharePoint). The category filter shows only when the items carry categories.
+// Items a source listed (uploaded files, SharePoint, Confluence and Jira). The category filter shows only when the
+// items carry categories.
 function CatalogSearch({ source }) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
