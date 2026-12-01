@@ -193,7 +193,28 @@ def test_summary_counts_rows_groups_files_and_marks(session_factory):
         assert review.summary(session, PROJECT, run) == {
             "summary": {"questions": 4, "groups": 2, "files": 2, "excluded": 1, "duplicates": 1, "language": "hu"},
             "groups": ["A", "B"], "files": [XLSX, DOCX], "group_contexts": {"A": [3]},
+            "group_context_ids": {"A": []},          # no version 3 is stored, so it names no context
         }
+
+
+def test_summary_names_the_context_of_each_group_version_old_and_deleted_ones_too(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        policy = make_context(session, "Policy")
+        old = version_of(session, policy)
+        new = edit_context(session, policy, "Policy, second text")
+        glossary = make_context(session, "Glossary")
+        gone = version_of(session, glossary)
+        contexts.soft_delete_context(session, glossary)
+        foreign = contexts.create_context(session, 2, 7, {"name": "Foreign", "text": "other project"})
+        theirs = contexts.current_version_ids(session, 2, [foreign.id])[foreign.id]
+        stored = {"A": [gone, old, theirs], "Prüfung\n2": [new]}
+        run.review_group_contexts = stored
+        session.flush()
+        found = review.summary(session, PROJECT, run)
+        assert gone != glossary.id and new != policy.id          # a version id is not a context id
+        assert found["group_context_ids"] == {"A": [glossary.id, policy.id], "Prüfung\n2": [policy.id]}
+        assert found["group_contexts"] == stored
 
 
 def test_summary_of_a_run_without_rows_is_zero(session_factory):
@@ -1005,6 +1026,34 @@ def test_merge_counts_the_joined_file_contexts_against_the_limit(session_factory
         b = make_row(session, run, 2, file_context="b" * 1000)
         assert refused(review.merge_questions, session, PROJECT, run, {"ids": [a.id, b.id]}).status == 400
         assert [r.file_context for r in rows_of(session, run)] == ["a" * 1000, "b" * 1000]
+
+
+def test_merge_takes_rows_that_the_run_context_alone_puts_over_the_limit(session_factory):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session, extra_context="r" * 5000)
+        a = make_row(session, run, 1, text="a")
+        b = make_row(session, run, 2, text="b")
+        assert review.merge_questions(session, PROJECT, run, {"ids": [a.id, b.id]}).text_original == "a\n\nb"
+        assert len(rows_of(session, run)) == 1
+
+
+@pytest.mark.parametrize("adds, ok", [(False, True), (True, False)],
+                         ids=["as-long-as-the-longest-row", "longer-than-every-row"])
+def test_merge_over_the_limit_is_refused_only_when_longer_than_every_row(session_factory, adds, ok):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session)
+        long, small = make_sized_context(session, "Long", 3000), make_sized_context(session, "Small", 1)
+        a = make_row(session, run, 1, text="a", context_version_ids=[version_of(session, small)] if adds else [])
+        b = make_row(session, run, 2, text="b", context_version_ids=[version_of(session, long)])
+        body = {"ids": [a.id, b.id]}
+        if ok:
+            merged = review.merge_questions(session, PROJECT, run, body)
+            assert merged.context_version_ids == [version_of(session, long)]
+        else:
+            assert refused(review.merge_questions, session, PROJECT, run, body).status == 400
+            assert [r.text_original for r in rows_of(session, run)] == ["a", "b"]
 
 
 # ------------------------------------------------------------------ one version of each context

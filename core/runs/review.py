@@ -132,7 +132,8 @@ def _file_of() -> Any:
 
 
 def summary(session: Session, project_id: int, run: Run) -> dict[str, Any]:
-    """Counts, the group and file names for the filters, and the group contexts of the review."""
+    """Counts, the group and file names for the filters, and the group contexts of the review: the stored version
+    ids per group, and the context ids of those versions, deleted contexts included."""
     rows = scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id)
     questions, excluded, duplicates = session.execute(rows.with_only_columns(
         func.count(),
@@ -146,11 +147,15 @@ def summary(session: Session, project_id: int, run: Run) -> dict[str, Any]:
     file_name = _file_of()
     files = session.execute(rows.with_only_columns(distinct(file_name))
                             .where(file_name.is_not(None)).order_by(file_name)).scalars().all()
+    stored = dict(run.review_group_contexts or {})
+    versions = texts_of(session, project_id, {i for ids in stored.values() for i in ids})
     return {
         "summary": {"questions": int(questions), "groups": len(groups), "files": len(files),
                     "excluded": int(excluded), "duplicates": int(duplicates), "language": run.language},
         "groups": list(groups), "files": list(files),
-        "group_contexts": dict(run.review_group_contexts or {}),
+        "group_contexts": stored,
+        "group_context_ids": {name: [versions[str(i)]["context_id"] for i in ids if str(i) in versions]
+                              for name, ids in stored.items()},
     }
 
 
@@ -405,9 +410,11 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     """``{"ids"}`` (2 to 200): the first row in ordinal order takes the texts of all, joined by a blank line, and
     keeps its number. Its note keeps the old notes of all rows in ordinal order, then a line with the other numbers,
     so a repeated merge keeps the numbers of the earlier one; the other rows are deleted. It takes the distinct file
-    contexts of all rows and the newest attached version of each context, within the count and size limits of one
-    question. Its new text ends the duplicate marks from and to it. Excluded and included rows are not merged, so no
-    text changes between answered and not answered without the user's choice."""
+    contexts of all rows and the newest attached version of each context, within the count limit of one question.
+    The size limit refuses only a merge whose question, run and file contexts pass it and are longer than those of
+    every merged row, so a row that is already over the limit does not block the merge by itself. Its new text ends
+    the duplicate marks from and to it. Excluded and included rows are not merged, so no text changes between
+    answered and not answered without the user's choice."""
     ids = _ids(_body(payload, {"ids"})["ids"], minimum=2)
     rows = _rows(session, project_id, run, ids)
     refusal = _merge_refusal(rows)
@@ -429,10 +436,14 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     first, others = rows[0], rows[1:]
     file_context = "\n\n".join(dict.fromkeys(r.file_context for r in rows if (r.file_context or "").strip())) or None
     limit = clamp_limit(settings_map(session, project_id).get("context.max_chars_per_question"))
-    snapshot = {"limit": limit, "run": run.extra_context, "texts": texts, "questions": {str(first.id): {"ids": contexts}}}
+    snapshot = {"limit": limit, "run": run.extra_context, "texts": texts,
+                "questions": {str(r.id): {"ids": r.context_version_ids} for r in rows}}
+    longest = max(len(join_question_context(snapshot, r).text) for r in rows)
+    # The first row's entry now describes the merged row, so every source is measured before this.
+    snapshot["questions"][str(first.id)] = {"ids": contexts}
     # A stand-in for the merged row: the row itself changes only after every check passed.
     merged = SimpleNamespace(id=first.id, group=first.group, file_context=file_context)
-    if len(join_question_context(snapshot, merged).text) > limit:
+    if len(join_question_context(snapshot, merged).text) > max(limit, longest):
         raise ReviewRefused(400, "the question, run and file contexts of the merged question pass the size limit")
     numbers = [r.client_number for r in others if r.client_number]
     note_lines = [r.note for r in rows if r.note and r.note.strip()]

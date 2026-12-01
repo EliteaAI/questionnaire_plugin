@@ -424,6 +424,7 @@ for (const name of ['Delete', 'Exclude', 'Include', 'Merge']) {
   await change(checkbox('Select all questions on this page'), true)
   await click(name)
   if (name === 'Delete') await click('Confirm delete')
+  if (name === 'Merge') await click('Confirm merge')
 }
 await change(checkbox('Select question N2'), true)
 const single = button('Merge').props.disabled
@@ -464,6 +465,39 @@ out({ text: textOf(), dialogs: all('Dialog').length, confirm: button('Confirm de
 """)
     assert "another editor is reviewing the questions" in seen["text"]
     assert seen["dialogs"] == 1 and seen["confirm"] is True
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_merge_says_how_many_rows_it_joins_and_cancel_sends_nothing(bundle, count):
+    seen = bundle(f"const count = {count}\n" + """
+world.rows = Array.from({ length: count }, (_, i) => row(i + 1))
+await open()
+await change(checkbox('Select all questions on this page'), true)
+const read = lists().length
+await click('Merge')
+const asked = { text: textOf(), dialogs: all('Dialog').length, sent: sent('POST') }
+await click('Cancel')
+out({ asked, dialogs: all('Dialog').length, sent: sent('POST'), text: textOf(), reread: lists().length - read })
+""")
+    said = f"{count} rows will be merged into one question."
+    assert said in seen["asked"]["text"] and seen["asked"]["dialogs"] == 1 and seen["asked"]["sent"] == []
+    assert seen["dialogs"] == 0 and seen["sent"] == [] and seen["reread"] == 0
+    assert f"{count} selected" in seen["text"]
+
+
+def test_a_refused_merge_stays_in_the_dialog_until_it_is_closed(bundle):
+    seen = bundle("""
+await open()
+await change(checkbox('Select all questions on this page'), true)
+await click('Merge')
+world.refuse['POST /runs/7/review/merge'] = { refused: 400, body: { error: 'include or exclude the rows first' } }
+await click('Confirm merge')
+const refused = { text: textOf(), dialogs: all('Dialog').length }
+await click('Cancel')
+out({ refused, dialogs: all('Dialog').length, sent: sent('POST') })
+""")
+    assert "include or exclude the rows first" in seen["refused"]["text"] and seen["refused"]["dialogs"] == 1
+    assert seen["dialogs"] == 0 and seen["sent"] == [["/runs/7/review/merge", {"ids": [1, 2]}]]
 
 
 def test_rows_of_different_sheets_cannot_be_merged(bundle):

@@ -348,7 +348,7 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
               {label}
             </Button>
           ))}
-          <Button variant="outlined" size="small" disabled={busy || !mergeable} onClick={() => save('merge', { ids })}>Merge</Button>
+          <Button variant="outlined" size="small" disabled={busy || !mergeable} onClick={() => openDialog({ kind: 'merge', ids })}>Merge</Button>
           <Button variant="outlined" size="small" disabled={busy || rows.length === 0} onClick={() => openDialog({ kind: 'rowContexts', ids })}>Add contexts</Button>
           <Button variant="outlined" size="small" disabled={busy || groups.length === 0} onClick={() => openDialog({ kind: 'groupContexts' })}>Group contexts</Button>
           {rows.length > 1 && !mergeable && (
@@ -402,13 +402,18 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
           </Box>
         </Paper>
       )}
-      {dialog?.kind === 'delete' ? (
-        // A delete cannot be undone, so it is sent only from here.
+      {dialog?.kind === 'delete' || dialog?.kind === 'merge' ? (
+        // A delete or a merge cannot be undone, so each is sent only from here.
         <ReviewDialog
-          title="Delete questions" error={error} saveLabel="Confirm delete" saveDisabled={frame.blocked}
-          onSave={() => save('delete', { ids: dialog.ids })} onClose={frame.onClose}
+          title={dialog.kind === 'delete' ? 'Delete questions' : 'Merge questions'} error={error}
+          saveLabel={dialog.kind === 'delete' ? 'Confirm delete' : 'Confirm merge'} saveDisabled={frame.blocked}
+          onSave={() => save(dialog.kind, { ids: dialog.ids })} onClose={frame.onClose}
         >
-          <Typography>{dialog.ids.length === 1 ? '1 question' : `${dialog.ids.length} questions`} will be deleted.</Typography>
+          <Typography>
+            {dialog.kind === 'delete'
+              ? `${dialog.ids.length === 1 ? '1 question' : `${dialog.ids.length} questions`} will be deleted.`
+              : `${dialog.ids.length} rows will be merged into one question.`}
+          </Typography>
         </ReviewDialog>
       ) : dialog && (dialog.kind in TITLES
         ? <QuestionDialog key={`${dialog.kind}:${dialog.row.id}`} kind={dialog.kind} row={dialog.row} {...frame} />
