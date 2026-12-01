@@ -5,7 +5,7 @@ import {
 } from '@mui/material'
 import Field from './Field.jsx'
 import StatusChip, { ToneChip } from './StatusChip.jsx'
-import { ACCESS_DENIED_MESSAGE, apiGet, apiPatch, apiPost } from '../lib/api.js'
+import { ACCESS_DENIED_MESSAGE, apiGet, apiPatch, apiPost, apiPut } from '../lib/api.js'
 import { canMerge } from '../lib/review.js'
 import { clampPage } from '../lib/syncState.js'
 
@@ -117,11 +117,12 @@ function QuestionDialog({ kind, row, blocked, error, onSave, onClose }) {
   )
 }
 
-// With `ids` the chosen contexts are added to those rows; without it they replace the contexts of one group.
-// `groupContexts` maps a group to the ids of the contexts it has, deleted ones included.
-function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, onClose }) {
+// With `ids` the chosen contexts are added to those rows. With `row` they replace the contexts of that question. With
+// neither they replace the contexts of one group. `row.context_ids` and `groupContexts` (a map by group) hold the ids
+// of the contexts that a question or a group has, deleted ones included.
+function ContextsDialog({ ids, row, groups, groupContexts, blocked, error, onSave, onClose }) {
   const [list, setList] = useState({ items: null, total: 0, error: null })
-  // Null until the user changes a tick, so the ticks are the contexts of the group until then.
+  // Null until the user changes a tick, so the ticks are the stored contexts until then.
   const [picked, setPicked] = useState(null)
   const [group, setGroup] = useState(groups[0] || '')
   // By context id, for the contexts that a cut list does not show: true when the context was deleted.
@@ -139,8 +140,10 @@ function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, on
     return () => controller.abort()
   }, [])
 
+  const byGroup = !ids && !row
   // A group name is user text, so only an own key of the map counts.
-  const stored = !ids && Object.hasOwn(groupContexts, group) ? groupContexts[group] : []
+  const stored = row?.context_ids ?? (byGroup && Object.hasOwn(groupContexts, group) ? groupContexts[group] : [])
+  const owner = row ? 'question' : 'group'
   // The list has live contexts only. One that a cut list does not show can still be live, so it is asked for by id.
   const unlisted = list.items ? stored.filter(id => !list.items.some(item => item.id === id)) : []
   const cut = list.total > (list.items?.length ?? 0)
@@ -170,16 +173,19 @@ function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, on
     setGroup(name)
     setPicked(null)
   }
-  const save = () => (ids
-    ? onSave('contexts', { ids, context_ids: chosen })
-    : onSave('group-contexts', { group, context_ids: chosen }))
+  const save = () => {
+    if (ids) return onSave('contexts', { ids, context_ids: chosen })
+    // The route that replaces the contexts of one question is not one of the review routes.
+    if (row) return onSave(`questions/${row.id}/contexts`, { context_ids: chosen }, apiPut, '')
+    return onSave('group-contexts', { group, context_ids: chosen })
+  }
 
   return (
     <ReviewDialog
-      title={ids ? 'Add contexts' : 'Group contexts'} error={error || list.error}
+      title={ids ? 'Add contexts' : `${row ? 'Question' : 'Group'} contexts`} error={error || list.error}
       saveDisabled={blocked || !changed || Boolean(unchecked)} onSave={save} onClose={onClose}
     >
-      {!ids && (
+      {byGroup && (
         <Field id="review-context-group" label="Group">
           <TextField id="review-context-group" select SelectProps={{ native: true }} size="small" fullWidth value={group} onChange={event => choose(event.target.value)}>
             {groups.map(name => <option key={name} value={name}>{name}</option>)}
@@ -188,12 +194,12 @@ function ContextsDialog({ ids, groups, groupContexts, blocked, error, onSave, on
       )}
       {stored.length > 0 && (
         <Typography variant="body2">
-          This group has {stored.length === 1 ? '1 context' : `${stored.length} contexts`}. Saving replaces them. Choose none to remove them.
+          This {owner} has {stored.length === 1 ? '1 context' : `${stored.length} contexts`}. Saving replaces them. Choose none to remove them.
         </Typography>
       )}
       {gone.length > 0 && (
         <Typography variant="body2">
-          {gone.length === 1 ? '1 context of this group was deleted. Saving drops it.' : `${gone.length} contexts of this group were deleted. Saving drops them.`}
+          {gone.length === 1 ? `1 context of this ${owner} was deleted. Saving drops it.` : `${gone.length} contexts of this ${owner} were deleted. Saving drops them.`}
         </Typography>
       )}
       {(!list.items || unchecked) && !list.error && <Typography role="status" color="text.secondary">Loading contexts</Typography>}
@@ -277,10 +283,17 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
   useEffect(() => {
     const timer = setTimeout(() => {
       const q = search.trim()
-      setQuery(prev => (prev.q === q ? prev : { ...prev, q, offset: 0 }))
+      // A new search drops the ticks like a filter, so a row that it hid does not come back ticked.
+      if (q !== query.q) show({ q })
     }, DEBOUNCE_MS)
     return () => clearTimeout(timer)
   }, [search])
+
+  // A dialog that was open while the page had no lock can hold values from before the changes of another editor,
+  // so it never saves again: the user opens it again.
+  useEffect(() => {
+    if (readOnly) setDialog(prev => prev && { ...prev, stale: true })
+  }, [readOnly])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -329,12 +342,13 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
   }
 
   // A refused write keeps the dialog open. The rows are read again either way.
-  async function save(path, body, method = apiPost) {
+  // `section` is the part of the run routes in front of `path`.
+  async function save(path, body, method = apiPost, section = 'review/') {
     setBusy(true)
     onBusy(true)
     setError(null)
     try {
-      await method(`/runs/${runId}/review/${path}`, body)
+      await method(`/runs/${runId}/${section}${path}`, body)
       setDialog(null)
       setPicked([])
     } catch (err) {
@@ -346,7 +360,12 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
     onChanged()
   }
 
-  const frame = { blocked: readOnly || busy, error, onSave: save, onClose: () => openDialog(null) }
+  const lost = dialog?.stale && 'The edit lock was lost while this dialog was open. Close it and open it again to save.'
+  // While the lock is gone, the refusal of a write says more than the note about the lost lock.
+  const frame = {
+    blocked: readOnly || busy || Boolean(dialog?.stale), error: (readOnly && error) || lost || error,
+    onSave: save, onClose: () => openDialog(null),
+  }
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -426,7 +445,7 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
                 {page.items.map(row => (
                   <ReviewRow
                     key={row.id} row={row} readOnly={readOnly} busy={busy} selected={picked.includes(row.id)}
-                    onSelect={select} onOpen={({ kind }) => openDialog(kind === 'rowContexts' ? { kind, ids: [row.id] } : { kind, row })}
+                    onSelect={select} onOpen={openDialog}
                   />
                 ))}
               </TableBody>
@@ -446,7 +465,7 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
       {dialog?.kind === 'delete' || dialog?.kind === 'merge' ? (
         // A delete or a merge cannot be undone, so each is sent only from here.
         <ReviewDialog
-          title={dialog.kind === 'delete' ? 'Delete questions' : 'Merge questions'} error={error}
+          title={dialog.kind === 'delete' ? 'Delete questions' : 'Merge questions'} error={frame.error}
           saveLabel={dialog.kind === 'delete' ? 'Confirm delete' : 'Confirm merge'} saveDisabled={frame.blocked}
           onSave={() => save(dialog.kind, { ids: dialog.ids })} onClose={frame.onClose}
         >
@@ -458,7 +477,7 @@ export default function ReviewTable({ runId, readOnly, groups = [], files = [], 
         </ReviewDialog>
       ) : dialog && (dialog.kind in TITLES
         ? <QuestionDialog key={`${dialog.kind}:${dialog.row.id}`} kind={dialog.kind} row={dialog.row} {...frame} />
-        : <ContextsDialog ids={dialog.ids} groups={groups} groupContexts={groupContexts} {...frame} />)}
+        : <ContextsDialog ids={dialog.ids} row={dialog.row} groups={groups} groupContexts={groupContexts} {...frame} />)}
     </Box>
   )
 }

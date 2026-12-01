@@ -167,7 +167,7 @@ const tick = async () => { for (const timer of [...timers.values()]) timer.fn();
 const row = (id, extra) => ({
   id, ordinal: id, client_number: `N${id}`, number_generated: false, text_original: `Question ${id}`, text_english: null,
   group: 'Security', file_context: null, location: { file: 'a.xlsx', sheet: 'S1', row: id }, excluded_by_user: false,
-  duplicate_of_id: null, context_version_ids: [], note: null, ...extra,
+  duplicate_of_id: null, context_version_ids: [], context_ids: [], note: null, ...extra,
 })
 const mine = { editor_id: 1, editor_name: 'Me', until: 'later', mine: true }
 const held = { refused: 409, body: { error: 'another editor is reviewing the questions', editor: { id: 2, name: 'Ann' } } }
@@ -592,15 +592,108 @@ await click('Save')
 await click('Group contexts')
 await change(checkbox('Cloud'), false)
 await click('Save')
-out({ fresh, none, undone, count, sent: sent('POST') })
+out({ fresh, none, undone, count, put: sent('PUT'), sent: sent('POST') })
 """)
     assert seen["fresh"] == [False, False] and seen["none"] is True and seen["undone"] is True
     assert "This group has 2 contexts. Saving replaces them." in seen["count"]
     assert "deleted" not in seen["count"]
+    assert seen["put"] == [["/runs/7/questions/1/contexts", {"context_ids": [32]}]]
     assert seen["sent"] == [
-        ["/runs/7/review/contexts", {"ids": [1], "context_ids": [32]}],
         ["/runs/7/review/group-contexts", {"group": "Security", "context_ids": []}],
         ["/runs/7/review/group-contexts", {"group": "Security", "context_ids": [31]}]]
+
+
+def test_the_contexts_of_one_question_are_ticked_and_unticking_removes_them(bundle):
+    seen = bundle("""
+world.rows = [row(1, { context_ids: [31] }), row(2, { context_ids: [32] })]
+await open()
+await click('Contexts of question N1')
+const state = () => [checkbox('Bank').props.checked, checkbox('Cloud').props.checked, button('Save').props.disabled]
+const opened = state()
+const text = textOf()
+const selects = all('TextField').filter(f => f.props.id === 'review-context-group').length
+await change(checkbox('Bank'), false)
+const unticked = state()
+await change(checkbox('Bank'), true)
+const undone = state()
+await change(checkbox('Bank'), false)
+await click('Save')
+out({ opened, text, selects, unticked, undone, put: sent('PUT'), posts: sent('POST'), dialogs: all('Dialog').length })
+""")
+    assert seen["opened"] == [True, False, True] and seen["undone"] == [True, False, True]
+    assert seen["unticked"] == [False, False, False]
+    assert "This question has 1 context. Saving replaces them." in seen["text"] and "Question contexts" in seen["text"]
+    assert seen["selects"] == 0
+    assert seen["put"] == [["/runs/7/questions/1/contexts", {"context_ids": []}]]
+    assert seen["posts"] == [] and seen["dialogs"] == 0
+
+
+@pytest.mark.parametrize("ids", [[1, 2], [1]], ids=["several", "one-ticked"])
+def test_adding_contexts_to_ticked_questions_ticks_nothing_and_only_adds(bundle, ids):
+    seen = bundle(f"const ids = {ids}\n" + """
+world.rows = [row(1, { context_ids: [31] }), row(2, { context_ids: [31] })]
+await open()
+for (const id of ids) await change(checkbox(`Select question N${id}`), true)
+await click('Add contexts')
+const opened = { ticks: [checkbox('Bank').props.checked, checkbox('Cloud').props.checked], save: button('Save').props.disabled,
+  text: textOf() }
+await change(checkbox('Cloud'), true)
+await click('Save')
+out({ opened, put: sent('PUT'), posts: sent('POST') })
+""")
+    assert seen["opened"]["ticks"] == [False, False] and seen["opened"]["save"] is True
+    assert "Saving replaces them" not in seen["opened"]["text"]
+    assert seen["put"] == []
+    assert seen["posts"] == [["/runs/7/review/contexts", {"ids": ids, "context_ids": [32]}]]
+
+
+def test_a_deleted_context_of_a_question_is_named_and_a_save_drops_it(bundle):
+    seen = bundle("""
+world.rows = [row(1, { context_ids: [31, 99] })]
+await open()
+await click('Contexts of question N1')
+const opened = { text: textOf(), bank: checkbox('Bank').props.checked, save: button('Save').props.disabled }
+await click('Save')
+out({ opened, put: sent('PUT') })
+""")
+    assert "1 context of this question was deleted. Saving drops it." in seen["opened"]["text"]
+    assert seen["opened"]["bank"] is True and seen["opened"]["save"] is False
+    assert seen["put"] == [["/runs/7/questions/1/contexts", {"context_ids": [31]}]]
+
+
+def test_a_question_context_outside_a_cut_list_is_kept_and_a_deleted_one_is_not(bundle):
+    seen = bundle("""
+world.contexts = { ...world.contexts, total: 250 }
+world.rows = [row(1, { context_ids: [31, 70, 99] })]
+let answer
+world.refuse['GET /contexts/70'] = new Promise(resolve => { answer = resolve })
+world.refuse['GET /contexts/99'] = { refused: 404, body: { error: 'not found' } }
+await open()
+await click('Contexts of question N1')
+await change(checkbox('Cloud'), true)
+const waiting = button('Save').props.disabled
+answer({ id: 70, name: 'Old' })
+await settle()
+await click('Save')
+out({ waiting, put: sent('PUT') })
+""")
+    assert seen["waiting"] is True
+    assert seen["put"] == [["/runs/7/questions/1/contexts", {"context_ids": [31, 70, 32]}]]
+
+
+@pytest.mark.parametrize("path", ["/contexts", "/contexts/70"], ids=["list", "one-of-a-cut-list"])
+def test_contexts_of_a_question_that_cannot_be_read_block_the_save(bundle, path):
+    seen = bundle(f"const path = '{path}'\n" + """
+world.contexts = { ...world.contexts, total: 250 }
+world.rows = [row(1, { context_ids: [70] })]
+world.refuse[`GET ${path}`] = { refused: 500, body: { error: 'boom' } }
+await open()
+await click('Contexts of question N1')
+if (checkbox('Cloud')) await change(checkbox('Cloud'), true)
+out({ text: textOf(), save: button('Save').props.disabled, put: sent('PUT') })
+""")
+    assert "Could not load the contexts" in seen["text"] and "was deleted" not in seen["text"]
+    assert seen["save"] is True and seen["put"] == []
 
 
 def test_the_group_dialog_ticks_the_contexts_of_the_group_and_saves_only_a_change(bundle):
@@ -811,6 +904,87 @@ out({ text: textOf(), typed: field('review-text').props.value, save: button('Sav
 """)
     assert "another editor is reviewing the questions" in seen["text"] and "Ann is editing" in seen["text"]
     assert seen["typed"] == "Changed" and seen["save"] is True and seen["reread"] is True
+
+
+def test_a_new_search_drops_the_ticks_of_the_rows(bundle):
+    seen = bundle("""
+const typed = async value => {
+  await change(field('review-search'), value)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  await settle()
+}
+const count = () => textOf().match(/(\\d+) selected/)[1]
+await open()
+await change(checkbox('Select question N1'), true)
+await typed('   ')
+const same = count()
+world.rows = [row(2)]
+await typed('2')
+const during = count()
+world.rows = [row(1), row(2)]
+await typed('')
+out({ same, during, after: count(), ticked: checkbox('Select question N1').props.checked })
+""")
+    assert seen == {"same": "1", "during": "0", "after": "0", "ticked": False}
+
+
+# The lock goes to another editor, who changes the first row and leaves, so the page gets the lock back.
+TAKEOVER = """
+const mineAgain = async () => {
+  world.rows = [row(1, { text_original: 'Changed by Ann' }), row(2)]
+  world.lock = mine
+  await tick()
+}
+"""
+
+
+@pytest.mark.parametrize("opener, key, save, method", [
+    ("Edit question N1", "review-text", "Save", "PATCH"),
+    ("Split question N1", "review-second", "Save", "POST"),
+], ids=["edit", "split"])
+@pytest.mark.parametrize("lost", ["held", "{ refused: 500, body: { error: 'boom' } }"], ids=["taken", "renewal-failed"])
+def test_a_dialog_open_while_the_lock_was_lost_saves_only_after_it_is_opened_again(bundle, opener, key, save, method,
+                                                                                  lost):
+    seen = bundle(f"const [opener, key, save, method] = ['{opener}', '{key}', '{save}', '{method}']\n" + TAKEOVER + """
+await open()
+await click(opener)
+await change(field(key), 'My wording')
+world.lock = """ + lost + """
+await tick()
+const during = { save: button(save).props.disabled, text: textOf() }
+await mineAgain()
+const back = { save: button(save).props.disabled, text: textOf(), typed: field(key).props.value }
+await click('Cancel')
+await click(opener)
+const reopened = field(key === 'review-text' ? key : 'review-first').props.value
+await change(field(key), 'On the new text')
+await click(save)
+out({ during, back, reopened, sent: sent(method) })
+""")
+    said = "The edit lock was lost while this dialog was open. Close it and open it again to save."
+    assert seen["during"]["save"] is True and said in seen["during"]["text"]
+    assert seen["back"]["save"] is True and said in seen["back"]["text"] and seen["back"]["typed"] == "My wording"
+    assert seen["reopened"] == "Changed by Ann"
+    assert len(seen["sent"]) == 1 and "On the new text" in str(seen["sent"]) and "My wording" not in str(seen["sent"])
+
+
+@pytest.mark.parametrize("opener, save", [
+    ("Delete", "Confirm delete"), ("Merge", "Confirm merge"), ("Group contexts", "Save"),
+    ("Contexts of question N1", "Save"),
+], ids=["delete", "merge", "group-contexts", "question-contexts"])
+def test_every_dialog_stays_unsendable_after_the_lock_was_lost(bundle, opener, save):
+    seen = bundle(f"const [opener, save] = ['{opener}', '{save}']\n" + TAKEOVER + """
+await open()
+await change(checkbox('Select all questions on this page'), true)
+await click(opener)
+if (save === 'Save') await change(checkbox('Cloud'), !checkbox('Cloud').props.checked)
+const before = button(save).props.disabled
+world.lock = held
+await tick()
+await mineAgain()
+out({ before, after: button(save).props.disabled })
+""")
+    assert seen == {"before": False, "after": True}
 
 
 def test_the_new_run_page_has_no_review_option_and_sends_none(bundle):
