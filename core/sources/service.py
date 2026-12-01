@@ -6,14 +6,17 @@ plus one ``artifact`` toolkit the app creates and owns, indexed into ``qsrc<sour
 listing → write ``source_sync``. ``sharepoint``, ``confluence`` and ``jira``: the app creates one
 toolkit of that type with a credential reference, lists the files (``get_files_list``), pages
 (``execute_generic_confluence``) or issues (``search_using_jql``) into ``catalog_item`` and
-then runs ``index_data``. ``other_toolkit``: reads the index of a toolkit the user already
-has; it never creates a toolkit, never indexes and stores no credential.
+then runs ``index_data``. A ``confluence`` or ``jira`` sync removes the source's index
+(``remove_index``) before that, so each index holds the current list only; searches find
+nothing from the source until the new index is ready. ``other_toolkit``: reads the index of a
+toolkit the user already has; it never creates a toolkit, never indexes and stores no
+credential.
 
 The platform expands the pgvector reference itself before dispatching the task
 (``elitea_core/rpc/application.py`` test_toolkit_tool_sio), so the toolkit config sent here
 carries only the stored settings, never a connection string. ``check_changes`` is M2
 (#7353): the decision is ``clean_reindex`` on the first sync and ``add_only`` afterwards
-(the SDK skips unchanged files by ``updated_on``).
+(the SDK skips unchanged files by ``updated_on``; a removed index is built again in full).
 """
 
 from __future__ import annotations
@@ -521,6 +524,10 @@ class SourceService:
                      mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
         """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
 
+        A Confluence or Jira source that has an index removes it after the listing, so content that left
+        the source stops being found; ``status`` is committed as ``new`` first. A failed listing keeps
+        the index.
+
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
         the ``index_data`` parameters of the same scope and the keys of the items that readers are
         restricted on; ``call`` runs one toolkit tool with a reply. Those keys are marked removed and
@@ -555,6 +562,17 @@ class SourceService:
                 source.item_count = scoped_query(session, CatalogItem, project_id, *listed_rows).count()
                 # A restriction holds even when the rest of this sync fails, which rolls the session back.
                 session.commit()
+            target = source.index_name or index_name(source.id)
+            if (source.type != SOURCE_TYPE_SHAREPOINT
+                    and self.platform.index_meta(project_id, source.toolkit_id, index_name=target).state != "not_found"):
+                # Committed before the removal: a run must not reuse an index that this sync took away, even
+                # when the removal times out or the sync fails or stops later.
+                source.status = "new"
+                session.commit()
+                removal = self.platform.test_toolkit_tool(
+                    project_id, toolkit_config=config, tool_name="remove_index", tool_params={"index_name": target},
+                    await_response=True, mcp_tokens=mcp_tokens)
+                _check_invocation(removal, "remove_index refused")
             if not entries:
                 raise SourceError(EMPTY_MESSAGES[source.type])
             clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
@@ -571,7 +589,7 @@ class SourceService:
             sync.removed += len(hidden)
             invocation = self.platform.test_toolkit_tool(
                 project_id, toolkit_config=config, tool_name="index_data",
-                tool_params={"index_name": source.index_name or index_name(source.id), "clean_index": decision == DECISION_CLEAN,
+                tool_params={"index_name": target, "clean_index": decision == DECISION_CLEAN,
                              "progress_step": 10, **scope_params},
                 await_response=False, mcp_tokens=mcp_tokens)
             _check_invocation(invocation, "index_data refused")

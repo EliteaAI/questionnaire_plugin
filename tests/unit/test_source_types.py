@@ -1573,6 +1573,88 @@ def test_jira_filter_only_narrows_the_project(session_factory, jql, effective):
     assert [c["tool_params"]["jql"] for c in _toolkit_calls(fake)] == [effective, effective]
 
 
+def _synced_listed_source(session_factory, source_type):
+    """A Confluence or Jira source whose last sync finished and left an index."""
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(1)]),
+                                         "search_using_jql": [_issue(1)]})
+    sid = _add(session_factory, fake, source_type)
+    _sync(session_factory, fake, sid)
+    _settle(session_factory, sid)
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=1, total=1)]
+    fake.calls.clear()
+    return fake, sid
+
+
+def _listing_tool(source_type):
+    return "execute_generic_confluence" if source_type == "confluence" else "search_using_jql"
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_confluence_or_jira_resync_removes_the_index_between_the_listing_and_index_data(session_factory, source_type):
+    fake, sid = _synced_listed_source(session_factory, source_type)
+    seen = []
+
+    def remove(config, params):
+        with session_factory() as other:
+            seen.append(other.get(Source, sid).status)
+
+    fake.tool_results["remove_index"] = remove
+    assert _sync(session_factory, fake, sid).decision == "add_only"
+    listing, removal, index = _toolkit_calls(fake)
+    assert [c["tool_name"] for c in (listing, removal, index)] == [_listing_tool(source_type), "remove_index", "index_data"]
+    assert removal["tool_params"] == {"index_name": f"qsrc{sid}"} and removal["await_response"] is True
+    assert removal["toolkit_config"] == index["toolkit_config"] and removal["mcp_tokens"] is None
+    # already committed during the removal: a run that starts then, or after a stop, does not reuse the index
+    assert seen == ["new"]
+
+
+@pytest.mark.parametrize("source_type", ["confluence", "jira"])
+def test_a_confluence_or_jira_source_without_an_index_removes_nothing(session_factory, source_type):
+    fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(1)]),
+                                         "search_using_jql": [_issue(1)]})
+    sid = _add(session_factory, fake, source_type)
+    _sync(session_factory, fake, sid)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == [_listing_tool(source_type), "index_data"]
+
+
+def test_a_sharepoint_resync_keeps_its_index(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed")]})
+    sid = _sharepoint(session_factory, fake)
+    _settle(session_factory, sid)
+    _sync(session_factory, fake, sid)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == ["get_files_list", "index_data"]
+
+
+@pytest.mark.parametrize("failing, raises, calls, status", [
+    ("listing", PlatformError, ["search_using_jql"], "ok"),
+    ("index_meta", PlatformError, ["search_using_jql"], "ok"),
+    ("remove_index", PlatformError, ["search_using_jql", "remove_index"], "error"),
+    ("empty", SourceError, ["search_using_jql", "remove_index"], "error"),
+    ("index_data", PlatformError, ["search_using_jql", "remove_index"], "error"),
+])
+def test_a_failed_jira_resync_keeps_the_good_status_only_while_the_index_is_untouched(
+        session_factory, failing, raises, calls, status):
+    fake, sid = _synced_listed_source(session_factory, "jira")
+    refused = ToolInvocation(success=False, error="private-body")
+    if failing == "listing":
+        fake.tool_results["search_using_jql"] = refused
+    elif failing == "index_meta":
+        fake.fail_with, fake.fail_on = PlatformError("down", kind="tool_failed"), {"index_meta"}
+    elif failing == "remove_index":
+        fake.tool_results["remove_index"] = refused
+    elif failing == "empty":
+        fake.tool_results["search_using_jql"] = []
+    else:
+        _refuse_index_start(fake)   # raises before the fake records the call
+    with pytest.raises(raises):
+        _sync(session_factory, fake, sid)
+    assert [c["tool_name"] for c in _toolkit_calls(fake)] == calls
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        assert (source.status, source.sync_lock_until) == (status, None)
+        assert "private-body" not in (source.error or "")
+
+
 @pytest.mark.parametrize("source_type, items, narrow", [
     ("confluence", "pages", "the space or pages"), ("jira", "issues", "the JQL filter"),
 ])
@@ -1583,7 +1665,8 @@ def test_listing_at_the_limit_ends_partial_for_pages_and_issues(session_factory,
 
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": confluence,
                                          "search_using_jql": [_issue(n) for n in range(1000)]},
-                           index_states={1: [IndexMeta(state="completed", indexed=1000, total=1000, indexed_chunks=4)]})
+                           index_states={1: ["not_found",   # the answer before the first sync
+                                             IndexMeta(state="completed", indexed=1000, total=1000, indexed_chunks=4)]})
     sid = _add(session_factory, fake, source_type)
     _row(session_factory, sid, "older")
     outcome = _sync_and_poll(session_factory, fake, sid)
@@ -1602,7 +1685,8 @@ def test_finish_sync_counts_listed_pages_and_issues(session_factory, source_type
     fake = _atlassian_fake(
         tool_results={"execute_generic_confluence": _search_reply([_page(1), _page(2)]),
                       "search_using_jql": [_issue(1), _issue(2)]},
-        index_states={1: ["in_progress", IndexMeta(state="completed", indexed=2, total=2, indexed_chunks=5)]})
+        index_states={1: ["not_found", "in_progress",
+                          IndexMeta(state="completed", indexed=2, total=2, indexed_chunks=5)]})
     sid = _add(session_factory, fake, source_type)
     running = _sync_and_poll(session_factory, fake, sid)
     assert running.status == "running" and running.message.endswith(f"{items} indexed")
