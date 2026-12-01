@@ -23,13 +23,14 @@ from sqlalchemy import exists, select
 from ..answering.engine import QuestionInput, QuestionResult, R0Engine, STATUS_ERROR
 from ..contexts.join import build_snapshot, clamp_limit, cut_questions, join_question_context, over_limit_questions
 from ..db.base import utcnow
-from ..db.models import Run, RunAnswer, RunQuestion
+from ..db.models import CatalogItem, Run, RunAnswer, RunQuestion
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..platform.client import SearchHit
 from ..platform.errors import BudgetExceeded, CredentialExpired, GovernanceRefused, PlatformError
 from ..platform.llm import LlmJsonError
 from ..runs import lifecycle
 from ..runs.leasing import LeaseLost, fenced_update
+from ..sources.service import ITEM_KINDS, SOURCE_TYPE_JIRA
 from .stages import RunCancelled, RunContext, RunPaused
 
 MAX_PARALLEL_CALLS = 16
@@ -54,6 +55,14 @@ class AnsweringStage:
             run = session.get(Run, ctx.run_id)
             settings = self._settings_of(run, ctx.services.settings(session, ctx.project_id))
             sources = dict(run.sources_snapshot or {})
+            listed: dict[str, set[str]] = {}
+            for item in scoped_query(session, CatalogItem, ctx.project_id,
+                                     CatalogItem.source_id.in_([int(source_id) for source_id in sources]),
+                                     CatalogItem.kind == ITEM_KINDS[SOURCE_TYPE_JIRA],
+                                     CatalogItem.removed_at.is_(None)):
+                listed.setdefault(item.item_key, set()).add(item.name)
+            # Two Jira sites can use one issue key. A key with two names is shown alone, not with a wrong title.
+            issue_names = {key: next(iter(names)) for key, names in listed.items() if len(names) == 1}
             language = run.language or "en"
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
@@ -74,6 +83,7 @@ class AnsweringStage:
                 llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings),
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
+                issue_names=issue_names,
             )
             with ctx.session_factory() as session:
                 snapshot = {**(run.settings_snapshot or {}), "model.answering": model,

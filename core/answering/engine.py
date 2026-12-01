@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -140,16 +140,18 @@ class AnswerPayload(BaseModel):
 # ----------------------------------------------------------------- hit handling
 
 
-def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = None) -> Evidence:
-    """Build the reference from chunk metadata only (PLAN.md §5.5 step 3).
+def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = None,
+                       issue_names: Mapping[str, str] | None = None) -> Evidence:
+    """Build the reference from chunk metadata and the listed Jira issue names (PLAN.md §5.5 step 3).
 
     The artifact loader stores the file under ``name`` (also ``source``/``file_name`` in other
     loaders); the PDF loader stores a 0-based ``page`` (langchain convention) or a 1-based
     ``page_number``; PDF and Word loaders store ``section_number`` / ``section_title`` when they know
     the section; ``chunk_id`` identifies the chunk. The link is ``web_url``, else an http(s) ``source``.
     A chunk without a file name whose ``source`` is a web address is a page, named by its ``title``.
-    A Jira chunk without a file name is named by ``issue_key``: its ``source`` can be the chunker's
-    temporary file, so the link then comes from the search's ``source_info.url``.
+    A Jira chunk without a file name is named by the entry of ``issue_names`` for its ``issue_key``
+    (the key and the title), else by the key: its ``source`` can be the chunker's temporary file, so
+    the link then comes from the search's ``source_info.url``.
     """
     meta = hit.metadata or {}
     title = meta.get("title")
@@ -162,7 +164,7 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
     if issue_key and not url and isinstance(info, dict):
         url = _url(info.get("url"))
     if not name and issue_key:
-        name = issue_key
+        name = (issue_names or {}).get(issue_key) or issue_key
     elif not name and source_url and title:
         name = title    # kept whole: a "/" in a title does not separate path parts
     else:
@@ -211,11 +213,12 @@ def _text(value: Any, limit: int) -> str | None:
     return text or None
 
 
-def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None]]) -> list[Evidence]:
+def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None]],
+                issue_names: Mapping[str, str] | None = None) -> list[Evidence]:
     seen: set[tuple[str, str | None, int | None, str | None, str | None]] = set()
     out: list[Evidence] = []
     for hit, source_name in sorted(hits, key=lambda h: -(h[0].score or 0.0)):
-        ev = reference_from_hit(hit, len(out) + 1, source_name)
+        ev = reference_from_hit(hit, len(out) + 1, source_name, issue_names)
         meta = hit.metadata or {}
         # The text, each comment and each attachment of one issue share its name and link, and each restarts
         # the chunk numbers: only the document id keeps them apart.
@@ -323,6 +326,7 @@ class R0Engine:
     settings: dict[str, Any]         # run.max_references, search.rephrase_retries, ...
     model: str | None = None
     source_language: str = "en"
+    issue_names: Mapping[str, str] = field(default_factory=dict)   # Jira issue key -> "<key>: <title>"
 
     def answer_batch(self, questions: Sequence[QuestionInput]) -> BatchOutcome:
         tokens_in = tokens_out = duration = 0
@@ -362,7 +366,7 @@ class R0Engine:
             for q in pending:
                 for query in queries_by_q.get(q.id) or [q.text[:300]]:
                     raw.extend(self.search(query))
-            evidence = dedupe_hits(raw)
+            evidence = dedupe_hits(raw, self.issue_names)
             # Without hits the model is asked only on the last try and only about the questions that have a
             # background text it could still answer from; earlier tries just rephrase the search, and a question
             # with no background keeps the default "no evidence found" result.
