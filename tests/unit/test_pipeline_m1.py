@@ -26,12 +26,14 @@ from plugins.questionnaire_plugin.tests.unit.test_api_authz import EDITOR, P1, S
 P = 1
 
 
-def _run(sf, srv, xlsx, name="questionnaire.xlsx", **kw):
+def _run(sf, srv, xlsx, name="questionnaire.xlsx", files=None, **kw):
+    """Queue a run over ``files`` (a dict of file name to bytes), by default the one file ``name`` holding ``xlsx``."""
+    files = files or {name: xlsx}
     with sf() as s:
         src = Source(project_id=P, name="Lib", type="uploaded_files", scope={}, status="new")
         s.add(src); s.flush()
         run = Run(project_id=P, name="Sample", status=lifecycle.QUEUED, source_ids=[src.id],
-                  files=[{"name": name, "size": len(xlsx), "key": f"runs/1/input/{name}"}],
+                  files=[{"name": n, "size": len(d), "key": f"runs/1/input/{n}"} for n, d in files.items()],
                   worker_credential=b"fake", **kw)
         s.add(run); s.commit()
         srv.platform.upload_artifact(P, "questionnaire-1-src-%d" % src.id, "Handbook.pdf", b"%PDF")
@@ -859,3 +861,52 @@ def test_a_pause_in_the_second_page_group_resumes_at_the_first_unsaved_page(sess
         assert [q.duplicate_of_id for q in stored[:11]] == [None] * 11 and stored[11].duplicate_of_id == stored[0].id
     extraction = _extraction(session_factory, run_id)
     assert extraction["vision_pages"] == 12 and extraction["duplicates"] == 1 and extraction["files_done"] == ["scan.pdf"]
+
+
+# ------------------------------------------------------------ one run with a PDF and a screenshot
+
+
+PDF_NAME = "autotest_policy.pdf"
+
+
+def _stored_with_file(session_factory, run_id):
+    with session_factory() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        return [(q.location.get("file"), q.client_number, q.text_original) for q in rows]
+
+
+@pytest.mark.parametrize("shot_name,make", [("autotest_shot.png", png_bytes), ("autotest_shot.jpg", jpeg_bytes)],
+                         ids=["png", "jpg"])
+def test_a_text_pdf_and_a_screenshot_in_one_run_keep_their_question_numbers(session_factory, shot_name, make):
+    pdf = pdf_bytes([{"lines": ["Access control", "1. Is MFA on for every admin account?",
+                                "2. Who approves access rights?"]}])
+    shot = make(("3.1 Are the access logs kept for a year?", "3.2 Who reviews the logs every week?"))
+    files = {PDF_NAME: pdf, shot_name: shot}
+    srv = services(files=files)
+    srv.overrides.update({"run.retries": 0, "model.vision": "vision-model"})
+    run_id, _ = _run(session_factory, srv, None, files=files)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert _stored_with_file(session_factory, run_id) == [
+        (PDF_NAME, "1.", "Is MFA on for every admin account?"),
+        (PDF_NAME, "2.", "Who approves access rights?"),
+        (shot_name, "3.1", "Are the access logs kept for a year?"),
+        (shot_name, "3.2", "Who reviews the logs every week?")]
+    # the text PDF needs no model for reading; the screenshot is read through the vision model exactly once
+    assert len(_vision_calls(srv)) == 1
+    progress = _extraction(session_factory, run_id)
+    assert sorted(progress["files_done"]) == sorted([PDF_NAME, shot_name])
+    assert progress["vision_pages"] == 1
+
+
+def test_a_screenshot_next_to_a_text_pdf_is_not_lost_when_the_pdf_has_no_text_layer(session_factory):
+    scanned = pdf_bytes([{"jpeg": jpeg_bytes(("1. Is there a policy?", "2. Who approves it?"))}])
+    shot = png_bytes(("3. Is it reviewed every year?",))
+    files = {PDF_NAME: scanned, "autotest_shot.png": shot}
+    srv = services(files=files)
+    srv.overrides.update({"run.retries": 0, "model.vision": "vision-model"})
+    run_id, _ = _run(session_factory, srv, None, files=files)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert _stored_with_file(session_factory, run_id) == [
+        (PDF_NAME, "1.", "Is there a policy?"), (PDF_NAME, "2.", "Who approves it?"),
+        ("autotest_shot.png", "3.", "Is it reviewed every year?")]
+    assert len(_vision_calls(srv)) == 2

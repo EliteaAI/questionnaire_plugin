@@ -256,27 +256,33 @@ def test_a_broken_object_drawn_around_a_jpeg_keeps_the_jpeg(order, caplog):
 
 
 class _CountingObject(_FakeObject):
-    reads = 0
+    """An object that appends (its name, "object" or "data") to the list it is given on each read."""
+
+    def __init__(self, name, entries, data, calls):
+        super().__init__(entries, data)
+        self._name, self._calls = name, calls
 
     def get_object(self):
-        _CountingObject.reads += 1
+        self._calls.append((self._name, "object"))
         return self
 
     def get_data(self):
-        _CountingObject.reads += 1
+        self._calls.append((self._name, "data"))
         return super().get_data()
 
 
 def test_thousands_of_non_jpeg_names_before_one_jpeg_are_each_read_once():
     count = 3000
     names = [f"/Fm{n}" for n in range(count)]
-    table = {name: _CountingObject({"/Subtype": "/Form"} if n % 2 else {"/Subtype": "/Image", "/Filter": "/DCTDecode"},
-                                   b"not a jpeg") for n, name in enumerate(names)}
+    calls = []
+    table = {name: _CountingObject(name, {"/Subtype": "/Form"} if n % 2 else {"/Subtype": "/Image", "/Filter": "/DCTDecode"},
+                                   b"not a jpeg", calls) for n, name in enumerate(names)}
     table["/Im"] = _jpeg_object(7)
-    _CountingObject.reads = 0
     found = pdf_module._jpeg_images(_FakePage(names + names + ["/Im"], table))
     assert found == _jpeg_data(7)
-    assert _CountingObject.reads == count * 3 // 2
+    assert len(set(calls)) == len(calls)
+    assert [kind for _, kind in calls].count("object") == count
+    assert [kind for _, kind in calls].count("data") == count // 2
 
 
 def test_an_image_that_is_not_a_jpeg_stream_is_not_sent():
