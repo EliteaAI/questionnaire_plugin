@@ -4,7 +4,8 @@ GET  /backend/configs                              list
 POST /backend/configs                              create {name, description?, sources?, exclusions?, guidance?, ...}
 GET  /backend/configs/defaults                     the admin values a new form starts from
 GET  /backend/configs/<id>                         one config with its latest version
-PUT  /backend/configs/<id>                         save the whole field set and base_version as a new version
+PUT  /backend/configs/<id>                         the whole field set and base_version: a new version; only name and/or
+                                                   description: a rename, no version
 GET  /backend/configs/<id>/versions                list the versions, newest first
 GET  /backend/configs/<id>/versions/<n>            one version
 GET  /backend/configs/<id>/compare?from=<n>&to=<n> the fields that differ between two versions
@@ -98,7 +99,8 @@ class Route:
 
     @web.route("/backend/configs/<int:config_id>", methods=["PUT"])
     def api_config_save(self, config_id):
-        """Always writes the next version. ``base_version`` must be the current one, else 409."""
+        """A body with version fields (or ``base_version``) writes the next version; ``base_version`` must be the
+        current one, else 409. A body with only ``name`` and/or ``description`` renames the config and writes no version."""
         actor = current_actor()
         try:
             data = validate_config_body(_json_body(), create=False)
@@ -117,8 +119,11 @@ class Route:
                 return _error(400, str(exc))
             session.commit()
             body = config_detail(session, actor.project_id, config)
-        log.info("project %s: config %s saved as version %s by user %s", actor.project_id, config_id,
-                 body["current_version"], actor.user_id)
+        if data["versioned"]:
+            log.info("project %s: config %s saved as version %s by user %s", actor.project_id, config_id,
+                     body["current_version"], actor.user_id)
+        else:
+            log.info("project %s: config %s renamed by user %s", actor.project_id, config_id, actor.user_id)
         return body
 
     @web.route("/backend/configs/<int:config_id>/versions", methods=["GET"])

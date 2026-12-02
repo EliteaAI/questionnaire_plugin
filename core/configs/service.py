@@ -1,8 +1,8 @@
 """Configs: the saved setup of a run (sources, exclusions, guidance, contexts, answer settings), saved as versions.
 
-``config`` holds the name and the description and is not versioned. Every save writes a new
-``config_version`` that holds every other field, so an earlier version is never edited and a run keeps the
-version it used. Functions flush and never commit; the route commits.
+``config`` holds the name and the description and is not versioned: a rename changes the row and writes no
+version. Every other save writes a new ``config_version`` that holds every other field, so an earlier version
+is never edited and a run keeps the version it used. Functions flush and never commit; the route commits.
 """
 
 from __future__ import annotations
@@ -93,9 +93,12 @@ def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
     are allowed: any other key (a model, a prompt, a version, an owner) is refused.
 
     The result has ``name``, ``description`` and ``versioned`` (a create with a versioned field writes version 1)
-    for a create, or ``base_version`` for a save. A save replaces the whole field set: a missing field is empty.
+    for a create. A save has ``versioned`` too: it is true when the body holds a version field or ``base_version``,
+    and then it has ``base_version`` and replaces the whole field set (a missing field is empty). A body with
+    only ``name`` and/or ``description`` is a rename: ``versioned`` is false and no version field is read.
+    ``name`` and ``description`` are in the result only when the body had them.
     """
-    allowed = VERSION_FIELDS | ({"name", "description"} if create else {"base_version"})
+    allowed = VERSION_FIELDS | {"name", "description"} | (set() if create else {"base_version"})
     if not isinstance(payload, dict):
         raise ConfigError("body must be a JSON object")
     if set(payload) - allowed:
@@ -105,6 +108,16 @@ def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
         out.update(name=clean_name(payload.get("name")), description=clean_description(payload.get("description")),
                    versioned=bool(set(payload) & VERSION_FIELDS))
     else:
+        versioned = bool(set(payload) & (VERSION_FIELDS | {"base_version"}))
+        if "name" in payload:
+            out["name"] = clean_name(payload["name"])
+        if "description" in payload:
+            out["description"] = clean_description(payload["description"])
+        out["versioned"] = versioned
+        if not versioned:
+            if not {"name", "description"} & set(payload):
+                raise ConfigError("base_version is required: the version number the form was loaded from")
+            return out
         base = payload.get("base_version")
         if isinstance(base, bool) or not isinstance(base, int) or base < 0:
             raise ConfigError("base_version is required: the version number the form was loaded from")
@@ -156,11 +169,28 @@ def create_full_config(session: Session, project_id: int, user_id: int | None, d
     return config
 
 
-def save_config(session: Session, project_id: int, user_id: int | None, config: Config, data: dict[str, Any]) -> ConfigVersion:
-    """Write the next version. A ``base_version`` that is not the current one means another save came first."""
-    if data["base_version"] != config.current_version:
-        raise VersionConflict
-    return _write_version(session, project_id, user_id, config, _version_values(session, project_id, data))
+def save_config(session: Session, project_id: int, user_id: int | None, config: Config, data: dict[str, Any]) -> ConfigVersion | None:
+    """Write the next version, and apply a ``name`` or ``description`` of the body to the config row.
+
+    A ``base_version`` that is not the current one means another save came first. A rename (``versioned`` false)
+    changes the row only and returns ``None``. Every check runs before the row changes, so a refused save renames nothing.
+    """
+    values = None
+    if data["versioned"]:
+        if data["base_version"] != config.current_version:
+            raise VersionConflict
+        values = _version_values(session, project_id, data)
+    renamed = False
+    for field in ("name", "description"):
+        if field in data and getattr(config, field) != data[field]:
+            setattr(config, field, data[field])
+            renamed = True
+    if values is None:
+        if renamed:
+            config.updated_at = utcnow()
+            session.flush()
+        return None
+    return _write_version(session, project_id, user_id, config, values)
 
 
 def copy_config(session: Session, project_id: int, user_id: int | None, source: Config) -> Config:

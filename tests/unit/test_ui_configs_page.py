@@ -89,6 +89,51 @@ def test_a_save_sends_the_version_fields_and_the_base_version_only(configs):
     assert "change_note" not in configs["save"]
 
 
+def test_a_new_name_or_description_alone_is_a_rename_that_says_no_version_was_made(configs):
+    requests = configs["saveRequests"]
+    notice = "Name and description saved. No new version was made."
+    assert requests["text"] == notice
+    assert requests["renameName"] == {"renameOnly": True, "body": {"name": "Bänk 日本", "description": "For banks"}, "notice": notice}
+    assert requests["renameDescription"]["body"] == {"name": "Bank", "description": "New text"}
+    # a blank description clears it
+    assert requests["clearDescription"]["body"] == {"name": "Bank", "description": None}
+    # the message never names a version, and the body has no version field and no base_version
+    for key in ("renameName", "renameDescription", "clearDescription"):
+        assert requests[key]["renameOnly"] is True and requests[key]["notice"] == notice
+        assert set(requests[key]["body"]) == {"name", "description"}
+        assert "version" not in requests[key]["notice"].replace("No new version", "")
+
+
+def test_a_rename_of_a_config_with_no_version_does_not_start_version_one(configs):
+    requests = configs["saveRequests"]
+    assert requests["renameNoVersion"] == {
+        "renameOnly": True, "body": {"name": "Still empty", "description": None}, "notice": requests["text"]}
+    # a save with no change at all is still a new version, with the base version the form was loaded from
+    assert requests["noChangeNoVersion"]["renameOnly"] is False
+    assert requests["noChangeNoVersion"]["body"]["base_version"] == 0 and "name" not in requests["noChangeNoVersion"]["body"]
+
+
+def test_any_other_change_makes_a_version_and_a_new_name_rides_along(configs):
+    requests = configs["saveRequests"]
+    for key in ("renameAndGuidance", "renameAndNote", "renameAndReferences", "deletedContext"):
+        request = requests[key]
+        assert request["renameOnly"] is False and request["notice"] is None, key
+        assert request["body"]["base_version"] == 2 and request["body"]["name"] == "Other" and request["body"]["description"] == "For banks"
+    assert requests["renameAndGuidance"]["body"]["guidance"] == "Be short"
+    assert requests["renameAndNote"]["body"]["change_note"] == "why"
+    assert requests["renameAndReferences"]["body"]["answer_settings"]["max_references"] == 5
+    # no name or description change: the body is the plain version body, as before
+    for key in ("guidanceOnly", "noChange", "spacesOnly"):
+        assert requests[key]["renameOnly"] is False and requests[key]["notice"] is None, key
+        assert "name" not in requests[key]["body"] and "description" not in requests[key]["body"], key
+        assert requests[key]["body"]["base_version"] == 2
+    assert requests["guidanceOnly"]["body"]["guidance"] == "Be short"
+
+
+def test_no_request_gives_no_notice(configs):
+    assert configs["saveRequests"]["noNotice"] == [None, None]
+
+
 def test_max_references_is_a_number_from_one_to_ten(configs):
     # '5', 99, 0, -3, 'x', null, 7.4
     assert configs["references"] == [5, 10, 1, 1, 3, 3, 7]
@@ -123,8 +168,8 @@ def test_the_form_names_each_broken_limit_and_accepts_the_limit_itself(configs):
     problems = configs["problems"]
     assert problems["clean"] == []
     assert problems["noName"] == ["Give the config a name."]
-    # the name is only needed to create; a save does not send it
-    assert problems["noNameOnSave"] == []
+    # a rename must keep a name too: a blank or spaces-only name is refused on a save as on a create
+    assert problems["noNameOnSave"] == problems["spacesName"] == ["Give the config a name."]
     assert problems["elevenSources"] == ["Pick at most 10 sources."]
     assert problems["tenSources"] == []
     assert problems["manyExclusions"] == ["Use at most 200 exclusions, one per line."]

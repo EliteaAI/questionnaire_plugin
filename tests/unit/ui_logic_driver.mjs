@@ -35,6 +35,16 @@ const savedConfig = {
   },
 }
 
+// The same config with every context live, so a rename alone is possible.
+const cleanConfig = {
+  ...savedConfig,
+  contexts: { overall: [savedConfig.contexts.overall[0]], groups: savedConfig.contexts.groups },
+}
+const emptyConfig = { id: 9, name: 'Empty', description: null, current_version: 0, latest: null, contexts: { overall: [], groups: [] } }
+
+const requestsFor = (config, edit) => configs.saveRequest({ ...configs.formFromConfig(config, {}), ...edit }, config, {})
+const withNotice = request => ({ ...request, notice: configs.saveNotice(request) })
+
 const changes = [
   { field: 'sources', old: [1], new: [1, 2], added: [2], removed: [] },
   { field: 'exclusions', old: [], new: [{ kind: 'text', text: 'no prices' }], added: [{ kind: 'text', text: 'no prices' }], removed: [] },
@@ -75,6 +85,7 @@ function configsAnswers() {
       clean: configs.formProblems(fullForm, { create: true }),
       noName: configs.formProblems({ ...fullForm, name: ' ' }, { create: true }),
       noNameOnSave: configs.formProblems({ ...fullForm, name: '' }),
+      spacesName: configs.formProblems({ ...fullForm, name: '   ' }),
       elevenSources: configs.formProblems({ ...fullForm, sources: Array.from({ length: 11 }, (_, i) => i + 1) }),
       tenSources: configs.formProblems({ ...fullForm, sources: Array.from({ length: 10 }, (_, i) => i + 1) }),
       manyExclusions: configs.formProblems({ ...fullForm, exclusionsText: Array.from({ length: 201 }, (_, i) => `x${i}`).join('\n') }),
@@ -91,6 +102,22 @@ function configsAnswers() {
       textReferences: configs.formProblems({ ...fullForm, maxReferences: 'many' }),
       edgeReferences: [configs.formProblems({ ...fullForm, maxReferences: 1 }), configs.formProblems({ ...fullForm, maxReferences: '10' })],
       tooManyContexts: configs.formProblems({ ...fullForm, overallIds: Array.from({ length: 21 }, (_, i) => i + 1) }),
+    },
+    saveRequests: {
+      renameName: withNotice(requestsFor(cleanConfig, { name: ' Bänk 日本 ' })),
+      renameDescription: withNotice(requestsFor(cleanConfig, { description: 'New text' })),
+      clearDescription: withNotice(requestsFor(cleanConfig, { description: '  ' })),
+      renameAndGuidance: withNotice(requestsFor(cleanConfig, { name: 'Other', guidance: 'Be short' })),
+      renameAndNote: withNotice(requestsFor(cleanConfig, { name: 'Other', changeNote: 'why' })),
+      renameAndReferences: withNotice(requestsFor(cleanConfig, { name: 'Other', maxReferences: '5' })),
+      guidanceOnly: withNotice(requestsFor(cleanConfig, { guidance: 'Be short' })),
+      noChange: withNotice(requestsFor(cleanConfig, {})),
+      spacesOnly: withNotice(requestsFor(cleanConfig, { name: '  Bank  ', description: ' For banks ' })),
+      deletedContext: withNotice(requestsFor(savedConfig, { name: 'Other' })),
+      renameNoVersion: withNotice(requestsFor(emptyConfig, { name: 'Still empty' })),
+      noChangeNoVersion: withNotice(requestsFor(emptyConfig, {})),
+      noNotice: [configs.saveNotice(null), configs.saveNotice(undefined)],
+      text: configs.RENAME_NOTICE,
     },
     groupAdded: [configs.addGroup([]), configs.addGroup([{ uid: 4, group: 'a', contextIds: [] }, { uid: 2 }])],
     contextNames: configs.contextNames([

@@ -6,7 +6,8 @@ import Field from './Field.jsx'
 import { apiPost, apiPut } from '../lib/api.js'
 import {
   MAX_CONTEXTS_PER_LEVEL, MAX_DESCRIPTION_CHARS, MAX_EXCLUSION_CHARS, MAX_GROUP_CHARS, MAX_GUIDANCE_CHARS, MAX_NAME_CHARS,
-  MAX_NOTE_CHARS, MAX_REFERENCES, MAX_SOURCES, MIN_REFERENCES, addGroup, createBody, emptyForm, formFromConfig, formProblems, saveBody,
+  MAX_NOTE_CHARS, MAX_REFERENCES, MAX_SOURCES, MIN_REFERENCES, addGroup, createBody, emptyForm, formFromConfig, formProblems,
+  saveNotice, saveRequest,
 } from '../lib/configs.js'
 
 export const CONFLICT_TEXT = 'This config was changed by someone else. Reload to see the latest version, then save again.'
@@ -43,8 +44,9 @@ function CheckList({ legend, items, value, onChange, max, readOnly, empty }) {
   )
 }
 
-// The form of one config. A new config is created with POST; a saved one is sent whole with the version it was loaded from,
-// and every save is a new version. A viewer gets the same form with read-only fields and no Save.
+// The form of one config. A new config is created with POST. A saved one is sent whole with the version it was loaded from and
+// makes a new version, unless only the name or the description changed: that is a rename and makes no version (saveRequest).
+// A viewer gets the same form with read-only fields and no Save.
 // `sources` and `contexts` are the lists of the project; `defaults` is the answer in GET /configs/defaults.
 export default function ConfigEditor({ config, defaults, sources, contexts, canEdit, onSaved, onConflict }) {
   const create = config == null
@@ -52,8 +54,12 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [conflict, setConflict] = useState(false)
+  const [notice, setNotice] = useState(null)
   const readOnly = !canEdit
-  const set = (key, value) => setForm(prev => ({ ...prev, [key]: value }))
+  const set = (key, value) => {
+    setNotice(null)
+    setForm(prev => ({ ...prev, [key]: value }))
+  }
 
   const sourceItems = sources.map(source => ({
     id: source.id, label: source.name,
@@ -64,7 +70,7 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
 
   async function save(event) {
     event.preventDefault()
-    const found = formProblems(form, { create })
+    const found = formProblems(form)
     if (found.length > 0) {
       setError(found.join(' '))
       return
@@ -72,8 +78,13 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
     setBusy(true)
     setError(null)
     setConflict(false)
+    setNotice(null)
     try {
-      const saved = create ? await apiPost('/configs', createBody(form)) : await apiPut(`/configs/${config.id}`, saveBody(form, config.current_version))
+      const request = create ? null : saveRequest(form, config, defaults)
+      const saved = create ? await apiPost('/configs', createBody(form)) : await apiPut(`/configs/${config.id}`, request.body)
+      // A rename keeps this form on screen (the page key only changes with the version), so it needs its own message and a free Save.
+      setNotice(saveNotice(request))
+      setBusy(false)
       onSaved(saved)
     } catch (caught) {
       if (caught.status === 409) setConflict(true)
@@ -85,6 +96,7 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
   return (
     <Paper variant="outlined" component="form" onSubmit={save} aria-label={create ? 'New config' : readOnly ? 'View config' : 'Edit config'} sx={{ p: 3, mb: 3, display: 'grid', gap: 2.5, maxWidth: 880 }}>
       {error && <Alert severity="error" variant="outlined">{error}</Alert>}
+      {notice && <Alert severity="success" variant="outlined" role="status">{notice}</Alert>}
       {conflict && (
         <Alert severity="warning" variant="outlined" action={onConflict ? <Button color="inherit" size="small" onClick={onConflict}>Reload</Button> : null}>
           {CONFLICT_TEXT}
@@ -93,14 +105,14 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
       <Field id="config-name" label="Name">
         <TextField
           id="config-name" fullWidth required size="small" value={form.name} onChange={event => set('name', event.target.value)}
-          inputProps={{ maxLength: MAX_NAME_CHARS }} InputProps={{ readOnly: readOnly || !create }}
-          helperText={create ? undefined : 'The name is not part of a version.'}
+          inputProps={{ maxLength: MAX_NAME_CHARS }} InputProps={{ readOnly }}
+          helperText={create ? undefined : 'A new name or description does not make a new version.'}
         />
       </Field>
       <Field id="config-description" label="Description">
         <TextField
           id="config-description" fullWidth size="small" value={form.description} onChange={event => set('description', event.target.value)}
-          inputProps={{ maxLength: MAX_DESCRIPTION_CHARS }} InputProps={{ readOnly: readOnly || !create }}
+          inputProps={{ maxLength: MAX_DESCRIPTION_CHARS }} InputProps={{ readOnly }}
         />
       </Field>
 
@@ -194,8 +206,13 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
 
       {!readOnly && (
         <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center' }}>
-          <Button type="submit" variant="contained" disabled={busy || !form.name.trim()}>{busy ? 'Saving' : create ? 'Create config' : 'Save as new version'}</Button>
-          {!create && <Typography variant="caption" color="text.secondary">Each save makes version {config.current_version + 1}. Earlier versions and past runs stay as they were.</Typography>}
+          <Button type="submit" variant="contained" disabled={busy || !form.name.trim()}>{busy ? 'Saving' : create ? 'Create config' : 'Save'}</Button>
+          {!create && (
+            <Typography variant="caption" color="text.secondary">
+              A change to the sources, exclusions, guidance, contexts or answers makes version {config.current_version + 1}. A new name or description alone makes no version.
+              Earlier versions and past runs stay as they were.
+            </Typography>
+          )}
         </Box>
       )}
     </Paper>

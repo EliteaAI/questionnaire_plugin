@@ -193,6 +193,116 @@ def test_a_save_without_base_version_is_refused(env):
     assert c.put(f"/backend/configs/{config_id}", json={"sources": [1]}, headers=hdr(EDITOR)).status_code == 400
 
 
+def rename(c, config_id, headers=None, **fields):
+    return c.put(f"/backend/configs/{config_id}", json=fields, headers=headers or hdr(EDITOR))
+
+
+def test_a_rename_changes_the_config_and_makes_no_new_version(env):
+    c, _, sf = env
+    config = make(c)
+    response = rename(c, config["id"], name="  Bank 日本 é  ", description="New text")
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert (body["name"], body["description"], body["current_version"]) == ("Bank 日本 é", "New text", 1)
+    assert body["latest"] == config["latest"]
+    with sf() as s:
+        row = s.get(Config, config["id"])
+        assert (row.name, row.current_version) == ("Bank 日本 é", 1) and s.query(ConfigVersion).count() == 1
+    assert c.get(f"/backend/configs/{config['id']}", headers=hdr(VIEWER)).get_json()["name"] == "Bank 日本 é"
+
+
+def test_a_rename_of_one_field_keeps_the_other_and_a_null_description_clears_it(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    assert rename(c, config_id, name="Only name").get_json()["description"] == "For banks"
+    renamed = rename(c, config_id, description="Only text").get_json()
+    assert (renamed["name"], renamed["description"]) == ("Only name", "Only text")
+    cleared = rename(c, config_id, description=None).get_json()
+    assert (cleared["name"], cleared["description"], cleared["current_version"]) == ("Only name", None, 1)
+
+
+def test_a_rename_of_a_config_with_no_version_does_not_make_version_one(env):
+    c, _, sf = env
+    config_id = c.post("/backend/configs", json={"name": "Empty"}, headers=hdr(EDITOR)).get_json()["id"]
+    body = rename(c, config_id, name="Still empty").get_json()
+    assert (body["name"], body["current_version"], body["latest"]) == ("Still empty", 0, None)
+    with sf() as s:
+        assert s.query(ConfigVersion).count() == 0
+
+
+def test_a_rename_after_later_versions_needs_no_base_version(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    assert save(c, config_id, 1).status_code == 200   # version 2
+    assert rename(c, config_id, name="Late").status_code == 200
+
+
+def test_a_save_with_a_name_makes_a_version_and_renames_together(env):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    response = save(c, config_id, 1, guidance="Changed", name="Renamed", description="Now")
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert (body["name"], body["description"], body["current_version"], body["latest"]["guidance"]) == ("Renamed", "Now", 2, "Changed")
+    with sf() as s:
+        assert s.query(ConfigVersion).count() == 2
+
+
+def test_a_base_version_alone_with_a_name_still_makes_a_version(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    body = rename(c, config_id, name="Two", base_version=1).get_json()
+    assert (body["name"], body["current_version"]) == ("Two", 2)
+
+
+def test_a_stale_save_with_a_name_answers_conflict_and_does_not_rename(env):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    assert save(c, config_id, 0, name="Nope").status_code == 409
+    with sf() as s:
+        assert (s.get(Config, config_id).name, s.query(ConfigVersion).count()) == ("Bank", 1)
+
+
+@pytest.mark.parametrize("fields", [
+    {"name": ""}, {"name": "   "}, {"name": None}, {"name": 5}, {"name": ["a"]}, {"name": "n" * 256},
+    {"description": 5}, {"description": "d" * 2001}, {"name": "Fine", "description": ["x"]},
+    {"name": "Fine", "model": "SENTINEL"}, {"name": "Fine", "owner_user_id": 7}, {}, [],
+], ids=lambda f: str(f)[:30])
+def test_a_rename_refuses_bad_input_and_changes_nothing(env, fields):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    response = c.put(f"/backend/configs/{config_id}", json=fields, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.get_json()
+    assert response.get_json()["ok"] is False and "SENTINEL" not in response.get_data(as_text=True)
+    with sf() as s:
+        row = s.get(Config, config_id)
+        assert (row.name, row.description, row.current_version) == ("Bank", "For banks", 1)
+
+
+def test_a_save_with_a_bad_field_and_a_name_changes_neither(env):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    assert save(c, config_id, 1, name="Renamed", sources=[999]).status_code == 400
+    with sf() as s:
+        assert (s.get(Config, config_id).name, s.get(Config, config_id).current_version) == ("Bank", 1)
+
+
+def test_names_and_descriptions_at_the_cap_are_accepted_in_a_rename(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    body = rename(c, config_id, name="n" * 255, description="d" * 2000).get_json()
+    assert (len(body["name"]), len(body["description"])) == (255, 2000)
+
+
+def test_a_viewer_cannot_rename_a_config(env):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    response = rename(c, config_id, headers=hdr(VIEWER), name="Viewer")
+    assert response.status_code == 403, response.get_json()
+    with sf() as s:
+        assert s.get(Config, config_id).name == "Bank"
+
+
 def test_a_save_that_loses_the_race_answers_conflict(env):
     c, _, sf = env
     config_id = make(c)["id"]
@@ -307,6 +417,7 @@ def test_the_list_pages_newest_first_and_hides_deleted_configs(env):
     lambda c, i, h: c.get(f"/backend/configs/{i}/compare?from=1&to=1", headers=h),
     lambda c, i, h: c.post(f"/backend/configs/{i}/copy", headers=h),
     lambda c, i, h: c.put(f"/backend/configs/{i}", json={"base_version": 1}, headers=h),
+    lambda c, i, h: c.put(f"/backend/configs/{i}", json={"name": "Again"}, headers=h),
 ])
 def test_an_unknown_deleted_or_foreign_config_answers_not_found_before_any_other_check(env, call):
     c, _, sf = env

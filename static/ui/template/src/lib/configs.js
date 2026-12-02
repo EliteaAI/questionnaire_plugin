@@ -142,13 +142,32 @@ export const createBody = form => ({
   name: (form.name || '').trim(), description: (form.description || '').trim() || null, ...versionFields(form),
 })
 
-// PUT /configs/<id>: the whole field set and the version the form was loaded from. The server refuses name and description here.
+// PUT /configs/<id>: the whole field set and the version the form was loaded from. This body is always a new version.
 export const saveBody = (form, baseVersion) => ({ ...versionFields(form), base_version: baseVersion })
 
+export const RENAME_NOTICE = 'Name and description saved. No new version was made.'
+
+// What Save sends for a saved config. Only a new name or description, with every version field as loaded, is a rename:
+// the server changes the config and makes no version, and `base_version` is not needed. Any other change, or no change at all,
+// is a new version, and a new name or description rides in the same body. A deleted context counts as a change, because
+// a save removes it from the version.
+export function saveRequest(form, config, defaults) {
+  const name = (form.name || '').trim()
+  const description = (form.description || '').trim() || null
+  const renamed = name !== (config?.name || '') || description !== ((config?.description || '').trim() || null)
+  const loaded = formFromConfig(config, defaults)
+  const versionChanged = loaded.skippedContexts.length > 0 || JSON.stringify(versionFields(loaded)) !== JSON.stringify(versionFields(form))
+  if (renamed && !versionChanged) return { renameOnly: true, body: { name, description } }
+  return { renameOnly: false, body: { ...saveBody(form, config.current_version), ...(renamed ? { name, description } : {}) } }
+}
+
+// The message above the form after a save. A new version needs none: the page shows the new version number.
+export const saveNotice = request => (request?.renameOnly ? RENAME_NOTICE : null)
+
 // The messages for what the server would refuse, so the form can say so before the request.
-export function formProblems(form, { create = false } = {}) {
+export function formProblems(form) {
   const problems = []
-  if (create && !(form.name || '').trim()) problems.push('Give the config a name.')
+  if (!(form.name || '').trim()) problems.push('Give the config a name.')
   if (!validReferences(form.maxReferences)) problems.push(`Most references is a whole number from ${MIN_REFERENCES} to ${MAX_REFERENCES}.`)
   if ((form.sources || []).length > MAX_SOURCES) problems.push(`Pick at most ${MAX_SOURCES} sources.`)
   const lines = textToExclusions(form.exclusionsText)
