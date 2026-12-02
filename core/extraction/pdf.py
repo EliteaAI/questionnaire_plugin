@@ -96,7 +96,9 @@ def _text_lines(page) -> list[str]:
 
 
 def _jpeg_images(page) -> list[tuple[bytes, str]]:
-    """The JPEG images of a page (the DCTDecode image XObjects, in page order), at most ``MAX_PAGE_IMAGES``."""
+    """The JPEG images of a page (the image XObjects whose only filter is DCTDecode, in page order), at most
+    ``MAX_PAGE_IMAGES``. A stream with another filter before DCTDecode (Flate then DCT) is skipped: ``get_data``
+    would inflate it, and a small file can hold a stream that inflates to the 75 MB cap of pypdf."""
     try:
         resources = page.get("/Resources")
         xobjects = resources.get_object().get("/XObject") if resources is not None else None
@@ -108,7 +110,7 @@ def _jpeg_images(page) -> list[tuple[bytes, str]]:
             filters = obj.get("/Filter")
             names = [f.get_object() if hasattr(f, "get_object") else f for f in
                      (filters if isinstance(filters, list) else [filters])]
-            if not names or names[-1] != "/DCTDecode":
+            if names != ["/DCTDecode"]:
                 continue
             data = obj.get_data()
             if data.startswith(_JPEG_SIGNATURE):
@@ -124,7 +126,11 @@ def _jpeg_images(page) -> list[tuple[bytes, str]]:
 def _page(number: int, pdf_page) -> PageBlocks:
     """A page with a JPEG image and a short text layer goes to vision together with that text (a scan with a
     printed footer has a text layer, and its questions are in the image). A short text layer and no JPEG
-    image leaves nothing to read."""
+    image leaves nothing to read.
+
+    The text path drops the page-number marks ("7", "Page 3 of 12", a footer that holds one) and joins a question
+    that wraps over several physical lines into one line. A vision page keeps its raw lines as context, and the
+    character count above reads the raw lines."""
     sheet = f"Page {number}"
     lines = _text_lines(pdf_page)
     chars = len(_NON_SPACE.findall("".join(lines)))
@@ -134,7 +140,22 @@ def _page(number: int, pdf_page) -> PageBlocks:
     if chars < VISION_BELOW_CHARS:
         return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number,
                           skipped=[skipped_entry(1, " ".join(lines) or sheet, PAGE_IMAGE_NOT_SUPPORTED)])
-    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=lines)
+    # Marks go before the join, so a footer never glues onto a last question that has no sentence end. A line
+    # joins the one before it when it has no number, the one before did not end a sentence and is no heading (a
+    # heading is an unnumbered short line). lean: a wrapped line that is itself short and unnumbered, after a
+    # numbered line with no sentence end, is a continuation, not a heading; a question that wraps over two pages
+    # is not joined.
+    joined: list[str] = []
+    for line in lines:
+        if re.search(r"^(page\s+)?\d+(\s*(of|/)\s*\d+)?$|\bpage\s+\d+\s*(of|/)\s*\d+\b", line, re.IGNORECASE):
+            continue
+        before_number, before = split_typed_number(joined[-1]) if joined else ("", "")
+        if (joined and not split_typed_number(line)[0] and not joined[-1].endswith((".", "?", ":", ";", "!"))
+                and (before_number or not _is_heading(before))):
+            joined[-1] = f"{joined[-1]} {line}"
+        else:
+            joined.append(line)
+    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=joined)
 
 
 def load_pdf_pages(data: bytes) -> list[PageBlocks]:

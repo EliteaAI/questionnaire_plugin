@@ -108,3 +108,5 @@ def test_skipped_rows_card_lists_place_text_and_reason_and_hides_when_empty():
     assert declared
     assert re.findall(r"^\s*(\w+):", declared.group(1), re.MULTILINE) == [
         "heading", "not_a_question", "page_failed", "page_image_not_supported", "image_too_large"]
+    assert "page_image_not_supported: 'Page image format not supported'," in source
+    assert "image_too_large: 'Image larger than 5 MB'," in source

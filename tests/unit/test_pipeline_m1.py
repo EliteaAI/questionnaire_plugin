@@ -640,6 +640,27 @@ def test_one_section_across_two_pages_is_one_group(session_factory):
         (1, "Access control"), (2, "Access control")]
 
 
+def test_a_wrapped_question_is_stored_whole_and_the_next_question_keeps_the_section(session_factory):
+    data = pdf_bytes([{"lines": ["Access control", "1. Is MFA on for every admin account", "and for every service account of the team?",
+                                 "2. Who approves access rights?"]}])
+    _, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED
+    assert _stored(session_factory, run_id) == [
+        ("1.", "Is MFA on for every admin account and for every service account of the team?", "Access control", 1),
+        ("2.", "Who approves access rights?", "Access control", 1)]
+    assert _skipped(_extraction(session_factory, run_id)) == [("Page 1", 1, "heading")]
+
+
+def test_a_footer_on_each_page_does_not_become_the_group_of_the_next_page(session_factory):
+    data = pdf_bytes([
+        {"lines": ["Access control", "1. Is MFA on for every admin account?", "Page 1 of 2 - Confidential"]},
+        {"lines": ["2. Who approves access rights to the data centre?", "Page 2 of 2 - Confidential"]}])
+    _, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED
+    assert [(page, group) for _, _, group, page in _stored(session_factory, run_id)] == [
+        (1, "Access control"), (2, "Access control")]
+
+
 def test_a_question_before_any_heading_has_the_file_name_as_group_not_the_page(session_factory):
     _, run_id, _ = _scan_run(session_factory, pdf_bytes([{"lines": ["1. Is MFA on for every admin account?"]}]), vision_model=None)
     assert [group for _, _, group, _ in _stored(session_factory, run_id)] == ["scan.pdf"]

@@ -1,5 +1,8 @@
 """The PDF and screenshot loaders: text pages, pages that need vision, refused files, and the row blocks of a page."""
 
+import io
+import zlib
+
 import pytest
 from plugins.questionnaire_plugin.core.extraction import pdf as pdf_module
 from plugins.questionnaire_plugin.core.extraction.pdf import (
@@ -11,6 +14,8 @@ from plugins.questionnaire_plugin.core.extraction.pdf import (
 )
 from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
 from plugins.questionnaire_plugin.tests.fakes import jpeg_bytes, pdf_bytes, png_bytes
+from pypdf import PdfReader
+from pypdf.generic import ArrayObject, NameObject
 
 LONG = "Is the information security policy approved by management and reviewed every year?"
 
@@ -71,6 +76,103 @@ def test_a_page_with_exactly_four_images_keeps_them_all():
 def test_an_image_that_is_not_a_jpeg_stream_is_not_sent():
     page, = load_pdf_pages(pdf_bytes([{"jpeg": b"not a jpeg at all"}]))
     assert page.images == [] and not page.needs_vision and page.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED
+
+
+def _first_page_with_image_filter(jpeg, filters, stored):
+    reader = PdfReader(io.BytesIO(pdf_bytes([{"jpeg": jpeg}])))
+    page = reader.pages[0]
+    image = page["/Resources"]["/XObject"]["/Im1"]
+    image[NameObject("/Filter")] = ArrayObject([NameObject(name) for name in filters])
+    image._data = stored
+    return page
+
+
+def test_an_image_with_a_filter_before_dct_is_not_read_so_a_small_file_cannot_inflate():
+    jpeg = jpeg_bytes(("1. Is there a policy?",))
+    assert pdf_module._jpeg_images(_first_page_with_image_filter(jpeg, ["/DCTDecode"], jpeg)) == [(jpeg, "image/jpeg")]
+    flate_then_dct = _first_page_with_image_filter(jpeg, ["/FlateDecode", "/DCTDecode"], zlib.compress(jpeg))
+    assert pdf_module._jpeg_images(flate_then_dct) == []
+
+
+def test_a_page_whose_only_image_has_a_filter_before_dct_cannot_be_read(monkeypatch):
+    jpeg = jpeg_bytes(("1. Is there a policy?",))
+    page = _first_page_with_image_filter(jpeg, ["/FlateDecode", "/DCTDecode"], zlib.compress(jpeg))
+    monkeypatch.setattr(pdf_module, "_text_lines", lambda _page: [])
+    part = pdf_module._page(1, page)
+    assert part.images == [] and not part.needs_vision and part.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED
+
+
+# ------------------------------------------------------------ wrapped questions and page marks
+
+
+def _text_page(*lines):
+    page, = load_pdf_pages(pdf_bytes([{"lines": list(lines)}]))
+    return page
+
+
+WRAP_1 = "1. Does the organisation maintain an information security policy"
+
+
+@pytest.mark.parametrize("physical,whole", [
+    ([WRAP_1, "approved by management and reviewed annually"], WRAP_1 + " approved by management and reviewed annually"),
+    ([WRAP_1, "approved by management and", "reviewed annually"], WRAP_1 + " approved by management and reviewed annually"),
+    ([WRAP_1, "approved by management, and", "reviewed annually?"], WRAP_1 + " approved by management, and reviewed annually?"),
+], ids=["two-lines", "three-lines", "comma-then-sentence-end"])
+def test_a_question_wrapped_over_lines_is_one_line_and_one_block(physical, whole):
+    page = _text_page(*physical, "2. Who approves access rights?")
+    assert page.lines == [whole, "2. Who approves access rights?"]
+    read, heading = page_blocks(page, page.lines)
+    assert [block.cells for block in read.blocks] == [{"A": "1.", "B": whole[3:]}, {"A": "2.", "B": "Who approves access rights?"}]
+    assert read.skipped == [] and heading == ""
+
+
+def test_a_line_after_a_sentence_end_or_a_number_starts_a_new_line():
+    page = _text_page("1. Is MFA on for every admin account?", "Who approves access rights to the data centre?",
+                      "3. Are the logs kept for a year; or longer;", "Yes or no")
+    assert page.lines == ["1. Is MFA on for every admin account?", "Who approves access rights to the data centre?",
+                          "3. Are the logs kept for a year; or longer;", "Yes or no"]
+
+
+def test_a_heading_is_not_joined_with_the_unnumbered_line_below_it():
+    page = _text_page("Access control", "Who approves access rights to the data centre?")
+    assert page.lines == ["Access control", "Who approves access rights to the data centre?"]
+    read, heading = page_blocks(page, page.lines)
+    assert heading == "Access control" and [block.headings for block in read.blocks] == [("Access control",)]
+
+
+def test_a_wrapped_question_does_not_give_its_second_line_as_the_heading_of_the_next_question():
+    page = _text_page("Access control", WRAP_1, "approved by management and reviewed annually", "2. Who approves access rights?")
+    read, heading = page_blocks(page, page.lines)
+    assert [block.headings for block in read.blocks] == [("Access control",)] * 2
+    assert [entry["reason"] for entry in read.skipped] == ["heading"] and heading == "Access control"
+
+
+@pytest.mark.parametrize("mark", ["7", "Page 3 of 12", "page 3 / 12", "3 of 12", "Page 1 of 2 - Confidential",
+                                  "Company Confidential - PAGE 3 OF 12 - v2"])
+def test_a_page_mark_is_dropped_before_the_lines_join_so_it_never_glues_onto_a_question(mark):
+    page = _text_page("Access control", "1. Is MFA on for every admin account?", "2. Describe the backup process", mark)
+    assert page.lines == ["Access control", "1. Is MFA on for every admin account?", "2. Describe the backup process"]
+
+
+def test_a_footer_on_page_one_is_not_the_section_of_the_questions_on_page_two():
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": ["Access control", "1. Is there a policy for access to the data centre?", "Page 1 of 2 - Confidential"]},
+        {"lines": ["2. How often are the access rights of staff reviewed?", "Page 2 of 2 - Confidential"]}]))
+    heading, groups = "", []
+    for page in pages:
+        read, heading = page_blocks(page, page.lines, heading)
+        groups += [block.headings for block in read.blocks]
+    assert groups == [("Access control",)] * 2 and heading == "Access control"
+
+
+def test_a_line_that_only_mentions_a_page_is_kept():
+    page = _text_page("1. Is the policy on page 3 of the handbook still valid every year?")
+    assert page.lines == ["1. Is the policy on page 3 of the handbook still valid every year?"]
+
+
+def test_a_vision_page_keeps_its_raw_lines_with_the_page_mark():
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": jpeg_bytes(("1. Is there a policy?",)), "lines": ["Page 3 of 12", "Confidential"]}]))
+    assert page.needs_vision and page.lines == ["Page 3 of 12", "Confidential"]
 
 
 def test_a_png_screenshot_is_one_page_that_needs_vision():
