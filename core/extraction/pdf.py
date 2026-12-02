@@ -178,10 +178,12 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     pages_with = Counter(key for part in parts for key in {shape[line] for line in part.lines if line in shape})
     # The repeated lines go before the join: a footer without a sentence end would glue onto the last question of
     # its page. A line joins the one before it when it has no number, the one before did not end a sentence and is
-    # no heading (a heading is an unnumbered short line), and the one before is short or the line starts in lower
-    # case (so two long unnumbered questions with no final dot stay two). lean: a wrapped line that is itself short
+    # no heading (a heading is an unnumbered short line), and the one before is numbered, or short, or the line
+    # starts in lower case (a numbered line with no sentence end is wrapped whatever the next line starts with, as in
+    # "AES-256"; two long unnumbered questions with no final dot stay two). lean: a wrapped line that is itself short
     # and unnumbered, after a numbered line with no sentence end, is a continuation, not a heading; a question that
-    # wraps over two pages is not joined; a wrapped line that starts in upper case after a long line is a new line.
+    # wraps over two pages is not joined; a wrapped line that starts in upper case after a long unnumbered line is
+    # a new line.
     result: list[PageBlocks] = []
     for part in parts:
         if part.needs_vision:
@@ -194,7 +196,7 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
             before_number, before = split_typed_number(joined[-1]) if joined else ("", "")
             if (joined and not split_typed_number(line)[0] and not joined[-1].endswith((".", "?", ":", ";", "!"))
                     and (before_number or not _is_heading(before))
-                    and (len(joined[-1]) < SHORT_LINE_CHARS or line[0].islower())):
+                    and (before_number or len(joined[-1]) < SHORT_LINE_CHARS or line[0].islower())):
                 joined[-1] = f"{joined[-1]} {line}"
             else:
                 joined.append(line)

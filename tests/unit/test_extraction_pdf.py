@@ -149,6 +149,13 @@ def test_a_short_line_joins_the_next_line_even_when_it_starts_in_upper_case():
         "1. Backup policy Describe the backup policy of the whole organisation"]
 
 
+def test_a_long_numbered_line_joins_the_next_line_even_when_it_starts_in_upper_case():
+    first = "4. Is data at rest protected with strong encryption such as"
+    assert len(first) > 40
+    assert _text_page(first, "GDPR approved AES-256?", "5. Who approves access rights?").lines == [
+        first + " GDPR approved AES-256?", "5. Who approves access rights?"]
+
+
 def test_a_heading_is_not_joined_with_the_unnumbered_line_below_it():
     page = _text_page("Access control", "Who approves access rights to the data centre?")
     assert page.lines == ["Access control", "Who approves access rights to the data centre?"]
