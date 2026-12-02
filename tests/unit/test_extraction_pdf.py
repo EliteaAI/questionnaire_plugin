@@ -1,0 +1,207 @@
+"""The PDF and screenshot loaders: text pages, pages that need vision, refused files, and the row blocks of a page."""
+
+import pytest
+
+from plugins.questionnaire_plugin.core.extraction import pdf as pdf_module
+from plugins.questionnaire_plugin.core.extraction.pdf import (
+    MAX_PAGE_IMAGES, PAGE_IMAGE_NOT_SUPPORTED, load_image, load_pdf_pages, page_blocks,
+)
+from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
+from plugins.questionnaire_plugin.tests.fakes import jpeg_bytes, pdf_bytes, png_bytes
+
+LONG = "Is the information security policy approved by management and reviewed every year?"
+
+
+def test_a_text_page_keeps_its_lines_and_needs_no_vision():
+    pages = load_pdf_pages(pdf_bytes([{"lines": ["Access control", "1. " + LONG, "2. Who approves access rights?"]}]))
+    assert len(pages) == 1 and pages[0].sheet == "Page 1" and pages[0].kind == "page" and pages[0].page == 1
+    assert pages[0].lines == ["Access control", "1. " + LONG, "2. Who approves access rights?"]
+    assert not pages[0].needs_vision and pages[0].images == [] and pages[0].skipped == []
+
+
+def test_every_page_is_one_part_in_order():
+    pages = load_pdf_pages(pdf_bytes([{"lines": [LONG]}, {"lines": ["Second page: " + LONG]}, {"lines": ["Third " + LONG]}]))
+    assert [(p.sheet, p.page) for p in pages] == [("Page 1", 1), ("Page 2", 2), ("Page 3", 3)]
+
+
+def test_an_image_only_page_needs_vision_and_carries_its_jpeg():
+    jpeg = jpeg_bytes(("1. Is there a policy?",))
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": jpeg}]))
+    assert page.needs_vision and page.images == [(jpeg, "image/jpeg")] and page.lines == []
+
+
+def test_a_scan_with_a_printed_footer_goes_to_vision_with_the_footer_text():
+    jpeg = jpeg_bytes(("1. Is there a policy?",))
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": jpeg, "lines": ["Company Confidential - Page 3 of 12 - v2"]}]))
+    assert page.needs_vision and page.lines == ["Company Confidential - Page 3 of 12 - v2"]
+
+
+def test_a_page_with_an_image_and_a_full_text_layer_takes_the_text_path():
+    lines = [f"{n}. {LONG}" for n in range(1, 5)]
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": jpeg_bytes(), "lines": lines}]))
+    assert not page.needs_vision and page.images == [] and page.lines == lines
+
+
+def test_a_page_with_no_text_and_no_image_cannot_be_read():
+    page, = load_pdf_pages(pdf_bytes([{}]))
+    assert not page.needs_vision and page.lines == []
+    assert [(e["row"], e["reason"]) for e in page.skipped] == [(1, PAGE_IMAGE_NOT_SUPPORTED)]
+
+
+def test_a_page_with_a_few_characters_and_no_image_cannot_be_read():
+    page, = load_pdf_pages(pdf_bytes([{"lines": ["- 7 -"]}]))
+    assert page.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED and page.skipped[0]["text"] == "- 7 -"
+
+
+def test_a_page_keeps_at_most_four_images_in_page_order():
+    jpegs = [jpeg_bytes((f"image {n}",)) for n in range(1, MAX_PAGE_IMAGES + 2)]
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": jpegs}]))
+    assert [data for data, _ in page.images] == jpegs[:MAX_PAGE_IMAGES] and MAX_PAGE_IMAGES == 4
+
+
+def test_a_page_with_exactly_four_images_keeps_them_all():
+    jpegs = [jpeg_bytes((f"image {n}",)) for n in range(4)]
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": jpegs}]))
+    assert [data for data, _ in page.images] == jpegs
+
+
+def test_an_image_that_is_not_a_jpeg_stream_is_not_sent():
+    page, = load_pdf_pages(pdf_bytes([{"jpeg": b"not a jpeg at all"}]))
+    assert page.images == [] and not page.needs_vision and page.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED
+
+
+def test_a_png_screenshot_is_one_page_that_needs_vision():
+    png = png_bytes(("1. Is there a policy?",))
+    page, = load_image(png)
+    assert (page.sheet, page.page, page.needs_vision, page.images) == ("Page 1", 1, True, [(png, "image/png")])
+
+
+def test_a_jpeg_screenshot_is_one_page_that_needs_vision():
+    jpeg = jpeg_bytes()
+    assert load_image(jpeg)[0].images == [(jpeg, "image/jpeg")]
+
+
+@pytest.mark.parametrize("data", [b"", b"GIF89a....", b"plain text", b"\x89PNG", b"\xff\xd8", pdf_bytes([{}])])
+def test_bytes_that_are_not_png_or_jpeg_are_refused(data):
+    with pytest.raises(UnsafeWorkbook, match="PNG or JPEG"):
+        load_image(data)
+
+
+@pytest.mark.parametrize("data", [b"", b"PK\x03\x04 not a pdf", png_bytes(), b"%PD"])
+def test_bytes_that_are_not_a_pdf_are_refused(data):
+    with pytest.raises(UnsafeWorkbook, match="not a readable PDF"):
+        load_pdf_pages(data)
+
+
+def test_a_broken_pdf_is_refused():
+    with pytest.raises(UnsafeWorkbook, match="not a readable PDF"):
+        load_pdf_pages(b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF")
+
+
+def test_an_encrypted_pdf_is_refused():
+    with pytest.raises(UnsafeWorkbook, match="encrypted"):
+        load_pdf_pages(pdf_bytes([{"lines": [LONG]}], password="secret"))
+
+
+def test_a_pdf_with_more_pages_than_the_cap_is_refused_and_the_cap_is_accepted(monkeypatch):
+    monkeypatch.setattr(pdf_module, "MAX_PDF_PAGES", 3)
+    assert len(load_pdf_pages(pdf_bytes([{}] * 3))) == 3
+    with pytest.raises(UnsafeWorkbook, match="more than 3 pages"):
+        load_pdf_pages(pdf_bytes([{}] * 4))
+
+
+def test_a_pdf_with_no_page_gives_no_part():
+    assert load_pdf_pages(pdf_bytes([])) == []
+
+
+def test_non_ascii_text_of_a_page_is_kept():
+    page, = load_pdf_pages(pdf_bytes([{"lines": ["1. Ist die Richtlinie für Zugänge genehmigt? Café Ünïcode"]}]))
+    assert page.lines == ["1. Ist die Richtlinie für Zugänge genehmigt? Café Ünïcode"]
+
+
+class _Page:
+    """A page whose text layer holds what pypdf could return, for the cleaning rules."""
+
+    def __init__(self, text):
+        self._text = text
+
+    def extract_text(self):
+        return self._text
+
+    def get(self, key):
+        return None
+
+
+def test_a_nul_byte_is_removed_and_a_lone_surrogate_replaced_so_the_line_can_be_stored():
+    page = pdf_module._page(1, _Page("1. Is\x00 it signed?\nBad \ud800 char in this long line of text\n   \n"))
+    assert page.lines == ["1. Is it signed?", "Bad ? char in this long line of text"]
+    assert all("\x00" not in line and line.encode("utf-8") for line in page.lines)
+
+
+def test_a_text_layer_that_cannot_be_read_counts_as_empty():
+    class Broken(_Page):
+        def extract_text(self):
+            raise ValueError("bad stream")
+
+    page = pdf_module._page(4, Broken(""))
+    assert page.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED and page.lines == []
+
+
+# ------------------------------------------------------------ row blocks of a page
+
+
+def _blocks(lines, heading=""):
+    page, = load_image(png_bytes())
+    return page_blocks(page, lines, heading)
+
+
+def test_a_typed_number_goes_to_column_a_and_the_text_to_column_b():
+    page, heading = _blocks(["1. Is there a policy?", "3.2 Who approves it?", "T-2 Is it signed?", "What is the scope?"])
+    assert [b.cells for b in page.blocks] == [
+        {"A": "1.", "B": "Is there a policy?"}, {"A": "3.2", "B": "Who approves it?"},
+        {"A": "T-2", "B": "Is it signed?"}, {"B": "What is the scope?"}]
+    assert [b.row for b in page.blocks] == [1, 2, 3, 4] and heading == ""
+
+
+@pytest.mark.parametrize("line", ["2024 was the year we moved to a new office?", "1.5 million users have access?"])
+def test_a_year_or_a_quantity_at_the_start_of_a_line_is_not_a_number(line):
+    page, _ = _blocks([line])
+    assert page.blocks[0].cells == {"B": line}
+
+
+def test_a_short_line_without_a_number_or_sentence_end_is_a_heading_that_stays_in_force():
+    page, heading = _blocks(["Access control", "1. Is MFA on?", "Logging", "2. Are logs kept?", "3. Who reads them?"])
+    assert heading == "Logging"
+    assert [(b.row, b.heading) for b in page.blocks] == [(2, "Access control"), (4, "Logging"), (5, "Logging")]
+    assert [(e["row"], e["reason"], e["text"]) for e in page.skipped] == [(1, "heading", "Access control"), (3, "heading", "Logging")]
+
+
+def test_the_heading_of_the_page_before_applies_to_the_first_lines():
+    page, heading = _blocks(["1. Is MFA on?"], heading="Access control")
+    assert page.blocks[0].heading == "Access control" and heading == "Access control" and page.skipped == []
+
+
+@pytest.mark.parametrize("line", [
+    "Please answer all questions.", "Answer every question:", "Do you have a policy?", "Zoë, see below;",
+    "A line that is far too long to be a heading because it has more than eight words in it",
+    "x" * 81, "12345", "---",
+])
+def test_a_line_that_does_not_look_like_a_heading_stays_a_text_row(line):
+    page, heading = _blocks([line])
+    assert [b.cells for b in page.blocks] == [{"B": line}] and heading == ""
+
+
+def test_an_empty_list_of_lines_gives_a_page_with_no_blocks_and_the_same_heading():
+    page, heading = _blocks([], heading="Logging")
+    assert page.blocks == [] and page.skipped == [] and heading == "Logging"
+
+
+def test_a_page_keeps_at_most_the_row_cap(monkeypatch):
+    monkeypatch.setattr(pdf_module, "MAX_ROWS_PER_SHEET", 3)
+    page, _ = _blocks([f"{n}. Question number {n}?" for n in range(1, 6)])
+    assert [b.row for b in page.blocks] == [1, 2, 3]
+
+
+def test_the_page_drops_its_images_once_the_blocks_are_made():
+    page, _ = _blocks(["1. Is there a policy?"])
+    assert page.images == [] and not page.needs_vision and page.lines == []

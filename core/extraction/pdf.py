@@ -1,0 +1,163 @@
+"""pypdf loader: a PDF becomes one part per page (sheet ``Page N``, kind ``page``) and a screenshot becomes
+one page. The text lines of a page become row blocks (``page_blocks``), the same shape as a Word part.
+
+A page whose text layer is empty or short may be a scan: it is marked ``needs_vision`` and carries its
+JPEG images (up to ``MAX_PAGE_IMAGES``), and the stage sends them to the vision model. A page with no text and
+no JPEG image cannot be read, so it comes back with the skipped reason ``page_image_not_supported``.
+Pure; no model calls.
+
+lean: only a JPEG (DCTDecode) image is taken from a page, without an imaging library. A scan stored as
+CCITT, JBIG2 or JPEG 2000 gives ``page_image_not_supported``; add a page renderer when a real file needs it.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+from dataclasses import dataclass, field, replace
+
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+
+from ..files import UnsafeWorkbook, check_image_signature, check_pdf_header
+from .docx import split_typed_number
+from .xlsx import MAX_ROWS_PER_SHEET, RowBlock, SheetBlocks, clean_text, skipped_entry
+
+log = logging.getLogger(__name__)
+
+MAX_PDF_PAGES = 500
+MAX_PAGE_IMAGES = 4
+VISION_BELOW_CHARS = 20            # a text layer this short is no text layer
+VISION_WITH_IMAGE_BELOW_CHARS = 200  # lean: a scan with a printed footer has ~40; raise it when a longer footer misses questions
+PAGE_IMAGE_NOT_SUPPORTED = "page_image_not_supported"
+KIND_PAGE = "page"
+MAX_HEADING_WORDS = 8
+MAX_HEADING_CHARS = 80
+HEADING_END = (".", ":", ";", "?", "!", ",")
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+_NON_SPACE = re.compile(r"\S")
+_PDF_READ_ERRORS = (PyPdfError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError, OSError)
+
+
+@dataclass
+class PageBlocks(SheetBlocks):
+    """One page of a PDF or a screenshot. ``lines`` are the text lines of its text layer. The stage turns them
+    (or the lines the vision model returns for a page with ``needs_vision``) into row blocks with
+    ``page_blocks``, because the heading in force has to carry on from the page before."""
+
+    page: int = 0
+    needs_vision: bool = False
+    images: list[tuple[bytes, str]] = field(default_factory=list)      # (bytes, media type)
+    lines: list[str] = field(default_factory=list)
+
+
+def _is_heading(text: str) -> bool:
+    """A short line with no number and no sentence ending: a PDF has no styles, so this is the heading test.
+    lean: an unnumbered short line that is really a question comes out as a heading (the report lists it as
+    skipped); a section title that ends in a colon or a full stop is read as text."""
+    words = text.split()
+    return (0 < len(words) <= MAX_HEADING_WORDS and len(text) <= MAX_HEADING_CHARS and any(ch.isalpha() for ch in text)
+            and not text.endswith(HEADING_END))
+
+
+def page_blocks(page: PageBlocks, lines: list[str], heading: str = "") -> tuple[PageBlocks, str]:
+    """The page with row blocks of its text lines, and the heading in force after its last line.
+
+    The number a line starts with goes to column A, the text to B (a year or a quantity at the start of a line is no
+    number, see ``split_typed_number``). A heading line is kept out of the blocks as a skipped ``heading`` row and
+    goes on to the lines below it, also on the next page (pass the returned heading to the next call). A line
+    keeps its own number in ``row``, so a skipped line and a block never share one."""
+    blocks: list[RowBlock] = []
+    skipped = list(page.skipped)
+    for row, line in enumerate(lines[:MAX_ROWS_PER_SHEET], 1):
+        number, body = split_typed_number(line)
+        if not number and _is_heading(body):
+            heading = body
+            skipped.append(skipped_entry(row, body, "heading"))
+            continue
+        blocks.append(RowBlock(sheet=page.sheet, row=row, cells={"A": number, "B": body} if number else {"B": body},
+                               headings=(heading,) if heading else ()))
+    return replace(page, blocks=blocks, skipped=skipped, lines=[], needs_vision=False, images=[]), heading
+
+
+def _clean_line(text: str) -> str:
+    # a NUL byte cannot be stored in PostgreSQL text, and a lone surrogate cannot be encoded as UTF-8
+    return clean_text(text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8"))
+
+
+def _text_lines(page) -> list[str]:
+    try:
+        raw = page.extract_text() or ""
+    except _PDF_READ_ERRORS:
+        log.warning("a PDF page text layer could not be read", exc_info=True)
+        return []
+    return [line for line in (_clean_line(part) for part in raw.splitlines()) if line]
+
+
+def _jpeg_images(page) -> list[tuple[bytes, str]]:
+    """The JPEG images of a page (the DCTDecode image XObjects, in page order), at most ``MAX_PAGE_IMAGES``."""
+    try:
+        resources = page.get("/Resources")
+        xobjects = resources.get_object().get("/XObject") if resources is not None else None
+        found: list[tuple[bytes, str]] = []
+        for key in (xobjects.get_object() if xobjects is not None else {}):
+            obj = xobjects[key].get_object()
+            if obj.get("/Subtype") != "/Image":
+                continue
+            filters = obj.get("/Filter")
+            names = [f.get_object() if hasattr(f, "get_object") else f for f in
+                     (filters if isinstance(filters, list) else [filters])]
+            if not names or names[-1] != "/DCTDecode":
+                continue
+            data = obj.get_data()
+            if data.startswith(_JPEG_SIGNATURE):
+                found.append((bytes(data), "image/jpeg"))
+            if len(found) >= MAX_PAGE_IMAGES:
+                break
+        return found
+    except _PDF_READ_ERRORS:
+        log.warning("the images of a PDF page could not be read", exc_info=True)
+        return []
+
+
+def _page(number: int, pdf_page) -> PageBlocks:
+    """A page with a JPEG image and a short text layer goes to vision together with that text (a scan with a
+    printed footer has a text layer, and its questions are in the image). A short text layer and no JPEG
+    image leaves nothing to read."""
+    sheet = f"Page {number}"
+    lines = _text_lines(pdf_page)
+    chars = len(_NON_SPACE.findall("".join(lines)))
+    images = _jpeg_images(pdf_page) if chars < VISION_WITH_IMAGE_BELOW_CHARS else []
+    if images:
+        return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, needs_vision=True, images=images, lines=lines)
+    if chars < VISION_BELOW_CHARS:
+        return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number,
+                          skipped=[skipped_entry(1, " ".join(lines) or sheet, PAGE_IMAGE_NOT_SUPPORTED)])
+    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=lines)
+
+
+def load_pdf_pages(data: bytes) -> list[PageBlocks]:
+    """Read a PDF into one ``PageBlocks`` per page.
+
+    Raises ``UnsafeWorkbook`` for a file that is not a PDF, an encrypted or unreadable PDF, and a PDF with more than
+    ``MAX_PDF_PAGES`` pages (a page cut off silently would lose questions)."""
+    check_pdf_header(data)
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            raise UnsafeWorkbook("PDF is encrypted")
+        pages = list(reader.pages)
+    except UnsafeWorkbook:
+        raise
+    except _PDF_READ_ERRORS as exc:
+        raise UnsafeWorkbook("not a readable PDF document") from exc
+    if len(pages) > MAX_PDF_PAGES:
+        raise UnsafeWorkbook(f"PDF has more than {MAX_PDF_PAGES} pages")
+    return [_page(number, pdf_page) for number, pdf_page in enumerate(pages, 1)]
+
+
+def load_image(data: bytes) -> list[PageBlocks]:
+    """A PNG or JPEG screenshot is one page, ``Page 1``, that needs vision. Raises ``UnsafeWorkbook`` for other bytes."""
+    mime = check_image_signature(data)
+    return [PageBlocks(sheet="Page 1", kind=KIND_PAGE, page=1, needs_vision=True, images=[(bytes(data), mime)])]
