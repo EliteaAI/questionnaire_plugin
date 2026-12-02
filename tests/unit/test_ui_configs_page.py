@@ -218,6 +218,13 @@ def test_compare_rows_show_names_added_removed_and_a_pure_reorder(configs):
     assert configs["compare"][6]["added"] == configs["compare"][6]["removed"] == []
 
 
+def test_compare_rows_show_a_context_saved_at_another_version_as_updated(configs):
+    row = configs["compare"][7]
+    assert row["updated"] == ["Law"] and row["added"] == row["removed"] == []
+    assert row["reordered"] is False
+    assert configs["compare"][6]["updated"] == []
+
+
 def test_compare_with_no_changes_or_no_data_gives_no_rows(configs):
     assert configs["compareNone"] == [[], []]
 

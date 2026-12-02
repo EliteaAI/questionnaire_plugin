@@ -53,6 +53,7 @@ const changes = [
   { field: 'group_contexts', old: [], new: [{ group: 'Legal', context_version_ids: [12, 99] }], added: [{ group: 'Legal', context_version_ids: [12, 99] }], removed: [] },
   { field: 'answer_settings', old: {}, new: { max_references: 5, show_suggestions: false } },
   { field: 'sources', old: [1, 2], new: [2, 1], added: [], removed: [] },
+  { field: 'overall_context_version_ids', old: [11], new: [12], added: [], removed: [], updated: [{ context_id: 1, old: 11, new: 12 }] },
 ]
 
 function configsAnswers() {

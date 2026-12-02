@@ -230,11 +230,14 @@ export function compareRows(changes, names) {
   return (changes || []).map(change => {
     const label = LABELS[change.field] || change.field
     if (Array.isArray(change.added) && Array.isArray(change.removed)) {
+      // `updated` is the same context saved at another version: shown by its newer entry. An older answer has none.
+      const updated = (change.updated || []).map(entry => itemText(change.field, entry?.new, names))
       return {
         field: change.field, label, kind: 'list',
         added: change.added.map(item => itemText(change.field, item, names)),
         removed: change.removed.map(item => itemText(change.field, item, names)),
-        reordered: change.added.length === 0 && change.removed.length === 0,
+        updated,
+        reordered: change.added.length === 0 && change.removed.length === 0 && updated.length === 0,
       }
     }
     const show = value => (change.field === 'answer_settings' ? settingsText(value) : (value || NO_VALUE))

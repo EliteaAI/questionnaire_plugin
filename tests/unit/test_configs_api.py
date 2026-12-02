@@ -397,7 +397,7 @@ def test_compare_of_pure_values():
            "answer_settings": {"max_references": 3}}
     assert compare_versions(old, dict(old)) == []
     reordered = compare_versions(old, {**old, "sources": [2, 1]})
-    assert reordered == [{"field": "sources", "old": [1, 2], "new": [2, 1], "added": [], "removed": []}]
+    assert reordered == [{"field": "sources", "old": [1, 2], "new": [2, 1], "added": [], "removed": [], "updated": []}]
     changed = compare_versions(old, {**old, "guidance": "g", "answer_settings": {"max_references": 4},
                                      "group_contexts": [{"group": "b", "context_version_ids": [2]}]})
     assert [ch["field"] for ch in changed] == ["guidance", "group_contexts", "answer_settings"]
@@ -479,14 +479,115 @@ def test_config_labels_name_the_config_and_version_of_each_run(env):
         version_one = s.execute(select(ConfigVersion.id).where(ConfigVersion.config_id == config_id, ConfigVersion.version == 1)).scalar_one()
         s.get(Config, gone).is_deleted = True
         runs = [Run(project_id=P1, name="pinned", config_id=config_id, config_version_id=version_one),
-                Run(project_id=P1, name="draft", config_id=config_id), Run(project_id=P1, name="none"),
-                Run(project_id=P1, name="deleted", config_id=gone)]
+                Run(project_id=P1, name="draft", config_id=config_id, status="draft"), Run(project_id=P1, name="none"),
+                Run(project_id=P1, name="deleted", config_id=gone),
+                Run(project_id=P1, name="started with no pin", config_id=config_id, status="queued")]
         s.add_all(runs)
         s.commit()
-        pinned, draft, none, deleted = runs
+        pinned, draft, none, deleted, unpinned = runs
         labels = config_labels(s, P1, runs)
         assert config_labels(s, P1, [none]) == {} and config_labels(s, P1, []) == {}
         assert config_labels(s, P2, runs) == {}
     assert labels[pinned.id] == {"config_name": "Bank", "config_version": 1}
     assert labels[draft.id] == {"config_name": "Bank", "config_version": 2}
     assert labels[deleted.id]["config_name"] == "Gone" and none.id not in labels
+    # a started run that pinned nothing never shows a version that a later save made
+    assert labels[unpinned.id] == {"config_name": "Bank", "config_version": None}
+
+
+@pytest.mark.parametrize("big", [2**31, 2**63, 10**30])
+def test_a_source_id_above_the_id_bound_is_refused_with_400_on_create_and_save(env, big):
+    c, _, sf = env
+    created = c.post("/backend/configs", json=full_body(sources=[big]), headers=hdr(EDITOR))
+    assert created.status_code == 400, created.get_json()
+    assert created.get_json()["error"].startswith("sources must be a list")
+    config_id = make(c)["id"]
+    saved = save(c, config_id, 1, sources=[big])
+    assert saved.status_code == 400 and saved.get_json()["error"].startswith("sources must be a list")
+    with sf() as s:
+        assert s.query(Config).count() == 1 and s.query(ConfigVersion).count() == 1
+
+
+def test_the_largest_source_id_passes_the_bound_and_then_is_unknown(env):
+    c, _, _ = env
+    response = c.post("/backend/configs", json=full_body(sources=[2**31 - 1]), headers=hdr(EDITOR))
+    assert response.status_code == 400 and response.get_json()["error"] == "sources: one of the sources does not exist"
+
+
+@pytest.mark.parametrize("query", ["from=1&to=2147483648", "from=2147483648&to=1", "from=1&to=9999999999"])
+def test_compare_refuses_a_version_number_above_the_id_bound(env, query):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    response = c.get(f"/backend/configs/{config_id}/compare?{query}", headers=hdr(VIEWER))
+    assert response.status_code == 400, response.get_json()
+
+
+@pytest.mark.parametrize("number,status", [(2**31, 400), (10**30, 400), (2**31 - 1, 404), (1, 200)])
+def test_a_version_read_refuses_a_number_above_the_id_bound(env, number, status):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    response = c.get(f"/backend/configs/{config_id}/versions/{number}", headers=hdr(VIEWER))
+    assert response.status_code == status, response.get_json()
+
+
+@pytest.mark.parametrize("field", ["name", "description"])
+def test_a_nul_byte_in_a_name_or_description_is_refused_on_create_and_rename(env, field):
+    c, _, sf = env
+    created = c.post("/backend/configs", json=full_body(**{field: "a\x00b"}), headers=hdr(EDITOR))
+    assert created.status_code == 400 and created.get_json()["error"].startswith(field), created.get_json()
+    config = make(c)
+    renamed = rename(c, config["id"], **{field: "a\x00b"})
+    assert renamed.status_code == 400 and renamed.get_json()["error"].startswith(field), renamed.get_json()
+    with sf() as s:
+        row = s.get(Config, config["id"])
+        assert (row.name, row.description) == ("Bank", "For banks") and s.query(Config).count() == 1
+
+
+def test_compare_shows_an_edited_context_as_updated_not_added_and_removed(env):
+    c, _, sf = env
+    context = test_contexts_api.new_context(c)
+    other = test_contexts_api.new_context(c, name="Terms", text="Terms text")
+    group = [{"group": "Vendor", "context_ids": [other["id"]]}]
+    config_id = make(c, overall_context_ids=[context["id"]], group_contexts=group)["id"]
+    first = test_contexts_api.version_id_of(sf, context["id"])
+    c.put(f"/backend/contexts/{context['id']}", json={"text": "changed"}, headers=hdr(EDITOR))
+    c.put(f"/backend/contexts/{other['id']}", json={"text": "changed too"}, headers=hdr(EDITOR))
+    assert save(c, config_id, 1, overall_context_ids=[context["id"]], group_contexts=group).status_code == 200
+    second = test_contexts_api.version_id_of(sf, context["id"])
+    body = c.get(f"/backend/configs/{config_id}/compare?from=1&to=2", headers=hdr(VIEWER)).get_json()
+    overall, groups = body["changes"]
+    assert overall["field"] == "overall_context_version_ids" and groups["field"] == "group_contexts"
+    assert (overall["added"], overall["removed"]) == ([], [])
+    assert overall["updated"] == [{"context_id": context["id"], "old": first, "new": second}]
+    assert (groups["added"], groups["removed"]) == ([], [])
+    assert [(u["old"]["group"], u["new"]["group"]) for u in groups["updated"]] == [("Vendor", "Vendor")]
+
+
+def test_compare_still_lists_a_swapped_context_as_added_and_removed(env):
+    c, _, sf = env
+    first, second = test_contexts_api.new_context(c), test_contexts_api.new_context(c, name="Terms", text="Terms text")
+    config_id = make(c, overall_context_ids=[first["id"]])["id"]
+    assert save(c, config_id, 1, overall_context_ids=[second["id"]]).status_code == 200
+    change = c.get(f"/backend/configs/{config_id}/compare?from=1&to=2", headers=hdr(VIEWER)).get_json()["changes"][0]
+    assert change["added"] == [test_contexts_api.version_id_of(sf, second["id"])]
+    assert change["removed"] == [test_contexts_api.version_id_of(sf, first["id"])] and change["updated"] == []
+
+
+def test_compare_of_context_fields_matches_entries_by_context_id():
+    from plugins.questionnaire_plugin.core.configs.compare import compare_versions, context_version_ids
+    old = {"overall_context_version_ids": [10, 20], "group_contexts": [{"group": "g", "context_version_ids": [30]},
+                                                                      {"group": "h", "context_version_ids": [40]}]}
+    new = {"overall_context_version_ids": [11, 21, 50], "group_contexts": [{"group": "g", "context_version_ids": [31]},
+                                                                           {"group": "h", "context_version_ids": [41, 60]}]}
+    assert context_version_ids(old, new) == [10, 20, 30, 40, 11, 21, 50, 31, 41, 60]
+    assert context_version_ids({}, {"group_contexts": [{"group": "g"}]}) == []
+    # 21 has no known context (a deleted version row): it stands for itself, so 20 and 21 are removed and added
+    context_of = {10: 1, 11: 1, 20: 2, 30: 3, 31: 3, 40: 4, 41: 4, 50: 5}
+    overall, groups = compare_versions(old, new, context_of)
+    assert overall["added"] == [21, 50] and overall["removed"] == [20]
+    assert overall["updated"] == [{"old": 10, "new": 11, "context_id": 1}]
+    assert [g["group"] for g in groups["added"]] == ["h"] and [g["group"] for g in groups["removed"]] == ["h"]
+    assert groups["updated"] == [{"old": {"group": "g", "context_version_ids": [30]}, "new": {"group": "g", "context_version_ids": [31]}}]
+    # with no map nothing is matched by context, so the answer is the old added and removed
+    plain = compare_versions(old, new)[0]
+    assert plain["added"] == [11, 21, 50] and plain["removed"] == [10, 20] and plain["updated"] == []

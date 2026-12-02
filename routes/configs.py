@@ -8,7 +8,8 @@ PUT  /backend/configs/<id>                         the whole field set and base_
                                                    description: a rename, no version
 GET  /backend/configs/<id>/versions                list the versions, newest first
 GET  /backend/configs/<id>/versions/<n>            one version
-GET  /backend/configs/<id>/compare?from=<n>&to=<n> the fields that differ between two versions
+GET  /backend/configs/<id>/compare?from=<n>&to=<n> the fields that differ between two versions; a context saved at
+                                                   another version is "updated", not added and removed
 POST /backend/configs/<id>/copy                    copy as a new config
 
 A version is never edited, so there is no write route on ``/versions``. The contexts of a config
@@ -19,7 +20,7 @@ members read, editors write.
 import flask
 from pylon.core.tools import log, web
 
-from ..core.configs.compare import compare_versions
+from ..core.configs.compare import compare_versions, context_version_ids
 from ..core.configs.service import (
     config_detail,
     copy_config,
@@ -33,9 +34,9 @@ from ..core.configs.service import (
     version_contexts,
     version_to_dict,
 )
-from ..core.contexts.service import ContextError, VersionConflict, get_live_config
+from ..core.contexts.service import ContextError, VersionConflict, context_entries, get_live_config
 from ..core.runs.serialize import clamp_page
-from ..web.auth import current_actor
+from ..web.auth import MAX_ID, current_actor
 from .api import _error, _json_body
 from .contexts import CONFLICT_MESSAGE
 
@@ -43,7 +44,7 @@ MAX_VERSION_ARG_CHARS = 10
 
 
 def _version_arg(name: str) -> int | None:
-    """A version number of the query string, or ``None`` when it is missing or not a number from 1 up."""
+    """A version number of the query string, or ``None`` when it is missing or not a number from 1 to ``MAX_ID``."""
     raw = flask.request.args.get(name, "")
     if not 0 < len(raw) <= MAX_VERSION_ARG_CHARS:
         return None
@@ -51,7 +52,7 @@ def _version_arg(name: str) -> int | None:
         value = int(raw)
     except ValueError:
         return None
-    return value if value >= 1 else None
+    return value if 1 <= value <= MAX_ID else None
 
 
 class Route:
@@ -139,6 +140,8 @@ class Route:
     @web.route("/backend/configs/<int:config_id>/versions/<int:number>", methods=["GET"])
     def api_config_version(self, config_id, number):
         actor = current_actor()
+        if number > MAX_ID:
+            return _error(400, f"version is a number up to {MAX_ID}")
         with self.session_factory() as session:
             config = get_live_config(session, actor.project_id, config_id)
             version = get_version(session, actor.project_id, config, number) if config is not None else None
@@ -158,7 +161,10 @@ class Route:
             new = get_version(session, actor.project_id, config, after) if config is not None else None
             if old is None or new is None:
                 return _error(404, "not found")
-            changes = compare_versions(version_to_dict(old), version_to_dict(new))
+            old_body, new_body = version_to_dict(old), version_to_dict(new)
+            entries = context_entries(session, actor.project_id, context_version_ids(old_body, new_body))
+            context_of = {e["version_id"]: e["context_id"] for e in entries if e["context_id"] is not None}
+            changes = compare_versions(old_body, new_body, context_of)
         return {"config_id": config_id, "from": before, "to": after, "changes": changes}
 
     @web.route("/backend/configs/<int:config_id>/copy", methods=["POST"])

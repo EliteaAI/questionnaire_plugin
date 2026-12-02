@@ -80,6 +80,7 @@ function CompareRow({ row }) {
           {row.reordered && <Typography color="text.secondary">Same items in another order.</Typography>}
           {row.added.map((text, position) => <Typography key={`a-${position}:${text}`}>Added: {text}</Typography>)}
           {row.removed.map((text, position) => <Typography key={`r-${position}:${text}`} color="text.secondary">Removed: {text}</Typography>)}
+          {row.updated.map((text, position) => <Typography key={`u-${position}:${text}`}>Updated: {text}</Typography>)}
         </>
       )}
     </Box>

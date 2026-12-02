@@ -31,8 +31,10 @@ from ..contexts.service import (
 from ..db.base import utcnow
 from ..db.models import Config, ConfigVersion, Run, Source
 from ..db.scoped import new_scoped, scoped_select
+from ..runs import lifecycle
 from ..runs.serialize import MAX_SOURCES_PER_RUN
 from ..runs.settings_store import effective_settings
+from ..sources.service import MAX_ID
 
 MAX_EXCLUSIONS = 200
 MAX_EXCLUSION_CHARS = 2000
@@ -59,9 +61,10 @@ def _text(value: Any, field: str, limit: int) -> str | None:
 
 
 def _int_list(value: Any, field: str, limit: int) -> list[int]:
+    """Ids of at most ``MAX_ID``: a larger number does not fit the database column and would end as a server error."""
     if (not isinstance(value, list) or len(value) > limit
-            or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in value)):
-        raise ConfigError(f"{field} must be a list of at most {limit} positive numbers")
+            or any(isinstance(i, bool) or not isinstance(i, int) or not 0 < i <= MAX_ID for i in value)):
+        raise ConfigError(f"{field} must be a list of at most {limit} positive numbers up to {MAX_ID}")
     return list(dict.fromkeys(value))
 
 
@@ -105,6 +108,9 @@ def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
     unknown = sorted(str(key)[:50] for key in set(payload) - allowed)
     if unknown:
         raise ConfigError(f"unknown field in the body: {', '.join(unknown[:10])}")
+    for field in ("name", "description"):
+        if isinstance(payload.get(field), str) and "\x00" in payload[field]:    # PostgreSQL refuses a NUL byte in text
+            raise ConfigError(f"{field} must not contain a NUL byte")
     out: dict[str, Any] = {}
     if create:
         out.update(name=clean_name(payload.get("name")), description=clean_description(payload.get("description")),
@@ -274,8 +280,10 @@ def list_versions(session: Session, project_id: int, config: Config, limit: int,
 def config_labels(session: Session, project_id: int, runs: list[Run]) -> dict[int, dict[str, Any]]:
     """``{run.id: {"config_name", "config_version"}}`` for the runs that have a config, in at most two queries.
 
-    A run that started shows the version it pinned; a draft shows the latest version number (``None`` when the
-    config has no version). A deleted config keeps its name, because the run is history. A run with no config has no entry.
+    A run that started shows the version it pinned, or ``None`` when it pinned none (the config had no version
+    then): a later save never gives it a version it did not use. A draft shows the latest version number
+    (``None`` when the config has no version). A deleted config keeps its name, because the run is history.
+    A run with no config has no entry.
     """
     config_ids = sorted({r.config_id for r in runs if r.config_id})
     if not config_ids:
@@ -288,6 +296,9 @@ def config_labels(session: Session, project_id: int, runs: list[Run]) -> dict[in
     for run in runs:
         config = configs.get(run.config_id)
         if config is not None:
-            version = pinned.get(run.config_version_id) if run.config_version_id else (config.current_version or None)
+            if run.config_version_id:
+                version = pinned.get(run.config_version_id)
+            else:
+                version = (config.current_version or None) if run.status == lifecycle.DRAFT else None
             labels[run.id] = {"config_name": config.name, "config_version": version}
     return labels
