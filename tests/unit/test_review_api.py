@@ -5,7 +5,12 @@ import time
 
 import pytest
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import Run, RunEvent, RunQuestion, Source
+from plugins.questionnaire_plugin.core.db.models import (
+    Run,
+    RunEvent,
+    RunQuestion,
+    Source,
+)
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle

@@ -1424,15 +1424,15 @@ out({{ before, posted: {LANGUAGE_POSTS}.map(c => [c.path, c.body]),
 
 
 def test_the_language_in_review_is_one_picker_that_reads_the_summary_and_the_rows_again_after_the_write(bundle):
-    seen = bundle(f"""
+    seen = bundle("""
 await open()
 const pickers = () => all('TextField').filter(n => n.props.id === 'run-language').length
 const summaries = () => calls.filter(c => c.path === '/runs/7/review').length
 const rowReads = () => lists().length
-const before = {{ pickers: pickers(), summaries: summaries(), rowReads: rowReads() }}
+const before = { pickers: pickers(), summaries: summaries(), rowReads: rowReads() }
 world.revision = 5
 await change(field('run-language'), 'fr')
-out({{ before, pickers: pickers(), summaries: summaries(), rowReads: rowReads() }})
+out({ before, pickers: pickers(), summaries: summaries(), rowReads: rowReads() })
 """)
     assert seen["before"]["pickers"] == 1 and seen["pickers"] == 1
     assert seen["summaries"] == seen["before"]["summaries"] + 1 and seen["rowReads"] == seen["before"]["rowReads"] + 1
@@ -1469,11 +1469,11 @@ out({{ refused, paths: {LANGUAGE_POSTS}.map(c => c.path), picker: field('run-lan
 
 
 def test_a_language_refused_for_another_editors_lock_names_the_holder_and_keeps_the_label(bundle):
-    seen = bundle(f"""
+    seen = bundle("""
 await open()
 world.refuse['POST /runs/7/language'] = held
 await change(field('run-language'), 'fr')
-out({{ text: textOf(), picker: field('run-language').props.value }})
+out({ text: textOf(), picker: field('run-language').props.value })
 """)
     assert "another editor is reviewing the questions" in seen["text"] and seen["picker"] == "hu"
 
