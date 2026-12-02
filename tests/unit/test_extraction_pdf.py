@@ -133,6 +133,22 @@ def test_a_line_after_a_sentence_end_or_a_number_starts_a_new_line():
                           "3. Are the logs kept for a year; or longer;", "Yes or no"]
 
 
+def test_two_long_unnumbered_questions_without_a_final_dot_stay_two_lines():
+    first = "Describe the backup process for every production system in the data centre"
+    second = "Explain the restore process for every production system in the cloud region"
+    assert _text_page(first, second).lines == [first, second]
+
+
+def test_a_long_line_joins_the_next_line_when_it_starts_in_lower_case():
+    first = "Describe the backup process for every production system in the data centre"
+    assert _text_page(first, "and the cloud region").lines == [first + " and the cloud region"]
+
+
+def test_a_short_line_joins_the_next_line_even_when_it_starts_in_upper_case():
+    assert _text_page("1. Backup policy", "Describe the backup policy of the whole organisation").lines == [
+        "1. Backup policy Describe the backup policy of the whole organisation"]
+
+
 def test_a_heading_is_not_joined_with_the_unnumbered_line_below_it():
     page = _text_page("Access control", "Who approves access rights to the data centre?")
     assert page.lines == ["Access control", "Who approves access rights to the data centre?"]
