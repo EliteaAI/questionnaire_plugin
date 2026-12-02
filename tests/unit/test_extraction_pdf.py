@@ -15,7 +15,13 @@ from plugins.questionnaire_plugin.core.extraction.pdf import (
 from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
 from plugins.questionnaire_plugin.tests.fakes import jpeg_bytes, pdf_bytes, png_bytes
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+)
 
 LONG = "Is the information security policy approved by management and reviewed every year?"
 
