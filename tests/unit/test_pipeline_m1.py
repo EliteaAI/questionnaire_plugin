@@ -4,11 +4,16 @@ sync → extract → answer (R0) → export, plus pause and resume behaviour."""
 import pytest
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
-from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync
+from plugins.questionnaire_plugin.core.db.base import utcnow
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync,
+)
+from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage
 from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, stage_set_by_name,
 )
 from plugins.questionnaire_plugin.core.platform import llm as llm_module
+from plugins.questionnaire_plugin.core.platform.client import SearchHit
 from plugins.questionnaire_plugin.core.platform.errors import (
     BudgetExceeded, CredentialExpired, PlatformError, PlatformUnavailable,
 )
@@ -910,3 +915,65 @@ def test_a_screenshot_next_to_a_text_pdf_is_not_lost_when_the_pdf_has_no_text_la
         (PDF_NAME, "1.", "Is there a policy?"), (PDF_NAME, "2.", "Who approves it?"),
         ("autotest_shot.png", "3.", "Is it reviewed every year?")]
     assert len(_vision_calls(srv)) == 2
+
+
+# ----------------------------------------------------------- a hit of a removed item is never cited
+
+class _Index:
+    """A platform whose index still answers with the chunks of every item it ever held."""
+
+    def __init__(self, hits):
+        self.hits = hits
+
+    def search_index(self, project_id, **kwargs):
+        return list(self.hits)
+
+
+def _item(source_id, key, name, removed=False):
+    return CatalogItem(project_id=P, source_id=source_id, item_key=key, kind="file", name=name,
+                       removed_at=utcnow() if removed else None)
+
+
+def _hit(**meta):
+    return SearchHit(page_content="text", metadata=meta, score=0.9)
+
+
+def _search(session_factory, hits, items, source_ids=(1,)):
+    with session_factory() as s:
+        for source_id in source_ids:
+            s.add(Source(id=source_id, project_id=P, name=f"S{source_id}", type="uploaded_files", scope={}))
+        s.flush()
+        s.add_all(items)
+        s.commit()
+        gone = AnsweringStage._gone_values(s, P, list(source_ids))
+    toolkits = [(f"S{source_id}", {}, "idx", str(source_id)) for source_id in source_ids]
+    return AnsweringStage._searcher(_Index(hits), P, toolkits, {}, gone)("query")
+
+
+@pytest.mark.parametrize("meta", [{"name": "Old.docx"}, {"id": "11"}, {"issue_key": "OPS-1"}],
+                         ids=["name", "id", "issue_key"])
+def test_a_hit_that_names_a_removed_item_is_dropped(session_factory, meta):
+    items = [_item(1, "/a/Old.docx", "Old.docx", removed=True), _item(1, "11", "Page 11", removed=True),
+             _item(1, "OPS-1", "OPS-1 Title", removed=True), _item(1, "/a/New.docx", "New.docx")]
+    hits = _search(session_factory, [_hit(**meta), _hit(name="New.docx")], items)
+    assert [hit.metadata for hit, _, _ in hits] == [{"name": "New.docx"}]
+
+
+def test_a_hit_is_kept_when_a_live_item_has_the_same_name(session_factory):
+    items = [_item(1, "/old/Policy.docx", "Policy.docx", removed=True), _item(1, "/new/Policy.docx", "Policy.docx")]
+    assert len(_search(session_factory, [_hit(name="Policy.docx")], items)) == 1
+
+
+def test_a_removed_item_of_one_source_does_not_hide_the_hit_of_another(session_factory):
+    items = [_item(1, "/a/Old.docx", "Old.docx", removed=True)]
+    hits = _search(session_factory, [_hit(name="Old.docx")], items, source_ids=(1, 2))
+    assert [source_id for _, _, source_id in hits] == ["2"]
+
+
+@pytest.mark.parametrize("meta", [{}, {"name": None}, {"name": ["Old.docx"]}], ids=["empty", "none", "list"])
+def test_a_hit_without_a_usable_name_is_kept(session_factory, meta):
+    assert len(_search(session_factory, [_hit(**meta)], [_item(1, "/a/Old.docx", "Old.docx", removed=True)])) == 1
+
+
+def test_no_removed_item_leaves_the_hits_alone(session_factory):
+    assert len(_search(session_factory, [_hit(name="A.docx")], [_item(1, "/a/A.docx", "A.docx")])) == 1
