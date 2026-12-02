@@ -405,6 +405,20 @@ def test_compare_of_pure_values():
     assert compare_versions({"guidance": ""}, {"guidance": None}) == []
 
 
+def test_compare_counts_a_repeated_item_so_a_dropped_copy_is_not_a_reorder():
+    from plugins.questionnaire_plugin.core.configs.compare import compare_versions
+    same = {"kind": "text", "text": "skip HR"}
+    other = {"kind": "text", "text": "skip IT"}
+    dropped = compare_versions({"exclusions": [same, same]}, {"exclusions": [same]})
+    assert [(ch["added"], ch["removed"]) for ch in dropped] == [([], [same])]
+    gained = compare_versions({"sources": [1]}, {"sources": [1, 1]})
+    assert [(ch["added"], ch["removed"]) for ch in gained] == [([1], [])]
+    mixed = compare_versions({"exclusions": [same, same, other]}, {"exclusions": [other, same]})
+    assert [(ch["added"], ch["removed"]) for ch in mixed] == [([], [same])]
+    reordered = compare_versions({"exclusions": [same, same, other]}, {"exclusions": [other, same, same]})
+    assert [(ch["added"], ch["removed"]) for ch in reordered] == [([], [])]
+
+
 def test_copy_makes_a_new_config_and_keeps_the_original(env):
     c, _, _ = env
     original = make(c)

@@ -130,6 +130,21 @@ function Compare({ id, versions, names, current }) {
   )
 }
 
+// The server caps a page at 200 rows, newest first. The version links and both compare menus need every version, so read page by page.
+async function allVersions(id, signal) {
+  const items = []
+  let total = 0
+  do {
+    const page = await apiGet(`/configs/${id}/versions?${LIST_LIMIT}&offset=${items.length}`, { signal })
+    const rows = page.items || []
+    items.push(...rows)
+    total = page.total ?? items.length
+    // An empty page ends the loop even when `total` is larger, so a count that moved cannot repeat the request forever.
+    if (rows.length === 0) break
+  } while (items.length < total)
+  return items
+}
+
 export default function ConfigVersionPage({ id, version }) {
   const [state, setState] = useState({ status: 'loading', config: null, versions: [], shown: null, sourceNames: {}, error: null })
 
@@ -139,12 +154,12 @@ export default function ConfigVersionPage({ id, version }) {
     setState(prev => ({ ...prev, status: 'loading' }))
     Promise.all([
       apiGet(`/configs/${id}`, { signal }),
-      apiGet(`/configs/${id}/versions?${LIST_LIMIT}`, { signal }),
+      allVersions(id, signal),
       apiGet(`/configs/${id}/versions/${version}`, { signal }),
       apiGet(`/sources?${LIST_LIMIT}`, { signal }),
     ])
       .then(([config, versions, shown, sources]) => setState({
-        status: 'ready', config, versions: versions.items || [], shown,
+        status: 'ready', config, versions, shown,
         sourceNames: Object.fromEntries((sources.items || []).map(source => [source.id, source.name])), error: null,
       }))
       .catch(error => {

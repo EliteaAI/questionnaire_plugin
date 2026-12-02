@@ -55,15 +55,28 @@ def _split_context_field(field: str, before: list[Any], after: list[Any], contex
     return added, removed, updated
 
 
+def _split_list_field(before: list[Any], after: list[Any]) -> tuple[list[Any], list[Any]]:
+    """Added and removed items, counting each copy: ``[A, A]`` to ``[A]`` removes one ``A``. Items are dicts, so they
+    are matched by equality and not by a set."""
+    unmatched = list(before)
+    added = []
+    for item in after:
+        if item in unmatched:
+            unmatched.remove(item)
+        else:
+            added.append(item)
+    return added, unmatched
+
+
 def compare_versions(old: dict[str, Any], new: dict[str, Any], context_of: dict[int, int] | None = None) -> list[dict[str, Any]]:
     """Each field whose value differs, with the old and the new value; a list field also lists what was added,
     removed and updated.
 
     ``context_of`` maps a context version id to its context id. With it, the context fields match entries by context:
     a context saved at another version (or a group whose contexts changed version) is ``updated`` with its old and new
-    entry, not added and removed. Other list items are compared by equality, because the entries of ``exclusions`` are
-    dicts; they are never updated. A list with the same items in another order differs, with nothing added, removed
-    or updated.
+    entry, not added and removed. Other list items are compared by equality and counted by copy, because the entries
+    of ``exclusions`` are dicts and may repeat; they are never updated. A list with the same items in another order
+    differs, with nothing added, removed or updated.
     """
     changes: list[dict[str, Any]] = []
     for field in FIELDS:
@@ -74,8 +87,7 @@ def compare_versions(old: dict[str, Any], new: dict[str, Any], context_of: dict[
         if field in CONTEXT_FIELDS:
             change["added"], change["removed"], change["updated"] = _split_context_field(field, before, after, context_of or {})
         elif field in LIST_FIELDS:
-            change["added"] = [item for item in after if item not in before]
-            change["removed"] = [item for item in before if item not in after]
+            change["added"], change["removed"] = _split_list_field(before, after)
             change["updated"] = []
         changes.append(change)
     return changes

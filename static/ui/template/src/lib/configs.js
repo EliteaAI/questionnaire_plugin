@@ -179,6 +179,13 @@ export function formProblems(form) {
   const names = (form.groups || []).map(item => (item.group || '').trim()).filter(Boolean)
   if (names.length > MAX_GROUPS) problems.push(`Use at most ${MAX_GROUPS} groups.`)
   if (new Set(names).size !== names.length) problems.push('Each group name appears once.')
+  // versionFields drops a group with no name, so a nameless group that holds contexts must be refused, not saved without them.
+  const groups = form.groups || []
+  for (let position = 0; position < groups.length; position += 1) {
+    if (!(groups[position].group || '').trim() && (groups[position].contextIds || []).length > 0) {
+      problems.push(`Group ${position + 1} has contexts but no name. Give the group a name or remove its contexts.`)
+    }
+  }
   if ((form.groups || []).some(item => (item.contextIds || []).length > MAX_CONTEXTS_PER_LEVEL)) {
     problems.push(`Pick at most ${MAX_CONTEXTS_PER_LEVEL} contexts for a group.`)
   }

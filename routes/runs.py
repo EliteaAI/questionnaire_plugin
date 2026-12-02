@@ -25,7 +25,7 @@ from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.extraction.questions import LANG_CODE_RE
 from ..core.configs.service import config_labels
-from ..core.pipeline.answering import config_answer_settings
+from ..core.pipeline.answering import CONFIG_SETTING_KEYS, config_answer_settings
 from ..core.pipeline.runtime import runs_bucket, settings_map
 from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
@@ -161,7 +161,7 @@ class Route:
             if len(sources) != len(run.source_ids):
                 return _error(400, "one of the sources no longer exists")
             if config_version is not None:
-                # A clone has no snapshot of these keys, so it takes them from the version it keeps.
+                # A value the version holds wins; a clone keeps the value its original froze for a key the version lacks.
                 run.settings_snapshot = {**(run.settings_snapshot or {}), **config_answer_settings(config_version.answer_settings)}
             _capture_credential(self, actor, run)
             if after_review:
@@ -182,8 +182,8 @@ class Route:
 
     @web.route("/backend/runs/<int:run_id>/clone", methods=["POST"])
     def api_run_clone(self, run_id):
-        """A new draft run with the files, sources, extra context, config version and model settings of a settled
-        run: ``{"review_questions"?: bool}``, no body allowed. The original is only read. The new run points to the
+        """A new draft run with the files, sources, extra context, config version, model settings and answer settings
+        of a settled run: ``{"review_questions"?: bool}``, no body allowed. The original is only read. The new run points to the
         stored input objects of the original, so no platform call runs here."""
         actor = current_actor()
         payload = _json_body() if flask.request.content_length else {}
@@ -207,7 +207,10 @@ class Route:
                 files=[dict(item) for item in original.files or []], source_ids=list(original.source_ids or []),
                 extra_context=original.extra_context, config_id=original.config_id,
                 config_version_id=original.config_version_id,
-                settings_snapshot={key: recorded[key] for key in lifecycle.CLONED_SETTING_KEYS if key in recorded},
+                # The two answer settings too: a version that holds none was answered with the live values of that
+                # time, and a later admin change must not move the clone.
+                settings_snapshot={key: recorded[key] for key in (*lifecycle.CLONED_SETTING_KEYS, *CONFIG_SETTING_KEYS)
+                                   if key in recorded},
                 progress={REVIEW_FLAG: True} if payload.get("review_questions") else {})
             session.add(clone)
             session.flush()

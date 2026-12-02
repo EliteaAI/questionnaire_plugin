@@ -182,6 +182,12 @@ def test_the_form_names_each_broken_limit_and_accepts_the_limit_itself(configs):
     assert problems["tooManyContexts"] == ["Pick at most 20 overall contexts."]
 
 
+def test_a_group_with_contexts_and_no_name_is_refused_with_its_position_and_an_empty_one_is_not(configs):
+    problems = configs["problems"]
+    assert problems["unnamedGroupWithContexts"] == ["Group 2 has contexts but no name. Give the group a name or remove its contexts."]
+    assert problems["unnamedEmptyGroup"] == []
+
+
 def test_a_max_references_value_that_is_not_a_whole_number_in_range_is_refused_not_changed(configs):
     problems = configs["problems"]
     message = ["Most references is a whole number from 1 to 10."]

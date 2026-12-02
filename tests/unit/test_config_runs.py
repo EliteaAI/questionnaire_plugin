@@ -198,6 +198,37 @@ def test_a_cloned_run_keeps_the_pin_and_takes_the_answer_settings_of_it(env):
         assert AnsweringStage._settings_of(run, LIVE) == {"run.max_references": 4, "run.show_suggestions": False}
 
 
+def test_a_clone_keeps_the_answer_settings_its_original_froze_when_the_version_holds_none(env):
+    c, fake, sf = env
+    config = make(c, answer_settings={})
+    rid = draft(c, config["id"]).get_json()["id"]
+    assert start(c, fake, rid).status_code == 202
+    frozen = {"run.max_references": 5, "run.show_suggestions": False}
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.settings_snapshot = {**(run.settings_snapshot or {}), **frozen}
+        run.status, run.worker_credential = lifecycle.FINISHED, None
+        s.commit()
+    clone = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR)).get_json()
+    assert {k: v for k, v in snapshot_of(sf, clone["id"]).items() if k in frozen} == frozen
+    assert c.post(f"/backend/runs/{clone['id']}/start", headers=hdr(EDITOR)).status_code == 202
+    with sf() as s:
+        assert AnsweringStage._settings_of(s.get(Run, clone["id"]), LIVE) == frozen
+
+
+def test_a_clone_of_a_run_that_froze_no_answer_settings_stays_empty(env):
+    c, fake, sf = env
+    config = make(c, answer_settings={})
+    rid = draft(c, config["id"]).get_json()["id"]
+    assert start(c, fake, rid).status_code == 202
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.status, run.worker_credential, run.settings_snapshot = lifecycle.FINISHED, None, {}
+        s.commit()
+    clone = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR)).get_json()
+    assert snapshot_of(sf, clone["id"]) == {}
+
+
 def test_a_run_starts_from_a_copied_config(env):
     c, fake, sf = env
     original = make(c)

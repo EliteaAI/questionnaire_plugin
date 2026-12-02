@@ -52,7 +52,7 @@ def test_config_exclusion_text_round_trips_through_the_editor(answers):
 
 
 def test_config_compare_marks_a_reorder_without_added_or_removed_items(answers):
-    reorder = answers["configs"]["compare"][-1]
+    reorder = answers["configs"]["compare"][6]
     assert (reorder["added"], reorder["removed"], reorder["reordered"]) == ([], [], True)
 
 
