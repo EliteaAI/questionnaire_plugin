@@ -101,15 +101,24 @@ def _text_lines(page) -> list[str]:
 
 
 def _jpeg_images(page) -> list[tuple[bytes, str]]:
-    """The JPEG images of a page (the image XObjects whose only filter is DCTDecode, in page order), at most
-    ``MAX_PAGE_IMAGES``. A stream with another filter before DCTDecode (Flate then DCT) is skipped: ``get_data``
-    would inflate it, and a small file can hold a stream that inflates to the 75 MB cap of pypdf."""
+    """The JPEG images a page draws (the image XObjects its content stream paints with ``Do``, whose only filter is
+    DCTDecode, in the order it draws them, each once), at most ``MAX_PAGE_IMAGES``. Pages often share one resources
+    dictionary that lists the images of every page, so the resources alone say nothing about what a page shows. An
+    image drawn inside a Form XObject is not followed. A stream with another filter before DCTDecode (Flate then DCT)
+    is skipped: ``get_data`` would inflate it, and a small file can hold a stream that inflates to the 75 MB cap of
+    pypdf."""
     try:
         resources = page.get("/Resources")
         xobjects = resources.get_object().get("/XObject") if resources is not None else None
+        table = xobjects.get_object() if xobjects is not None else {}
+        contents = page.get_contents()
+        drawn: list[str] = []
+        for operands, operator in (contents.operations if contents is not None else []):
+            if operator == b"Do" and operands and operands[0] in table and operands[0] not in drawn:
+                drawn.append(operands[0])
         found: list[tuple[bytes, str]] = []
-        for key in (xobjects.get_object() if xobjects is not None else {}):
-            obj = xobjects[key].get_object()
+        for key in drawn:
+            obj = table[key].get_object()
             if obj.get("/Subtype") != "/Image":
                 continue
             filters = obj.get("/Filter")

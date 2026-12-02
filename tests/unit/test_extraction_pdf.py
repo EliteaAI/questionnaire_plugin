@@ -14,8 +14,8 @@ from plugins.questionnaire_plugin.core.extraction.pdf import (
 )
 from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
 from plugins.questionnaire_plugin.tests.fakes import jpeg_bytes, pdf_bytes, png_bytes
-from pypdf import PdfReader
-from pypdf.generic import ArrayObject, NameObject
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 LONG = "Is the information security policy approved by management and reviewed every year?"
 
@@ -71,6 +71,45 @@ def test_a_page_with_exactly_four_images_keeps_them_all():
     jpegs = [jpeg_bytes((f"image {n}",)) for n in range(4)]
     page, = load_pdf_pages(pdf_bytes([{"jpeg": jpegs}]))
     assert [data for data, _ in page.images] == jpegs
+
+
+def _jpeg_xobject(writer, data):
+    stream = DecodedStreamObject()
+    stream.set_data(data)
+    stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                   NameObject("/Width"): NumberObject(10), NameObject("/Height"): NumberObject(10),
+                   NameObject("/ColorSpace"): NameObject("/DeviceGray"), NameObject("/BitsPerComponent"): NumberObject(8),
+                   NameObject("/Filter"): NameObject("/DCTDecode")})
+    return writer._add_object(stream)
+
+
+def _pages_sharing_one_resources_dictionary(jpegs, draws):
+    """One resources dictionary lists every image; page n draws the image names of ``draws[n]``, in that order."""
+    writer = PdfWriter()
+    table = DictionaryObject({NameObject(f"/Im{n}"): _jpeg_xobject(writer, data) for n, data in enumerate(jpegs)})
+    shared = writer._add_object(DictionaryObject({NameObject("/XObject"): table}))
+    for names in draws:
+        page = writer.add_blank_page(width=200, height=200)
+        content = DecodedStreamObject()
+        content.set_data(" ".join(f"q 100 0 0 100 0 0 cm /{name} Do Q" for name in names).encode())
+        page[NameObject("/Contents")] = writer._add_object(content)
+        page[NameObject("/Resources")] = shared
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_a_page_gets_only_the_images_it_draws_from_a_shared_resources_dictionary():
+    jpegs = [jpeg_bytes((f"image {n}",)) for n in range(3)]
+    pages = load_pdf_pages(_pages_sharing_one_resources_dictionary(jpegs, [["Im0"], ["Im1"], []]))
+    assert [[data for data, _ in p.images] for p in pages] == [[jpegs[0]], [jpegs[1]], []]
+    assert pages[2].skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED
+
+
+def test_a_page_takes_its_images_in_draw_order_and_each_image_once():
+    jpegs = [jpeg_bytes((f"image {n}",)) for n in range(2)]
+    page, = load_pdf_pages(_pages_sharing_one_resources_dictionary(jpegs, [["Im1", "Im0", "Im1"]]))
+    assert [data for data, _ in page.images] == [jpegs[1], jpegs[0]]
 
 
 def test_an_image_that_is_not_a_jpeg_stream_is_not_sent():
