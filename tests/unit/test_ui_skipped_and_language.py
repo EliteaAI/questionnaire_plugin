@@ -40,7 +40,9 @@ def test_language_picker_codes_equal_the_export_language_names():
     assert re.findall(r"'([a-z]{2,3})'", declared.group(1)) == export_language_codes()
 
 
-# The picker posts to the language route and shows to editors only: tests/unit/test_ui_review.py runs the page in node.
+# The picker posts to the language route and shows to editors only. The node tests of the picker are in
+# tests/unit/test_ui_review.py (test_the_language_after_review_is_one_picker_and_is_sent_without_a_revision for the
+# editor, test_a_viewer_gets_no_language_picker_in_review and test_a_viewer_gets_no_language_picker_after_review).
 
 
 def test_language_change_is_offered_only_once_questions_are_extracted():

@@ -4,7 +4,7 @@ and the changes before Confirm (``POST /backend/runs/<id>/start``).
 Reads answer in every status and carry the review ``revision``. Each write takes or renews the review lock in its
 own transaction and is refused with 409 when the questions are confirmed or another editor holds a live lock. A
 change must also send ``?revision=`` from its last read: a missing or malformed value answers 400, a value other
-than the current one answers 409 and keeps the renewal of the lock, and each accepted change adds 1. The domain rules live in
+than the current one answers 409, and each accepted change adds 1. The domain rules live in
 ``core/runs/review.py``."""
 
 import flask
@@ -30,8 +30,7 @@ RUN = "/backend/runs/<int:run_id>/review"
 
 
 def _write(module, run_id: int, action: str, change, status: int = 200, needs_revision: bool = True):
-    """Take or renew the lock, run ``change(session, project_id, run)`` and commit; a refusal rolls back all of it,
-    except that a stale revision (409) commits the lock renewal alone and changes nothing else.
+    """Take or renew the lock, run ``change(session, project_id, run)`` and commit; a refusal rolls back all of it.
 
     With ``needs_revision`` the revision of the caller's last read is checked after the lock is taken, so a run
     that is confirmed or held by another editor answers 409 before a missing revision answers 400. An accepted
@@ -46,14 +45,7 @@ def _write(module, run_id: int, action: str, change, status: int = 200, needs_re
         try:
             run = review.claim(session, actor.project_id, run_id, actor.user_id, name, utcnow())
             if needs_revision:
-                try:
-                    review.check_revision(run, seen)
-                except review.ReviewRefused as stale:
-                    if stale.revision is None:
-                        raise
-                    # The caller proved it is active, so the renewal stays; the check changed nothing else.
-                    session.commit()
-                    return review_refusal(stale)
+                review.check_revision(run, seen)
             body = change(session, actor.project_id, run)
             if needs_revision:
                 review.bump_revision(run)

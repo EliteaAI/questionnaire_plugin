@@ -185,7 +185,7 @@ const scripted = (method, path) => {
   if (world.refuse[`${method} ${route}`]) return world.refuse[`${method} ${route}`]
   if (route === '/runs/7') return {
     id: 7, name: 'Run', status: world.status, language: 'hu', review_language: world.reviewLanguage ?? null,
-    progress: { total: 2 }, exports: [],
+    progress: { total: 2 }, exports: [], files_count: world.filesCount ?? 0,
   }
   // The route of the review language stores the label only and answers with the run it changed.
   if (route === '/runs/7/language') {
@@ -1574,6 +1574,73 @@ await open({ can_edit: false })
 out({ asEditor, asViewer: cancels() })
 """)
     assert seen == {"asEditor": 1, "asViewer": 0}
+
+
+def test_a_draft_run_with_files_offers_start_run_and_cancel_to_an_editor_and_each_posts_its_route(bundle):
+    seen = bundle("""
+world.status = 'draft'
+world.filesCount = 2
+await open()
+const names = all('Button').map(n => textOf(n.children)).filter(t => t === 'Start run' || t === 'Cancel')
+await click('Start run')
+await click('Cancel')
+out({ names, posts: calls.filter(c => c.method === 'POST').map(c => c.path) })
+""")
+    assert seen == {"names": ["Start run", "Cancel"], "posts": ["/runs/7/start", "/runs/7/cancel"]}
+
+
+def test_a_draft_run_without_files_offers_cancel_but_no_start_run(bundle):
+    seen = bundle("""
+world.status = 'draft'
+await open()
+out({ start: button('Start run') === undefined, cancel: button('Cancel') !== undefined })
+""")
+    assert seen == {"start": True, "cancel": True}
+
+
+@pytest.mark.parametrize("status", ["waiting_user", "waiting_clarification"])
+def test_a_run_waiting_for_the_user_offers_one_cancel_to_an_editor_that_posts_it(bundle, status):
+    seen = bundle(f"""
+world.status = '{status}'
+await open()
+const cancels = all('Button').filter(n => textOf(n.children) === 'Cancel').length
+await click('Cancel')
+out({{ cancels, posts: calls.filter(c => c.method === 'POST').map(c => c.path) }})
+""")
+    assert seen == {"cancels": 1, "posts": ["/runs/7/cancel"]}
+
+
+@pytest.mark.parametrize("status", ["paused", "failed"])
+def test_the_notice_of_a_paused_or_failed_run_cancels_it_for_an_editor(bundle, status):
+    seen = bundle(f"""
+world.status = '{status}'
+await open()
+const cancels = all('Button').filter(n => textOf(n.children) === 'Cancel').length
+await click('Cancel')
+out({{ cancels, posts: calls.filter(c => c.method === 'POST').map(c => c.path) }})
+""")
+    assert seen == {"cancels": 1, "posts": ["/runs/7/cancel"]}
+
+
+@pytest.mark.parametrize("status", ["draft", "waiting_user", "waiting_clarification", "paused", "failed"])
+def test_a_viewer_gets_no_start_run_or_cancel_button_on_a_run_that_waits_or_stopped(bundle, status):
+    seen = bundle(f"""
+world.status = '{status}'
+world.filesCount = 2
+await open({{ can_edit: false }})
+const names = all('Button').map(n => textOf(n.children)).filter(t => t === 'Start run' || t.startsWith('Cancel'))
+out({{ names, posts: calls.filter(c => c.method === 'POST').length }})
+""")
+    assert seen == {"names": [], "posts": 0}
+
+
+def test_a_viewer_gets_no_language_picker_after_review(bundle):
+    seen = bundle("""
+world.status = 'checking_config'
+await open({ can_edit: false })
+out({ picker: field('run-language') === undefined, posts: calls.filter(c => c.method === 'POST').length })
+""")
+    assert seen == {"picker": True, "posts": 0}
 
 
 def test_a_viewer_sees_the_language_chosen_in_review(bundle):

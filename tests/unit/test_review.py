@@ -1124,21 +1124,6 @@ def test_row_contexts_count_every_block_of_the_row_and_change_no_row(session_fac
         assert (a.context_version_ids or [], full.context_version_ids or []) == ([], before)
 
 
-def test_row_contexts_take_a_row_that_is_already_over_the_limit_when_the_call_adds_nothing(session_factory):
-    with session_factory() as session:
-        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
-        run = make_run(session)
-        big = make_sized_context(session, "Big", 3000)
-        small = make_sized_context(session, "Small", 1)
-        a = make_row(session, run, 1, context_version_ids=[version_of(session, big)])
-        same = {"ids": [a.id], "context_ids": [big.id]}
-        assert review.add_row_contexts(session, PROJECT, run, same) == 1
-        assert a.context_version_ids == [version_of(session, big)]
-        assert refused(review.add_row_contexts, session, PROJECT, run,
-                       {"ids": [a.id], "context_ids": [small.id]}).status == 400
-        assert a.context_version_ids == [version_of(session, big)]
-
-
 def test_row_contexts_without_a_setting_hold_the_default_limit(session_factory):
     with session_factory() as session:
         run = make_run(session)

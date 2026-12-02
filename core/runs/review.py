@@ -551,9 +551,7 @@ def split_question(session: Session, project_id: int, run: Run, payload: Any) ->
 def add_row_contexts(session: Session, project_id: int, run: Run, payload: Any) -> int:
     """``{"ids", "context_ids"}``: add the current versions of the contexts to each row; the current version takes
     the place of an older one of the same context. Every row is checked, for the count and for the size limit of one
-    question, before any is written, so a row over a limit changes nothing. The size limit refuses a row only when its
-    question, run and file contexts pass the limit and are longer than before the call, so a row that is already over
-    the limit does not block the call by itself."""
+    question, before any is written, so a row over a limit changes nothing."""
     body = _body(payload, {"ids", "context_ids"})
     ids = _ids(body["ids"])
     version_ids = _version_ids(session, project_id, _context_ids(body["context_ids"]))
@@ -573,8 +571,7 @@ def add_row_contexts(session: Session, project_id: int, run: Run, payload: Any) 
                                      f"{MAX_CONTEXTS_PER_LEVEL} contexts")
         snapshot = {"limit": limit, "run": run.extra_context, "texts": texts,
                     "questions": {str(row.id): {"ids": wanted[row.id]}}}
-        before = {**snapshot, "questions": {str(row.id): {"ids": held[row.id]}}}
-        if len(join_question_context(snapshot, row).text) > max(limit, len(join_question_context(before, row).text)):
+        if len(join_question_context(snapshot, row).text) > limit:
             raise ReviewRefused(400, "the question, run and file contexts of question "
                                      f"{row.client_number or row.id} pass the size limit")
     for row in rows:
