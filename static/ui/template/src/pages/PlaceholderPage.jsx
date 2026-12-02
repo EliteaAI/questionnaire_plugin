@@ -3,7 +3,6 @@ import InfoOutlined from '@mui/icons-material/InfoOutlined'
 import PageHeader from '../components/PageHeader.jsx'
 
 export const PAGES = {
-  configs: { title: 'Configs', description: 'A config says which sources to search, what to leave out and how to answer. Each save creates a new version.' },
   chat: { title: 'Chat', description: 'Ask a single question and get the same honest answer a run would give.' },
   settings: { title: 'Settings', description: 'For project admins. Prompts, models and run limits.' },
 }

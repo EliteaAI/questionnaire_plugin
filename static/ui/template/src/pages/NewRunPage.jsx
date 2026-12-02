@@ -9,6 +9,7 @@ import Field from '../components/Field.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import Stepper from '../components/Stepper.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost, uploadToPlatform } from '../lib/api.js'
+import { runBody, runSources } from '../lib/configs.js'
 import { formatDate, formatSize } from '../lib/format.js'
 
 // Same limit as the backend: a context text is at most 20,000 characters.
@@ -17,8 +18,13 @@ const ACCEPTED_TYPES = ['.xlsx', '.docx']
 
 const syncable = source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
 
-export default function NewRunPage({ me }) {
+// `configId` is the config of the address (#runs/new?config=<id>), or null.
+export default function NewRunPage({ me, configId = null }) {
   const [sources, setSources] = useState({ status: 'loading', items: [], error: null })
+  const [configs, setConfigs] = useState({ items: [], error: null })
+  // The chosen config: its id as text ('' for none), and its latest version once loaded.
+  const [configChoice, setConfigChoice] = useState(configId ?? '')
+  const [config, setConfig] = useState({ status: 'idle', detail: null, error: null })
   const [name, setName] = useState('')
   const [sourceIds, setSourceIds] = useState([])
   const [extra, setExtra] = useState('')
@@ -43,8 +49,40 @@ export default function NewRunPage({ me }) {
     return () => controller.abort()
   }, [])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    apiGet('/configs?limit=200', { signal: controller.signal })
+      .then(data => setConfigs({ items: data.items || [], error: null }))
+      .catch(err => {
+        if (err.name === 'AbortError') return
+        setConfigs({ items: [], error: 'Could not load configs. You can still pick sources directly.' })
+      })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    if (!configChoice) {
+      setConfig({ status: 'idle', detail: null, error: null })
+      return undefined
+    }
+    const controller = new AbortController()
+    setConfig({ status: 'loading', detail: null, error: null })
+    apiGet(`/configs/${configChoice}`, { signal: controller.signal })
+      .then(detail => setConfig({ status: 'ready', detail, error: null }))
+      .catch(err => {
+        if (err.name === 'AbortError') return
+        setConfig({
+          status: 'error', detail: null,
+          error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : err.status === 404 ? 'This config does not exist.' : 'Could not load the config. Try again in a moment.',
+        })
+      })
+    return () => controller.abort()
+  }, [configChoice])
+
   const locked = busy || draft != null
-  const ready = name.trim() && sourceIds.length > 0 && files.length > 0
+  // A config that lists sources fixes them; the picked sources only count with no config or a config without sources.
+  const chosen = runSources(config.detail, sourceIds)
+  const ready = name.trim() && chosen.ids.length > 0 && files.length > 0 && config.status !== 'loading' && config.status !== 'error'
 
   const toggleSource = id => setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
 
@@ -59,9 +97,8 @@ export default function NewRunPage({ me }) {
     try {
       let current = draft
       if (current == null) {
-        const run = await apiPost('/runs', {
-          name: name.trim(), source_ids: sourceIds, extra_context: extra.trim() || undefined, review_questions: review || undefined,
-        })
+        const body = { ...runBody({ name, config: config.detail, picked: sourceIds, extra }), review_questions: review || undefined }
+        const run = await apiPost('/runs', body)
         current = { id: run.id, upload: run.upload }
         setDraft(current)
       }
@@ -90,7 +127,7 @@ export default function NewRunPage({ me }) {
   return (
     <Box component="section" aria-labelledby="new-run-h">
       <PageHeader id="new-run-h" title="New run" description="Pick the sources, upload the questionnaire and let the app answer it from them." />
-      <Stepper active={2} note="Configs arrive in a later milestone; pick sources directly." />
+      <Stepper active={2} />
       {!me.can_edit ? (
         <Alert severity="info" variant="outlined">You have view access only. Ask an editor to start a run.</Alert>
       ) : (
@@ -99,19 +136,51 @@ export default function NewRunPage({ me }) {
             <TextField id="run-name" size="small" fullWidth disabled={locked} value={name} onChange={event => setName(event.target.value)} />
           </Field>
 
+          <Field id="run-config" label="Config">
+            <TextField
+              id="run-config" select size="small" fullWidth disabled={locked} value={configChoice}
+              onChange={event => setConfigChoice(event.target.value)} SelectProps={{ native: true }}
+              helperText={config.status === 'ready' && config.detail.latest ? `Version ${config.detail.current_version} is used when the run starts. Editing the config later does not change this run.` : undefined}
+            >
+              <option value="">No config</option>
+              {configChoice && !configs.items.some(item => String(item.id) === configChoice) && (
+                <option value={configChoice}>{config.detail?.name ?? `Config #${configChoice}`}</option>
+              )}
+              {configs.items.map(item => <option key={item.id} value={String(item.id)}>{item.name}</option>)}
+            </TextField>
+          </Field>
+          {configs.error && <Alert severity="warning" variant="outlined">{configs.error}</Alert>}
+          {config.status === 'loading' && (
+            <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary' }}>
+              <CircularProgress size={16} aria-hidden /> Loading config
+            </Box>
+          )}
+          {config.status === 'error' && <Alert severity="error" variant="outlined">{config.error}</Alert>}
+
           <Box component="fieldset" disabled={locked} sx={{ border: 0, m: 0, p: 0, minWidth: 0 }}>
             <Typography component="legend" variant="caption" color="text.secondary" sx={{ fontWeight: 600, mb: 0.75, p: 0 }}>Sources</Typography>
             <Paper variant="outlined" sx={{ px: 2, py: 1 }}>
-              {sources.status === 'loading' && (
+              {chosen.fromConfig && (
+                <>
+                  <Typography color="text.secondary" sx={{ py: 0.5 }}>The sources come from the config. Edit the config to change them.</Typography>
+                  <Box component="ul" aria-label="Sources of the config" sx={{ m: 0, pl: 2.5, pb: 1 }}>
+                    {chosen.ids.map(id => <li key={id}>{sources.items.find(source => source.id === id)?.name ?? `Source #${id}`}</li>)}
+                  </Box>
+                </>
+              )}
+              {!chosen.fromConfig && config.status === 'ready' && (
+                <Typography color="text.secondary" sx={{ py: 0.5 }}>This config lists no sources. Pick them here.</Typography>
+              )}
+              {!chosen.fromConfig && sources.status === 'loading' && (
                 <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary', py: 1 }}>
                   <CircularProgress size={16} aria-hidden /> Loading sources
                 </Box>
               )}
-              {sources.status === 'error' && <Alert severity="error" variant="outlined" sx={{ my: 1 }}>{sources.error}</Alert>}
-              {sources.status === 'ready' && sources.items.length === 0 && (
+              {!chosen.fromConfig && sources.status === 'error' && <Alert severity="error" variant="outlined" sx={{ my: 1 }}>{sources.error}</Alert>}
+              {!chosen.fromConfig && sources.status === 'ready' && sources.items.length === 0 && (
                 <Typography color="text.secondary" sx={{ py: 1 }}>No sources yet. <Link href="#sources">Add a source</Link> first.</Typography>
               )}
-              {sources.items.map(source => (
+              {!chosen.fromConfig && sources.items.map(source => (
                 <Box key={source.id} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                   <FormControlLabel
                     sx={{ flex: 1 }}

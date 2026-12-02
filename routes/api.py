@@ -13,7 +13,8 @@ from sqlalchemy import func, select
 
 from pylon.core.tools import log, web
 
-from ..core.contexts.service import get_live_config
+from ..core.configs.service import config_labels
+from ..core.contexts.service import get_live_config, latest_config_version
 from ..core.db.base import utcnow
 from ..core.db.models import Run, RunEvent, RunExport, Source
 from ..core.db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
@@ -82,7 +83,8 @@ class Route:
                 base.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit).offset(offset)
             ).scalars().all()
             positions = queue_positions(session, list(rows), utcnow())     # one query for the whole page
-            items = [run_to_dict(run, queue_position=positions.get(run.id)) for run in rows]
+            labels = config_labels(session, actor.project_id, list(rows))     # one query pair for the whole page
+            items = [run_to_dict(run, queue_position=positions.get(run.id), **labels.get(run.id, {})) for run in rows]
         return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
     @web.route("/backend/runs", methods=["POST"])
@@ -93,16 +95,26 @@ class Route:
         except ValidationFailure as exc:
             return _error(400, str(exc))
         with self.session_factory() as session:
-            if data["source_ids"]:
+            source_ids = data["source_ids"]
+            if data["config_id"] is not None:
+                config = get_live_config(session, actor.project_id, data["config_id"])
+                if config is None:
+                    return _error(400, "unknown config")
+                latest = latest_config_version(session, actor.project_id, config)
+                if latest is not None and latest.sources:
+                    # The run uses what the config lists; a version with no sources leaves the body sources alone.
+                    config_sources = [int(source_id) for source_id in latest.sources]
+                    if source_ids and set(source_ids) != set(config_sources):
+                        return _error(400, "the sources come from the config")
+                    source_ids = config_sources
+            if source_ids:
                 found = {s.id for s in session.execute(scoped_select(
-                    Source, actor.project_id, Source.id.in_(data["source_ids"]), Source.is_deleted.is_(False))).scalars()}
-                missing = [i for i in data["source_ids"] if i not in found]
+                    Source, actor.project_id, Source.id.in_(source_ids), Source.is_deleted.is_(False))).scalars()}
+                missing = [i for i in source_ids if i not in found]
                 if missing:
                     return _error(400, f"unknown sources: {missing}")
-            if data["config_id"] is not None and get_live_config(session, actor.project_id, data["config_id"]) is None:
-                return _error(400, "unknown config")
             run = new_scoped(Run, actor.project_id, name=data["name"], extra_context=data["extra_context"],
-                             source_ids=data["source_ids"], status=lifecycle.DRAFT, started_by=actor.user_id,
+                             source_ids=source_ids, status=lifecycle.DRAFT, started_by=actor.user_id,
                              config_id=data["config_id"],
                              progress={REVIEW_FLAG: True} if data["review_questions"] else {})
             session.add(run)
@@ -116,7 +128,7 @@ class Route:
                 log.warning("run bucket could not be created: %s", exc.kind)
                 return _error(502, f"platform error: {exc.kind}")
             session.commit()
-            body = run_to_dict(run)
+            body = run_to_dict(run, **config_labels(session, actor.project_id, [run]).get(run.id, {}))
         log.info("project %s: run %s created by user %s", actor.project_id, body["id"], actor.user_id)
         return body, 201
 
@@ -135,7 +147,8 @@ class Route:
                                       .order_by(RunExport.id.desc())).scalars().all()
             from ..core.export.service import export_to_dict
             body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
-                               queue_position=queue_position(session, run, utcnow()), with_skipped=True)
+                               queue_position=queue_position(session, run, utcnow()), with_skipped=True,
+                               **config_labels(session, actor.project_id, [run]).get(run.id, {}))
             add_language_changed_at(session, actor.project_id, run.id, body)
             body["events"] = [
                 {"ts": e.ts.isoformat(), "level": e.level, "stage": e.stage, "message": e.message, "data": e.data}

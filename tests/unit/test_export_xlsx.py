@@ -2,6 +2,7 @@ import datetime as dt
 import io
 
 import openpyxl
+import pytest
 
 from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuestion
 from plugins.questionnaire_plugin.core.export.xlsx import build_export, export_filename
@@ -118,6 +119,48 @@ def test_only_http_links_become_hyperlinks():
     assert safe_link("https://example.sharepoint.com/sites/docs/a.pdf") and safe_link("http://host/x")
     for bad in ("javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "/relative/path", "https://", "", None, 3):
         assert not safe_link(bad)
+
+
+def _suggestion_rows(session_factory, snapshot, language="en"):
+    """Answers and Issues rows of a run with one answered and one suggested question (the suggested one is flagged)."""
+    with session_factory() as s:
+        run = Run(project_id=1, name="sug", status="finished", language=language, settings_snapshot=snapshot)
+        s.add(run)
+        s.flush()
+        qs = [RunQuestion(project_id=1, run_id=run.id, ordinal=i, text_original=f"Question {i}", group="G", location={})
+              for i in (1, 2)]
+        s.add_all(qs)
+        s.flush()
+        answers = {
+            qs[0].id: RunAnswer(project_id=1, run_id=run.id, run_question_id=qs[0].id, created_at=NOW, status="answered",
+                                answer_en="Yes"),
+            qs[1].id: RunAnswer(project_id=1, run_id=run.id, run_question_id=qs[1].id, created_at=NOW, status="suggested",
+                                answer_en="Maybe eight.", answer_local="Talan nyolc.", not_found_reason="Only background text",
+                                flags=["context_only"]),
+        }
+        data = build_export(run, qs, answers, sources={}, exported_at=NOW, partial=False)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    return _rows(wb["Answers"])[1:], _rows(wb["Issues"])[1:]
+
+
+def test_suggestions_off_moves_the_text_to_the_note_column(session_factory):
+    answers, issues = _suggestion_rows(session_factory, {"run.show_suggestions": False}, language="hu")
+    assert answers[0][4] == "Yes" and answers[0][11] is None          # an answered question keeps its answer cell
+    assert answers[1][4] is None and answers[1][5] is None
+    assert answers[1][11] == "Only background text\nMaybe eight.\nTalan nyolc."
+    assert issues[0][5] == "Only background text"                      # the Issues reason is not the suggestion
+
+
+@pytest.mark.parametrize("snapshot", [{"run.show_suggestions": True}, {}, {"run.show_suggestions": None}, {"run": {"show_suggestions": True}}],
+                         ids=["on", "missing", "none", "nested-on"])
+def test_suggestions_on_or_unknown_keep_the_answer_cell(session_factory, snapshot):
+    answers, _ = _suggestion_rows(session_factory, snapshot, language="hu")
+    assert answers[1][4] == "Maybe eight." and answers[1][5] == "Talan nyolc." and answers[1][11] == "Only background text"
+
+
+def test_suggestions_off_in_a_nested_snapshot_also_hides_them(session_factory):
+    answers, _ = _suggestion_rows(session_factory, {"run": {"show_suggestions": False}})
+    assert answers[1][4] is None and answers[1][11] == "Only background text\nMaybe eight."
 
 
 def test_reference_without_section_has_an_empty_section_cell(session_factory):

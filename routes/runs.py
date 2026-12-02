@@ -24,6 +24,8 @@ from ..core.db.models import ConfigVersion, Run, RunAnswer, RunEvent, RunExport,
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.extraction.questions import LANG_CODE_RE
+from ..core.configs.service import config_labels
+from ..core.pipeline.answering import config_answer_settings
 from ..core.pipeline.runtime import runs_bucket, settings_map
 from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
@@ -73,7 +75,8 @@ def _body(session, actor, run):
     exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                               .order_by(RunExport.id.desc())).scalars().all()
     body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
-                       queue_position=queue_position(session, run, utcnow()), with_skipped=True)
+                       queue_position=queue_position(session, run, utcnow()), with_skipped=True,
+                       **config_labels(session, actor.project_id, [run]).get(run.id, {}))
     add_language_changed_at(session, actor.project_id, run.id, body)
     return body
 
@@ -133,14 +136,10 @@ class Route:
                 return _error(409, f"run is {run.status}")
             if not after_review and not run.files:
                 return _error(400, "add at least one file first")
-            if not run.source_ids:
-                return _error(400, "pick at least one source")
-            sources = session.execute(scoped_select(Source, actor.project_id, Source.id.in_(run.source_ids),
-                                                    Source.is_deleted.is_(False))).scalars().all()
-            if len(sources) != len(run.source_ids):
-                return _error(400, "one of the sources no longer exists")
+            config_version = None
             if not after_review:
                 # The first start pins the config version; a later config edit does not move the run.
+                # The pin comes first because the sources of the version decide the source checks below.
                 if run.config_id is not None:
                     config = get_live_config(session, actor.project_id, run.config_id)
                     if config is None:
@@ -149,10 +148,21 @@ class Route:
                         # A clone keeps the version of its original; version 0 has no row and stays empty.
                         pinned = latest_config_version(session, actor.project_id, config)
                         run.config_version_id = pinned.id if pinned else None
+                        if pinned is not None and pinned.sources:
+                            run.source_ids = [int(source_id) for source_id in pinned.sources]
                 if run.config_version_id is not None:
                     config_version = scoped_get(session, ConfigVersion, actor.project_id, run.config_version_id)
                     if config_deleted_contexts(session, actor.project_id, config_version):
                         return _error(409, "a context of the config was deleted; fix the config first")
+            if not run.source_ids:
+                return _error(400, "pick at least one source")
+            sources = session.execute(scoped_select(Source, actor.project_id, Source.id.in_(run.source_ids),
+                                                    Source.is_deleted.is_(False))).scalars().all()
+            if len(sources) != len(run.source_ids):
+                return _error(400, "one of the sources no longer exists")
+            if config_version is not None:
+                # A clone has no snapshot of these keys, so it takes them from the version it keeps.
+                run.settings_snapshot = {**(run.settings_snapshot or {}), **config_answer_settings(config_version.answer_settings)}
             _capture_credential(self, actor, run)
             if after_review:
                 # Both fields: the stage runner resumes at the stage named in run.stage, not at the status alone.

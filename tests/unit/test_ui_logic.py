@@ -43,6 +43,19 @@ def test_only_a_gateway_timeout_counts_as_a_sync_still_running(answers):
     assert answers["stillRunningNone"] == [False, False, False]
 
 
+def test_config_exclusion_text_round_trips_through_the_editor(answers):
+    # lines are trimmed, blank lines and CRLF are dropped, non-ASCII text is kept
+    texts = [item["text"] for item in answers["configs"]["exclusions"]["split"]]
+    assert texts == ["a", "b", "Ünï — 日本語"]
+    assert answers["configs"]["fromConfig"]["exclusionsText"] == "no prices\nno dates"
+    assert [item["text"] for item in answers["configs"]["roundTrip"]["exclusions"]] == ["no prices", "no dates"]
+
+
+def test_config_compare_marks_a_reorder_without_added_or_removed_items(answers):
+    reorder = answers["configs"]["compare"][-1]
+    assert (reorder["added"], reorder["removed"], reorder["reordered"]) == ([], [], True)
+
+
 def test_a_gateway_error_with_a_json_body_is_a_real_failure(answers):
     # 502 with a body is false; 502 and 504 without a body are true; 504 with a body is false
     assert answers["stillRunningBody"] == [False, True, True, False]

@@ -8,18 +8,14 @@ import RunPage from './pages/RunPage.jsx'
 import NewRunPage from './pages/NewRunPage.jsx'
 import SourcesPage from './pages/SourcesPage.jsx'
 import ContextsPage from './pages/ContextsPage.jsx'
+import ConfigsPage from './pages/ConfigsPage.jsx'
+import ConfigVersionPage from './pages/ConfigVersionPage.jsx'
 import PlaceholderPage, { PAGES } from './pages/PlaceholderPage.jsx'
+import { parseHashRoute } from './lib/configs.js'
 
-const ROUTES = ['runs', 'sources', 'contexts', ...Object.keys(PAGES)]
+const ROUTES = ['runs', 'sources', 'contexts', 'configs', ...Object.keys(PAGES)]
 
-// "#runs" -> {name}, "#runs/new" -> {name, view: 'new'}, "#runs/12" -> {name, view: 'run', id: '12'}
-function parseRoute() {
-  const [name, arg] = window.location.hash.replace(/^#\/?/, '').split('/')
-  if (!ROUTES.includes(name)) return { name: 'runs' }
-  if (name === 'runs' && arg === 'new') return { name, view: 'new' }
-  if (name === 'runs' && /^\d+$/.test(arg || '')) return { name, view: 'run', id: arg }
-  return { name }
-}
+const parseRoute = () => parseHashRoute(window.location.hash, ROUTES)
 
 function useHashRoute() {
   const [route, setRoute] = useState(parseRoute)
@@ -33,12 +29,16 @@ function useHashRoute() {
 
 function Page({ route, me }) {
   if (route.name === 'runs') {
-    if (route.view === 'new') return <NewRunPage me={me} />
+    if (route.view === 'new') return <NewRunPage key={route.configId ?? 'none'} me={me} configId={route.configId} />
     if (route.view === 'run') return <RunPage key={route.id} id={route.id} me={me} />
     return <RunsPage me={me} />
   }
   if (route.name === 'sources') return <SourcesPage me={me} />
   if (route.name === 'contexts') return <ContextsPage me={me} />
+  if (route.name === 'configs') {
+    if (route.view === 'version') return <ConfigVersionPage key={`${route.id}-${route.version}`} id={route.id} version={route.version} />
+    return <ConfigsPage me={me} view={route.view} id={route.id} />
+  }
   const restricted = (route.name === 'settings' && !me.is_admin) || (route.name === 'chat' && !me.can_edit)
   return <PlaceholderPage page={route.name} restricted={restricted} />
 }

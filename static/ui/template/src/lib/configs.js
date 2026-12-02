@@ -1,0 +1,252 @@
+// Pure helpers of the Configs pages, the New run page and the run label. No React and no imports, so node runs this file in the tests.
+// The limits repeat the ones of core/configs/service.py and core/contexts/service.py; the server checks them again.
+
+export const MAX_SOURCES = 10
+export const MAX_EXCLUSIONS = 200
+export const MAX_EXCLUSION_CHARS = 2000
+export const MAX_GUIDANCE_CHARS = 20000
+export const MAX_NOTE_CHARS = 500
+export const MAX_NAME_CHARS = 255
+export const MAX_DESCRIPTION_CHARS = 2000
+export const MAX_GROUP_CHARS = 255
+export const MAX_GROUPS = 200
+export const MAX_CONTEXTS_PER_LEVEL = 20
+export const MIN_REFERENCES = 1
+export const MAX_REFERENCES = 10
+// The value of the project setting run.max_references until the defaults arrive.
+const FALLBACK_REFERENCES = 3
+
+const ID = /^[1-9]\d{0,14}$/
+const RUN_ID = /^\d+$/
+
+// ---------------------------------------------------------------- routes
+
+// "#runs" -> {name}, "#runs/new?config=5" -> {name, view: 'new', configId: '5'}, "#runs/12" -> {name, view: 'run', id: '12'},
+// "#configs/3" -> {name, view: 'config', id: '3'}, "#configs/3/versions/2" -> {name, view: 'version', id: '3', version: '2'}.
+// An unknown first part gives the runs list. A part that is not a number from 1 up falls back to the list of its page.
+export function parseHashRoute(hash, names) {
+  const [path, query = ''] = String(hash ?? '').replace(/^#\/?/, '').split('?', 2)
+  const [name, arg, third, fourth] = path.split('/')
+  if (!names.includes(name)) return { name: 'runs' }
+  if (name === 'runs') {
+    if (arg === 'new') {
+      const config = new URLSearchParams(query).get('config')
+      return { name, view: 'new', configId: ID.test(config ?? '') ? config : null }
+    }
+    if (RUN_ID.test(arg ?? '')) return { name, view: 'run', id: arg }
+    return { name }
+  }
+  if (name === 'configs') {
+    if (arg === 'new') return { name, view: 'new' }
+    if (!ID.test(arg ?? '')) return { name }
+    if (third === 'versions' && ID.test(fourth ?? '')) return { name, view: 'version', id: arg, version: fourth }
+    return { name, view: 'config', id: arg }
+  }
+  return { name }
+}
+
+// ---------------------------------------------------------------- permissions
+
+// Saving, copying and starting a run from a config are for editors; a viewer only reads.
+export const configActions = me => {
+  const allowed = Boolean(me?.can_edit)
+  return { save: allowed, copy: allowed, startRun: allowed }
+}
+
+// ---------------------------------------------------------------- exclusions
+
+// One exclusion text per line. A blank line is dropped and each line is trimmed.
+export const textToExclusions = text => String(text ?? '')
+  .split(/\r?\n/)
+  .map(line => line.trim())
+  .filter(Boolean)
+  .map(line => ({ kind: 'text', text: line }))
+
+export const exclusionsToText = exclusions => (exclusions || [])
+  .filter(item => item && typeof item.text === 'string')
+  .map(item => item.text)
+  .join('\n')
+
+// ---------------------------------------------------------------- the form
+
+const validReferences = value => value !== '' && value != null
+  && Number.isInteger(Number(value)) && Number(value) >= MIN_REFERENCES && Number(value) <= MAX_REFERENCES
+
+// Only for a value that came from the server or the defaults; the form refuses a bad number before it sends (formProblems).
+const clampReferences = value => {
+  if (value === '' || value == null) return FALLBACK_REFERENCES
+  const number = Math.round(Number(value))
+  if (!Number.isFinite(number)) return FALLBACK_REFERENCES
+  return Math.min(MAX_REFERENCES, Math.max(MIN_REFERENCES, number))
+}
+
+// A new form starts from the admin values of GET /configs/defaults (keys "run.max_references" and "run.show_suggestions").
+export function emptyForm(defaults) {
+  return {
+    name: '', description: '', sources: [], exclusionsText: '', guidance: '', overallIds: [], groups: [],
+    maxReferences: clampReferences(defaults?.['run.max_references'] ?? FALLBACK_REFERENCES),
+    showSuggestions: defaults?.['run.show_suggestions'] !== false,
+    changeNote: '', skippedContexts: [],
+  }
+}
+
+const liveEntry = entry => entry != null && entry.context_id != null && !entry.deleted
+
+// The form of the latest version of a config (the answer of GET /configs/<id>). A deleted context cannot be saved again,
+// so it leaves the form and its name goes to `skippedContexts` for a notice.
+export function formFromConfig(detail, defaults) {
+  const base = emptyForm(defaults)
+  const latest = detail?.latest
+  const contexts = detail?.contexts || { overall: [], groups: [] }
+  const groups = (contexts.groups || []).map((item, uid) => ({
+    uid, group: item.group || '', contextIds: (item.contexts || []).filter(liveEntry).map(entry => entry.context_id),
+  }))
+  const everyEntry = [...(contexts.overall || []), ...(contexts.groups || []).flatMap(item => item.contexts || [])]
+  return {
+    ...base,
+    name: detail?.name || '', description: detail?.description || '',
+    sources: [...(latest?.sources || [])],
+    exclusionsText: exclusionsToText(latest?.exclusions),
+    guidance: latest?.guidance || '',
+    overallIds: (contexts.overall || []).filter(liveEntry).map(entry => entry.context_id),
+    groups,
+    maxReferences: clampReferences(latest?.answer_settings?.max_references ?? base.maxReferences),
+    showSuggestions: latest?.answer_settings?.show_suggestions ?? base.showSuggestions,
+    skippedContexts: everyEntry.filter(entry => !liveEntry(entry)).map(entry => entry.name || 'a deleted context'),
+  }
+}
+
+// A new empty group. `uid` is a key for the list in the page; it never goes to the server.
+export const addGroup = groups => [...groups, { uid: Math.max(-1, ...groups.map(item => item.uid ?? -1)) + 1, group: '', contextIds: [] }]
+
+const unique = list => [...new Set(list)]
+
+// The versioned fields of a save. An allow-list: the form has no other key, so no technical field can reach the server.
+function versionFields(form) {
+  const note = (form.changeNote || '').trim()
+  return {
+    sources: unique(form.sources || []),
+    exclusions: textToExclusions(form.exclusionsText),
+    guidance: form.guidance || '',
+    overall_context_ids: unique(form.overallIds || []),
+    group_contexts: (form.groups || [])
+      .map(item => ({ group: (item.group || '').trim(), context_ids: unique(item.contextIds || []) }))
+      .filter(item => item.group),
+    answer_settings: { max_references: clampReferences(form.maxReferences), show_suggestions: Boolean(form.showSuggestions) },
+    ...(note ? { change_note: note } : {}),
+  }
+}
+
+// POST /configs: name and description are only sent on create. The server keeps them out of the versions.
+export const createBody = form => ({
+  name: (form.name || '').trim(), description: (form.description || '').trim() || null, ...versionFields(form),
+})
+
+// PUT /configs/<id>: the whole field set and the version the form was loaded from. The server refuses name and description here.
+export const saveBody = (form, baseVersion) => ({ ...versionFields(form), base_version: baseVersion })
+
+// The messages for what the server would refuse, so the form can say so before the request.
+export function formProblems(form, { create = false } = {}) {
+  const problems = []
+  if (create && !(form.name || '').trim()) problems.push('Give the config a name.')
+  if (!validReferences(form.maxReferences)) problems.push(`Most references is a whole number from ${MIN_REFERENCES} to ${MAX_REFERENCES}.`)
+  if ((form.sources || []).length > MAX_SOURCES) problems.push(`Pick at most ${MAX_SOURCES} sources.`)
+  const lines = textToExclusions(form.exclusionsText)
+  if (lines.length > MAX_EXCLUSIONS) problems.push(`Use at most ${MAX_EXCLUSIONS} exclusions, one per line.`)
+  if (lines.some(line => line.text.length > MAX_EXCLUSION_CHARS)) problems.push(`Each exclusion is at most ${MAX_EXCLUSION_CHARS} characters.`)
+  if ((form.guidance || '').length > MAX_GUIDANCE_CHARS) problems.push(`Guidance is at most ${MAX_GUIDANCE_CHARS} characters.`)
+  if ((form.changeNote || '').length > MAX_NOTE_CHARS) problems.push(`The note is at most ${MAX_NOTE_CHARS} characters.`)
+  if ((form.overallIds || []).length > MAX_CONTEXTS_PER_LEVEL) problems.push(`Pick at most ${MAX_CONTEXTS_PER_LEVEL} overall contexts.`)
+  const names = (form.groups || []).map(item => (item.group || '').trim()).filter(Boolean)
+  if (names.length > MAX_GROUPS) problems.push(`Use at most ${MAX_GROUPS} groups.`)
+  if (new Set(names).size !== names.length) problems.push('Each group name appears once.')
+  if ((form.groups || []).some(item => (item.contextIds || []).length > MAX_CONTEXTS_PER_LEVEL)) {
+    problems.push(`Pick at most ${MAX_CONTEXTS_PER_LEVEL} contexts for a group.`)
+  }
+  return problems
+}
+
+// ---------------------------------------------------------------- compare
+
+const LABELS = {
+  sources: 'Sources', exclusions: 'Exclusions', guidance: 'Guidance', overall_context_version_ids: 'Overall contexts',
+  group_contexts: 'Group contexts', answer_settings: 'Answer settings',
+}
+const NO_VALUE = '(empty)'
+
+// {version id: context name} of the versions that GET /configs/<id>/versions/<n> returned (each holds `contexts` with names).
+export function contextNames(versions) {
+  const names = {}
+  const add = entry => { if (entry && entry.version_id != null) names[entry.version_id] = entry.name || 'Deleted context' }
+  for (const version of versions || []) {
+    for (const entry of version?.contexts?.overall || []) add(entry)
+    for (const group of version?.contexts?.groups || []) for (const entry of group.contexts || []) add(entry)
+  }
+  return names
+}
+
+const settingsText = value => {
+  const refs = value?.max_references
+  const shown = value?.show_suggestions
+  const parts = []
+  parts.push(`Max references ${refs ?? 'default'}`)
+  parts.push(`Show suggestions ${shown === undefined ? 'default' : shown ? 'yes' : 'no'}`)
+  return parts.join(' · ')
+}
+
+function itemText(field, item, names) {
+  const context = id => names?.contexts?.[id] ?? `Context #${id}`
+  if (field === 'sources') return names?.sources?.[item] ?? `Source #${item}`
+  if (field === 'exclusions') return item?.text ?? ''
+  if (field === 'overall_context_version_ids') return context(item)
+  if (field === 'group_contexts') {
+    const list = (item?.context_version_ids || []).map(context).join(', ')
+    return `${item?.group}: ${list || 'no contexts'}`
+  }
+  return String(item)
+}
+
+// The answer of GET /configs/<id>/compare turned into rows to show. `names` is {sources: {id: name}, contexts: {version id: name}}.
+export function compareRows(changes, names) {
+  return (changes || []).map(change => {
+    const label = LABELS[change.field] || change.field
+    if (Array.isArray(change.added) && Array.isArray(change.removed)) {
+      return {
+        field: change.field, label, kind: 'list',
+        added: change.added.map(item => itemText(change.field, item, names)),
+        removed: change.removed.map(item => itemText(change.field, item, names)),
+        reordered: change.added.length === 0 && change.removed.length === 0,
+      }
+    }
+    const show = value => (change.field === 'answer_settings' ? settingsText(value) : (value || NO_VALUE))
+    return { field: change.field, label, kind: 'text', before: show(change.old), after: show(change.new) }
+  })
+}
+
+// ---------------------------------------------------------------- runs
+
+// The config line of a run: "No config", the name with the version and a link to the version page, or the name alone.
+// A draft shows the latest version, not a pinned one, so it says "(at start)".
+export function configLabel(run) {
+  if (!run || run.config_id == null) return { text: 'No config', href: null }
+  const name = run.config_name || `#${run.config_id}`
+  if (run.config_version == null) return { text: `Config: ${name}`, href: null }
+  const suffix = run.status === 'draft' ? ' (at start)' : ''
+  return { text: `Config: ${name} · v${run.config_version}${suffix}`, href: `#configs/${run.config_id}/versions/${run.config_version}` }
+}
+
+// Sources and body of a new run. A config that lists sources fixes them: the server refuses other sources then.
+// A config with no sources, or no config, leaves the picked sources.
+export function runSources(config, picked) {
+  const fromConfig = config?.latest?.sources || []
+  if (fromConfig.length > 0) return { fromConfig: true, ids: [...fromConfig] }
+  return { fromConfig: false, ids: [...(picked || [])] }
+}
+
+export function runBody({ name, config, picked, extra }) {
+  const { ids } = runSources(config, picked)
+  return {
+    name: (name || '').trim(), source_ids: ids, extra_context: (extra || '').trim() || undefined,
+    config_id: config?.id ?? undefined,
+  }
+}
