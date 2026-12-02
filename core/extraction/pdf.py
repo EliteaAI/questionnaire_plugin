@@ -103,8 +103,10 @@ def _text_lines(page) -> list[str]:
 def _jpeg_images(page) -> list[tuple[bytes, str]]:
     """The JPEG images a page draws (the image XObjects its content stream paints with ``Do``, whose only filter is
     DCTDecode, in the order it draws them, each once), at most ``MAX_PAGE_IMAGES``. The scan of the drawing
-    operators stops at the first ``MAX_PAGE_IMAGES`` distinct image names, and a set keeps the repeat test linear
-    for a page with thousands of ``Do`` operators. Pages often share one resources
+    operators checks each distinct name once, JPEG or not, and stops after ``MAX_PAGE_IMAGES`` found JPEG images, so
+    Form objects or Flate logos drawn before a scan do not use up the cap. A set keeps the repeat test linear for a
+    page with thousands of ``Do`` operators. An object pypdf cannot read is skipped and counted, and one warning names
+    the count, so one broken object does not empty the page. Pages often share one resources
     dictionary that lists the images of every page, so the resources alone say nothing about what a page shows. An
     image drawn inside a Form XObject is not followed. A stream with another filter before DCTDecode (Flate then DCT)
     is skipped: ``get_data`` would inflate it, and a small file can hold a stream that inflates to the 75 MB cap of
@@ -114,29 +116,32 @@ def _jpeg_images(page) -> list[tuple[bytes, str]]:
         xobjects = resources.get_object().get("/XObject") if resources is not None else None
         table = xobjects.get_object() if xobjects is not None else {}
         contents = page.get_contents()
-        drawn: list[str] = []
-        seen: set[str] = set()
-        for operands, operator in (contents.operations if contents is not None else []):
-            if operator == b"Do" and operands and operands[0] in table and operands[0] not in seen:
-                seen.add(operands[0])
-                drawn.append(operands[0])
-                if len(drawn) >= MAX_PAGE_IMAGES:
-                    break
         found: list[tuple[bytes, str]] = []
-        for key in drawn:
-            obj = table[key].get_object()
-            if obj.get("/Subtype") != "/Image":
+        seen: set[str] = set()
+        unreadable = 0
+        for operands, operator in (contents.operations if contents is not None else []):
+            if operator != b"Do" or not operands or operands[0] not in table or operands[0] in seen:
                 continue
-            filters = obj.get("/Filter")
-            names = [f.get_object() if hasattr(f, "get_object") else f for f in
-                     (filters if isinstance(filters, list) else [filters])]
-            if names != ["/DCTDecode"]:
+            seen.add(operands[0])
+            try:
+                obj = table[operands[0]].get_object()
+                if obj.get("/Subtype") != "/Image":
+                    continue
+                filters = obj.get("/Filter")
+                names = [f.get_object() if hasattr(f, "get_object") else f for f in
+                         (filters if isinstance(filters, list) else [filters])]
+                if names != ["/DCTDecode"]:
+                    continue
+                data = obj.get_data()
+            except _PDF_READ_ERRORS:
+                unreadable += 1
                 continue
-            data = obj.get_data()
             if data.startswith(_JPEG_SIGNATURE):
                 found.append((bytes(data), "image/jpeg"))
-            if len(found) >= MAX_PAGE_IMAGES:
-                break
+                if len(found) >= MAX_PAGE_IMAGES:
+                    break
+        if unreadable:
+            log.warning("%d image objects of a PDF page could not be read and were skipped", unreadable)
         return found
     except _PDF_READ_ERRORS:
         log.warning("the images of a PDF page could not be read", exc_info=True)

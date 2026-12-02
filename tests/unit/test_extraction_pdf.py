@@ -176,6 +176,109 @@ def test_thousands_of_draw_operators_are_scanned_without_a_list_search_and_keep_
     assert _CountedName.compares < count
 
 
+_JPEG_OBJECT = {"/Subtype": "/Image", "/Filter": "/DCTDecode"}
+_NON_JPEG_OBJECTS = {
+    "flate-image": ({"/Subtype": "/Image", "/Filter": "/FlateDecode"}, b"flate data"),
+    "flate-then-dct": ({"/Subtype": "/Image", "/Filter": ["/FlateDecode", "/DCTDecode"]}, b"\xff\xd8\xff chained"),
+    "bad-signature": ({"/Subtype": "/Image", "/Filter": "/DCTDecode"}, b"not a jpeg at all"),
+}
+
+
+def _jpeg_object(n):
+    return _FakeObject(_JPEG_OBJECT, b"\xff\xd8\xff" + bytes([n]))
+
+
+def _jpeg_data(*numbers):
+    return [(b"\xff\xd8\xff" + bytes([n]), "image/jpeg") for n in numbers]
+
+
+def test_a_jpeg_drawn_after_four_form_objects_is_still_found():
+    forms = {f"/Fm{n}": _FakeObject({"/Subtype": "/Form"}) for n in range(1, 5)}
+    table = {**forms, "/Im5": _jpeg_object(5)}
+    assert pdf_module._jpeg_images(_FakePage([*forms, "/Im5"], table)) == _jpeg_data(5)
+
+
+@pytest.mark.parametrize("kind", list(_NON_JPEG_OBJECTS), ids=list(_NON_JPEG_OBJECTS))
+def test_a_jpeg_drawn_after_non_jpeg_images_is_still_found(kind):
+    entries, data = _NON_JPEG_OBJECTS[kind]
+    others = {f"/Ot{n}": _FakeObject(entries, data) for n in range(MAX_PAGE_IMAGES)}
+    table = {**others, "/Im9": _jpeg_object(9)}
+    assert pdf_module._jpeg_images(_FakePage([*others, "/Im9"], table)) == _jpeg_data(9)
+
+
+def test_the_image_cap_counts_only_jpeg_images_with_other_objects_between_them():
+    table = {"/Fm1": _FakeObject({"/Subtype": "/Form"}), "/Fm2": _FakeObject({"/Subtype": "/Form"}),
+             "/Fl": _FakeObject(*_NON_JPEG_OBJECTS["flate-image"]), **{f"/J{n}": _jpeg_object(n) for n in range(1, 6)}}
+    order = ["/Fm1", "/J1", "/Fl", "/J2", "/J1", "/Fm2", "/J3", "/J4", "/J5"]
+    assert pdf_module._jpeg_images(_FakePage(order, table)) == _jpeg_data(1, 2, 3, 4)
+
+
+def _form_xobject(writer):
+    stream = DecodedStreamObject()
+    stream.set_data(b"")
+    stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                   NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(10), NumberObject(10)])})
+    return writer._add_object(stream)
+
+
+def test_a_scanned_page_that_draws_form_objects_before_its_scan_goes_to_vision():
+    jpeg = jpeg_bytes(("1. Is there a policy?",))
+    writer = PdfWriter()
+    table = DictionaryObject({NameObject(f"/Fm{n}"): _form_xobject(writer) for n in range(1, 5)})
+    table[NameObject("/Im5")] = _jpeg_xobject(writer, jpeg)
+    page = writer.add_blank_page(width=200, height=200)
+    content = DecodedStreamObject()
+    content.set_data(" ".join(f"/{name} Do" for name in ["Fm1", "Fm2", "Fm3", "Fm4", "Im5"]).encode())
+    page[NameObject("/Contents")] = writer._add_object(content)
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): table})
+    buf = io.BytesIO()
+    writer.write(buf)
+    part, = load_pdf_pages(buf.getvalue())
+    assert part.needs_vision and part.images == [(jpeg, "image/jpeg")]
+    assert part.skipped == []
+
+
+class _BrokenObject:
+    def get_object(self):
+        raise ValueError("a damaged object")
+
+
+@pytest.mark.parametrize("order", [
+    ["/Fm1", "/Fm2", "/Fm3", "/Im1", "/Broken"],
+    ["/Broken", "/Im1"],
+], ids=["broken-after", "broken-before"])
+def test_a_broken_object_drawn_around_a_jpeg_keeps_the_jpeg(order, caplog):
+    table = {"/Fm1": _FakeObject({"/Subtype": "/Form"}), "/Fm2": _FakeObject({"/Subtype": "/Form"}),
+             "/Fm3": _FakeObject({"/Subtype": "/Form"}), "/Im1": _jpeg_object(1), "/Broken": _BrokenObject()}
+    with caplog.at_level("WARNING", logger=pdf_module.log.name):
+        assert pdf_module._jpeg_images(_FakePage(order, table)) == _jpeg_data(1)
+    assert [r.getMessage() for r in caplog.records] == ["1 image objects of a PDF page could not be read and were skipped"]
+
+
+class _CountingObject(_FakeObject):
+    reads = 0
+
+    def get_object(self):
+        _CountingObject.reads += 1
+        return self
+
+    def get_data(self):
+        _CountingObject.reads += 1
+        return super().get_data()
+
+
+def test_thousands_of_non_jpeg_names_before_one_jpeg_are_each_read_once():
+    count = 3000
+    names = [f"/Fm{n}" for n in range(count)]
+    table = {name: _CountingObject({"/Subtype": "/Form"} if n % 2 else {"/Subtype": "/Image", "/Filter": "/DCTDecode"},
+                                   b"not a jpeg") for n, name in enumerate(names)}
+    table["/Im"] = _jpeg_object(7)
+    _CountingObject.reads = 0
+    found = pdf_module._jpeg_images(_FakePage(names + names + ["/Im"], table))
+    assert found == _jpeg_data(7)
+    assert _CountingObject.reads == count * 3 // 2
+
+
 def test_an_image_that_is_not_a_jpeg_stream_is_not_sent():
     page, = load_pdf_pages(pdf_bytes([{"jpeg": b"not a jpeg at all"}]))
     assert page.images == [] and not page.needs_vision and page.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED
