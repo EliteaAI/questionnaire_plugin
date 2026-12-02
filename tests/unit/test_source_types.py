@@ -2967,11 +2967,12 @@ def _count_open_syncs_then_finish_them(session_factory, fake, seen):
     return sleep
 
 
-@pytest.mark.parametrize("setting, most_at_once", [(3, 3), (1, 1), (0, 1), (None, 3)],
-                         ids=["three", "one", "zero-is-one", "default"])
-def test_the_sync_stage_runs_at_most_the_set_number_of_syncs_at_once(session_factory, setting, most_at_once):
+@pytest.mark.parametrize("setting, sources, most_at_once",
+                         [(3, 5, 3), (1, 5, 1), (0, 5, 1), (None, 5, 3), (50, 11, 10)],
+                         ids=["three", "one", "zero-is-one", "default", "fifty-is-the-cap"])
+def test_the_sync_stage_runs_at_most_the_set_number_of_syncs_at_once(session_factory, setting, sources, most_at_once):
     fake = _fake(tool_results={"get_files_list": FILES})
-    ids = [_sharepoint(session_factory, fake) for _ in range(5)]
+    ids = [_sharepoint(session_factory, fake) for _ in range(sources)]
     seen: list[int] = []
     overrides = {} if setting is None else {"sync.parallel_sources": setting}
     run_id, execute = _sync_stage_for(session_factory, fake, ids, overrides=overrides,
