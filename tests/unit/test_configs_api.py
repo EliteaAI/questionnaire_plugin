@@ -113,6 +113,38 @@ def test_a_save_refuses_the_same_bad_input_and_writes_no_version(env, extra):
         assert s.get(Config, config_id).current_version == 1 and s.query(ConfigVersion).count() == 1
 
 
+def test_a_create_and_a_save_name_every_unknown_key_in_the_message(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    created = c.post("/backend/configs", json=full_body(exclusion=[], zebra=1), headers=hdr(EDITOR))
+    saved = save(c, config_id, 1, exclusion=[], zebra=1)
+    for response in (created, saved):
+        assert response.status_code == 400, response.get_json()
+        assert response.get_json()["error"].endswith("exclusion, zebra")
+
+
+def test_a_group_with_no_contexts_is_kept_as_saved(env):
+    c, _, _ = env
+    context = test_contexts_api.new_context(c)
+    groups = [{"group": "Empty", "context_ids": []}, {"group": "Vendor", "context_ids": [context["id"]]}]
+    body = make(c, group_contexts=groups)
+    assert [g["group"] for g in body["latest"]["group_contexts"]] == ["Empty", "Vendor"]
+    assert body["latest"]["group_contexts"][0]["context_version_ids"] == []
+    assert [(g["group"], len(g["contexts"])) for g in body["contexts"]["groups"]] == [("Empty", 0), ("Vendor", 1)]
+    saved = save(c, body["id"], 1, group_contexts=groups[:1]).get_json()["latest"]
+    assert saved["group_contexts"] == [{"group": "Empty", "context_version_ids": []}]
+
+
+def test_the_version_list_holds_short_rows_and_the_detail_route_holds_the_body(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    save(c, config_id, 1, guidance="two", change_note="second")
+    rows = c.get(f"/backend/configs/{config_id}/versions", headers=hdr(VIEWER)).get_json()["items"]
+    assert [r["version"] for r in rows] == [2, 1]
+    assert set(rows[0]) == {"id", "version", "change_note", "created_by", "created_at"} and rows[0]["change_note"] == "second"
+    assert c.get(f"/backend/configs/{config_id}/versions/2", headers=hdr(VIEWER)).get_json()["guidance"] == "two"
+
+
 def test_a_source_of_another_project_or_a_deleted_one_is_refused(env):
     c, _, sf = env
     foreign, gone = add_source(sf, project=P2), add_source(sf, deleted=True)

@@ -90,7 +90,8 @@ def _answer_settings(value: Any) -> dict[str, Any]:
 
 def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
     """Body of ``POST /backend/configs`` (``create``) or ``PUT /backend/configs/<id>``. Only the fields of a config
-    are allowed: any other key (a model, a prompt, a version, an owner) is refused.
+    are allowed: any other key (a model, a prompt, a version, an owner) is refused, and the message names it.
+    A group with no contexts is kept as it is.
 
     The result has ``name``, ``description`` and ``versioned`` (a create with a versioned field writes version 1)
     for a create. A save has ``versioned`` too: it is true when the body holds a version field or ``base_version``,
@@ -101,8 +102,9 @@ def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
     allowed = VERSION_FIELDS | {"name", "description"} | (set() if create else {"base_version"})
     if not isinstance(payload, dict):
         raise ConfigError("body must be a JSON object")
-    if set(payload) - allowed:
-        raise ConfigError("unknown field in the body")
+    unknown = sorted(str(key)[:50] for key in set(payload) - allowed)
+    if unknown:
+        raise ConfigError(f"unknown field in the body: {', '.join(unknown[:10])}")
     out: dict[str, Any] = {}
     if create:
         out.update(name=clean_name(payload.get("name")), description=clean_description(payload.get("description")),
@@ -146,7 +148,7 @@ def _version_values(session: Session, project_id: int, data: dict[str, Any]) -> 
     return {"sources": data["sources"], "exclusions": data["exclusions"], "guidance": data["guidance"],
             "overall_context_version_ids": [current[i] for i in data["overall"]],
             "group_contexts": [{"group": name, "context_version_ids": [current[i] for i in ids]}
-                               for name, ids in data["groups"].items() if ids],
+                               for name, ids in data["groups"].items()],
             "answer_settings": data["answer_settings"], "change_note": data["change_note"]}
 
 
@@ -262,8 +264,11 @@ def list_configs(session: Session, project_id: int, limit: int, offset: int) -> 
 
 
 def list_versions(session: Session, project_id: int, config: Config, limit: int, offset: int) -> dict[str, Any]:
+    """One short row per version, newest first; the full body of a version is the detail route, so the list stays small."""
     base = scoped_select(ConfigVersion, project_id, ConfigVersion.config_id == config.id)
-    return _page(session, base, [ConfigVersion.version.desc()], limit, offset, version_to_dict)
+    return _page(session, base, [ConfigVersion.version.desc()], limit, offset,
+                 lambda v: {"id": v.id, "version": v.version, "change_note": v.change_note,
+                            "created_by": v.created_by, "created_at": _iso(v.created_at)})
 
 
 def config_labels(session: Session, project_id: int, runs: list[Run]) -> dict[int, dict[str, Any]]:
