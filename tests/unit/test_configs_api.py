@@ -509,6 +509,27 @@ def test_config_labels_name_the_config_and_version_of_each_run(env):
     assert labels[unpinned.id] == {"config_name": "Bank", "config_version": None}
 
 
+def test_a_draft_clone_of_a_run_with_no_pinned_version_shows_no_version_in_list_and_detail(env):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    save(c, config_id, 1)
+    with sf() as s:
+        version_one = s.execute(select(ConfigVersion.id).where(ConfigVersion.config_id == config_id, ConfigVersion.version == 1)).scalar_one()
+        unpinned = Run(project_id=P1, name="clone, no pin", config_id=config_id, status="draft", relation="clone")
+        pinned = Run(project_id=P1, name="clone, pinned", config_id=config_id, config_version_id=version_one,
+                     status="draft", relation="clone")
+        fresh = Run(project_id=P1, name="new draft", config_id=config_id, status="draft")
+        s.add_all([unpinned, pinned, fresh])
+        s.commit()
+        ids = (unpinned.id, pinned.id, fresh.id)
+    listed = {row["id"]: row for row in c.get("/backend/runs", headers=hdr(EDITOR)).get_json()["items"]}
+    assert [listed[i]["config_version"] for i in ids] == [None, 1, 2]
+    for run_id, expected in zip(ids, (None, 1, 2)):
+        detail = c.get(f"/backend/runs/{run_id}", headers=hdr(EDITOR))
+        assert detail.status_code == 200, detail.get_json()
+        assert detail.get_json()["config_version"] == expected
+
+
 @pytest.mark.parametrize("big", [2**31, 2**63, 10**30])
 def test_a_source_id_above_the_id_bound_is_refused_with_400_on_create_and_save(env, big):
     c, _, sf = env

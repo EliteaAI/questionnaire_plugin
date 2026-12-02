@@ -281,8 +281,9 @@ def config_labels(session: Session, project_id: int, runs: list[Run]) -> dict[in
     """``{run.id: {"config_name", "config_version"}}`` for the runs that have a config, in at most two queries.
 
     A run that started shows the version it pinned, or ``None`` when it pinned none (the config had no version
-    then): a later save never gives it a version it did not use. A draft shows the latest version number
-    (``None`` when the config has no version). A deleted config keeps its name, because the run is history.
+    then): a later save never gives it a version it did not use. A new draft shows the latest version number
+    (``None`` when the config has no version). A draft clone shows only the version it copied: a clone does not
+    pin again, so its start never uses the latest version. A deleted config keeps its name, because the run is history.
     A run with no config has no entry.
     """
     config_ids = sorted({r.config_id for r in runs if r.config_id})
@@ -299,6 +300,7 @@ def config_labels(session: Session, project_id: int, runs: list[Run]) -> dict[in
             if run.config_version_id:
                 version = pinned.get(run.config_version_id)
             else:
-                version = (config.current_version or None) if run.status == lifecycle.DRAFT else None
+                is_new_draft = run.status == lifecycle.DRAFT and run.relation != lifecycle.CLONE_RELATION
+                version = (config.current_version or None) if is_new_draft else None
             labels[run.id] = {"config_name": config.name, "config_version": version}
     return labels
