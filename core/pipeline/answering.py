@@ -23,13 +23,14 @@ from sqlalchemy import exists, select
 from ..answering.engine import QuestionInput, QuestionResult, R0Engine, STATUS_ERROR
 from ..contexts.join import build_snapshot, clamp_limit, cut_questions, join_question_context, over_limit_questions
 from ..db.base import utcnow
-from ..db.models import Run, RunAnswer, RunQuestion
+from ..db.models import CatalogItem, Run, RunAnswer, RunQuestion
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..platform.client import SearchHit
 from ..platform.errors import BudgetExceeded, CredentialExpired, GovernanceRefused, PlatformError
 from ..platform.llm import LlmJsonError
 from ..runs import lifecycle
 from ..runs.leasing import LeaseLost, fenced_update
+from ..sources.service import ITEM_KINDS, SOURCE_TYPE_JIRA
 from .stages import RunCancelled, RunContext, RunPaused
 
 MAX_PARALLEL_CALLS = 16
@@ -54,6 +55,13 @@ class AnsweringStage:
             run = session.get(Run, ctx.run_id)
             settings = self._settings_of(run, ctx.services.settings(session, ctx.project_id))
             sources = dict(run.sources_snapshot or {})
+            # Two Jira sites can use one issue key, so each name stays with the snapshot id of its source.
+            issue_names: dict[str, dict[str, str]] = {}
+            for item in scoped_query(session, CatalogItem, ctx.project_id,
+                                     CatalogItem.source_id.in_([int(source_id) for source_id in sources]),
+                                     CatalogItem.kind == ITEM_KINDS[SOURCE_TYPE_JIRA],
+                                     CatalogItem.removed_at.is_(None)):
+                issue_names.setdefault(str(item.source_id), {})[item.item_key] = item.name
             language = run.language or "en"
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
@@ -74,6 +82,7 @@ class AnsweringStage:
                 llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings),
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
+                issue_names=issue_names,
             )
             with ctx.session_factory() as session:
                 snapshot = {**(run.settings_snapshot or {}), "model.answering": model,
@@ -140,31 +149,31 @@ class AnsweringStage:
         return str(settings.get("search.source_language") or "en")
 
     @staticmethod
-    def _toolkit_configs(platform, project_id: int, sources: dict) -> list[tuple[str, dict, str]]:
+    def _toolkit_configs(platform, project_id: int, sources: dict) -> list[tuple[str, dict, str, str]]:
         out = []
-        for entry in sources.values():
+        for source_id, entry in sources.items():
             toolkit_id, index = entry.get("toolkit_id"), entry.get("index_name")
             if not toolkit_id or not index:
                 continue
             row = platform.get_toolkit(project_id, int(toolkit_id))
             config = {"type": row.get("type", "artifact"), "toolkit_name": row.get("name") or row.get("toolkit_name"),
                       "toolkit_id": int(toolkit_id), "settings": dict(row.get("settings") or {})}
-            out.append((entry.get("name") or str(toolkit_id), config, index))
+            out.append((entry.get("name") or str(toolkit_id), config, index, source_id))
         if not out:
             raise AnsweringMisconfigured("none of the run's sources has an index")
         return out
 
     @staticmethod
-    def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str]], settings: dict):
+    def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict):
         top = max(1, int(settings.get("search.results_per_query", 3)))
         cut_off = float(settings.get("search.cut_off", 0.1))
 
-        def search(query: str) -> list[tuple[SearchHit, str | None]]:
-            hits: list[tuple[SearchHit, str | None]] = []
-            for name, config, index in toolkits:
+        def search(query: str) -> list[tuple[SearchHit, str | None, str]]:
+            hits: list[tuple[SearchHit, str | None, str]] = []
+            for name, config, index, source_id in toolkits:
                 for hit in platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
                                                  search_top=top, cut_off=cut_off):
-                    hits.append((hit, name))
+                    hits.append((hit, name, source_id))
             return hits
         return search
 

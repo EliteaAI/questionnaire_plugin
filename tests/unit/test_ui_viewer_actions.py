@@ -49,7 +49,8 @@ def test_start_answering_after_review_is_for_editors_only_and_polling_stops_ther
     source = ui_source("pages/RunPage.jsx")
     alert = re.search(r"\{run\.status === 'review_pending' && \((.*?)\n        \)\}", source, re.DOTALL)
     assert alert, "no notice for a run that waits for the review"
-    assert re.search(r"action=\{me\.can_edit \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start answering</Button> : null\}", alert.group(1))
+    assert re.search(r"action=\{me\.can_edit \? \(.*?onClick=\{\(\) => act\('start'\)\}>Start answering</Button>.*?\) : null\}",
+                     alert.group(1), re.DOTALL)
     assert source.count("Start answering") == 1
     assert "'review_pending'" in ui_source("lib/runs.js").split("SETTLED_STATUSES")[1].splitlines()[0]
     assert "'review_pending'" not in ui_source("lib/runs.js").split("LIVE_STATUSES")[1].splitlines()[0]
@@ -72,8 +73,8 @@ def test_a_draft_with_files_has_a_start_run_button_for_editors_only():
     source = ui_source("pages/RunPage.jsx")
     draft = re.search(r"\{run\.status === 'draft' && \((.*?)\n        \)\}", source, re.DOTALL)
     assert draft, "no notice for a draft run"
-    assert re.search(r"action=\{me\.can_edit && run\.files_count > 0 \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start run</Button> : null\}",
-                     draft.group(1))
+    assert re.search(r"action=\{me\.can_edit \? \(.*?\{run\.files_count > 0 && <Button[^>]*onClick=\{\(\) => act\('start'\)\}>"
+                     r"Start run</Button>\}.*?\) : null\}", draft.group(1), re.DOTALL)
     assert "Files are still being added." in draft.group(1) and source.count("Start run") == 1
 
 

@@ -18,8 +18,9 @@ Transport errors (non-JSON bodies, 5xx) are retried with backoff by the caller; 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -70,7 +71,7 @@ class Evidence:
     title: str | None = None          # document title from the PDF metadata, when the loader stored one
     section_number: str | None = None  # "4.2", from the loader's chunk metadata (EL-7355), absent when unknown
     section_title: str | None = None   # "Access review"
-    url: str | None = None             # a link a person can open (web_url of a SharePoint file)
+    url: str | None = None             # a link a person can open: a SharePoint file, a Confluence page, a Jira issue
     document: dict[str, str] = field(default_factory=dict)   # DOCUMENT_FIELDS the source knows
 
     def reference(self) -> dict[str, Any]:
@@ -140,17 +141,37 @@ class AnswerPayload(BaseModel):
 # ----------------------------------------------------------------- hit handling
 
 
-def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = None) -> Evidence:
-    """Build the reference from chunk metadata only (PLAN.md §5.5 step 3).
+def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = None,
+                       issue_names: Mapping[str, Mapping[str, str]] | None = None,
+                       source_id: str | None = None) -> Evidence:
+    """Build the reference from chunk metadata and the listed Jira issue names (PLAN.md §5.5 step 3).
 
     The artifact loader stores the file under ``name`` (also ``source``/``file_name`` in other
     loaders); the PDF loader stores a 0-based ``page`` (langchain convention) or a 1-based
     ``page_number``; PDF and Word loaders store ``section_number`` / ``section_title`` when they know
-    the section; ``chunk_id`` identifies the chunk.
+    the section; ``chunk_id`` identifies the chunk. The link is ``web_url``, else an http(s) ``source``.
+    A chunk without a file name whose ``source`` is a web address is a page, named by its ``title``.
+    A Jira chunk without a file name is named by the entry for its ``issue_key`` (the key and the
+    title) in the list of the source that found it, ``issue_names[source_id]``, else by the key: its
+    ``source`` can be the chunker's temporary file, so the link then comes from the search's
+    ``source_info.url``.
     """
     meta = hit.metadata or {}
-    name = str(meta.get("name") or meta.get("file_name") or meta.get("source") or meta.get("title") or "unknown")
-    name = name.rsplit("/", 1)[-1]
+    title = meta.get("title")
+    title = title.strip() if isinstance(title, str) and title.strip() else None
+    source_url = _url(meta.get("source"))
+    url = _url(meta.get("web_url")) or source_url
+    name = meta.get("name") or meta.get("file_name")
+    issue_key = _text(meta.get("issue_key"), MAX_DOCUMENT_FIELD_CHARS)
+    info = meta.get("source_info")
+    if issue_key and not url and isinstance(info, dict):
+        url = _url(info.get("url"))
+    if not name and issue_key:
+        name = (issue_names or {}).get(source_id, {}).get(issue_key) or issue_key
+    elif not name and source_url and title:
+        name = title    # kept whole: a "/" in a title does not separate path parts
+    else:
+        name = str(name or meta.get("source") or meta.get("title") or "unknown").rsplit("/", 1)[-1]
     page = None
     if meta.get("page_number") is not None:
         page = _int(meta.get("page_number"))
@@ -158,13 +179,12 @@ def reference_from_hit(hit: SearchHit, index: int, source_name: str | None = Non
         value = _int(meta.get("page"))
         page = value + 1 if value is not None else None
     chunk_id = meta.get("chunk_id")
-    title = meta.get("title")
     return Evidence(index=index, text=hit.page_content or "", name=name, page_number=page,
                     chunk_id=str(chunk_id) if chunk_id is not None else None, score=float(hit.score or 0.0),
-                    source_name=source_name, title=str(title).strip() if isinstance(title, str) and title.strip() else None,
+                    source_name=source_name, title=title,
                     section_number=_text(meta.get("section_number"), MAX_SECTION_NUMBER_CHARS),
                     section_title=_text(meta.get("section_title"), MAX_SECTION_TITLE_CHARS),
-                    url=_url(meta.get("web_url")),
+                    url=url,
                     document={key: value for key in DOCUMENT_FIELDS
                               if (value := _field_text(meta.get(key))) is not None})
 
@@ -173,7 +193,10 @@ def _url(value: Any) -> str | None:
     """An absolute http(s) link, else unknown: chunk metadata decides it, so nothing else is kept."""
     if not isinstance(value, str) or len(value) > MAX_URL_CHARS or any(c in value for c in "\r\n\t"):
         return None
-    return value.strip() if safe_link(value) else None
+    try:
+        return value.strip() if safe_link(value) else None
+    except ValueError:    # an address the URL parser rejects, such as an unclosed "["
+        return None
 
 
 def _field_text(value: Any) -> str | None:
@@ -193,12 +216,17 @@ def _text(value: Any, limit: int) -> str | None:
     return text or None
 
 
-def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None]]) -> list[Evidence]:
-    seen: set[tuple[str, int | None, str | None]] = set()
+def dedupe_hits(hits: Sequence[tuple[SearchHit, str | None] | tuple[SearchHit, str | None, str]],
+                issue_names: Mapping[str, Mapping[str, str]] | None = None) -> list[Evidence]:
+    seen: set[tuple[str, str | None, int | None, str | None, str | None]] = set()
     out: list[Evidence] = []
-    for hit, source_name in sorted(hits, key=lambda h: -(h[0].score or 0.0)):
-        ev = reference_from_hit(hit, len(out) + 1, source_name)
-        key = (ev.name, ev.page_number, ev.chunk_id)
+    for hit, source_name, *source_id in sorted(hits, key=lambda h: -(h[0].score or 0.0)):
+        ev = reference_from_hit(hit, len(out) + 1, source_name, issue_names, *source_id)
+        meta = hit.metadata or {}
+        # The text, each comment and each attachment of one issue share its name and link, and each restarts
+        # the chunk numbers: only the document id keeps them apart.
+        part = str(meta.get("id")) if meta.get("issue_key") else None
+        key = (ev.name, ev.url, ev.page_number, ev.chunk_id, part)
         if key in seen:
             continue
         seen.add(key)
@@ -290,17 +318,19 @@ def _parse(model_cls, payload: Any):
 # --------------------------------------------------------------------- engine
 
 
-SearchFn = Callable[[str], list[tuple[SearchHit, str | None]]]
+SearchFn = Callable[[str], list[tuple[SearchHit, str | None] | tuple[SearchHit, str | None, str]]]
 
 
 @dataclass
 class R0Engine:
     llm: Any
-    search: SearchFn                 # query -> [(hit, source_name)] over every source of the run
+    search: SearchFn                 # query -> [(hit, source_name, source_id)] over every source of the run
     prompts: dict[str, str]          # prompt.understanding, prompt.answering
     settings: dict[str, Any]         # run.max_references, search.rephrase_retries, ...
     model: str | None = None
     source_language: str = "en"
+    # sources_snapshot id -> Jira issue key -> "<key>: <title>"
+    issue_names: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def answer_batch(self, questions: Sequence[QuestionInput]) -> BatchOutcome:
         tokens_in = tokens_out = duration = 0
@@ -336,11 +366,11 @@ class R0Engine:
                         clipped.add(item.question_id)
                     queries_by_q[item.question_id] = cleaned[:MAX_QUERIES_PER_QUESTION]
             # search every query once; evidence is shared by the batch (same group)
-            raw: list[tuple[SearchHit, str | None]] = []
+            raw: list[tuple[SearchHit, str | None] | tuple[SearchHit, str | None, str]] = []
             for q in pending:
                 for query in queries_by_q.get(q.id) or [q.text[:300]]:
                     raw.extend(self.search(query))
-            evidence = dedupe_hits(raw)
+            evidence = dedupe_hits(raw, self.issue_names)
             # Without hits the model is asked only on the last try and only about the questions that have a
             # background text it could still answer from; earlier tries just rephrase the search, and a question
             # with no background keeps the default "no evidence found" result.

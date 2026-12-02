@@ -15,7 +15,9 @@ import { isSyncStillRunning } from '../lib/syncState.js'
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
 const POLL_MS = 5000
 const SR_ONLY = { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }
-const TYPES = { uploaded_files: 'Uploaded files', sharepoint: 'SharePoint', other_toolkit: 'Existing toolkit' }
+const TYPES = {
+  uploaded_files: 'Uploaded files', sharepoint: 'SharePoint', confluence: 'Confluence', jira: 'Jira', other_toolkit: 'Existing toolkit',
+}
 
 // The status line says if the index is usable; the syncing flag says if a sync runs now.
 // The backend ignores an expired lock, so a dead sync does not read as running.
@@ -107,7 +109,7 @@ export default function SourcesPage({ me }) {
         <Paper variant="outlined" sx={{ px: 4, py: 6 }}>
           <Typography component="h2" variant="h2">No sources yet</Typography>
           <Typography color="text.secondary" sx={{ mt: 1 }}>
-            {me.can_edit ? 'Add a source: upload documents, connect SharePoint or use an existing toolkit.' : 'An editor needs to add a source first.'}
+            {me.can_edit ? 'Add a source: upload documents, connect SharePoint, Confluence or Jira, or use an existing toolkit.' : 'An editor needs to add a source first.'}
           </Typography>
         </Paper>
       )}
