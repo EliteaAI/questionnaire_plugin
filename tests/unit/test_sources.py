@@ -890,7 +890,7 @@ def test_another_run_does_not_stop_an_unchanged_files_check(session_factory):
 
 
 @pytest.mark.parametrize("trigger, error", [("run", ChangeCheckFailed), ("manual", PlatformError)])
-@pytest.mark.parametrize("failing", ["list_artifacts", "index_meta"])
+@pytest.mark.parametrize("failing", ["get_toolkit", "list_artifacts", "index_meta"])
 def test_a_platform_error_before_the_decision_is_a_failed_check_for_a_run(session_factory, monkeypatch, failing,
                                                                           trigger, error):
     fake, service, sid = _synced_uploads(session_factory)
@@ -905,6 +905,62 @@ def test_a_platform_error_before_the_decision_is_a_failed_check_for_a_run(sessio
     with session_factory() as s:
         assert (s.get(Source, sid).status, s.get(Source, sid).sync_state) == ("ok", "idle")
         assert s.query(SourceSync).count() == 1
+
+
+@pytest.mark.parametrize("late", ["added", "replaced"])
+def test_a_file_that_comes_in_during_a_sync_is_indexed_by_the_next_run(session_factory, late):
+    fake = FakePlatformClient()
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        service.upload_file(P, s.get(Source, sid), "a.pdf", b"aa", "application/pdf")
+        started = service.start_sync(s, P, s.get(Source, sid), trigger="manual")
+        s.commit()
+    assert started.decision == "clean_reindex"
+    with session_factory() as s:   # the index_data of this sync was started before this upload
+        service.upload_file(P, s.get(Source, sid), "b.pdf" if late == "added" else "a.pdf", b"bbbbbbbb",
+                            "application/pdf")
+    fake.index_states[1] = ["completed"]
+    with session_factory() as s:
+        assert service.refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+        s.commit()
+        live = {r.item_key: r.version for r in s.query(CatalogItem).filter(CatalogItem.removed_at.is_(None))}
+        copied = {i.item_key: i.version for i in s.query(SourceSyncItem).filter_by(sync_id=started.sync_id)}
+    assert live == copied == {"a.pdf": "2"}   # only what this sync was started for
+    outcome = _again(session_factory, service, sid)
+    assert outcome.status == "running" and outcome.decision == ("add_only" if late == "added" else "clean_reindex")
+
+
+def test_poll_sync_reads_the_decision_of_a_sync_that_another_poll_finished(session_factory):
+    fake = FakePlatformClient()
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        service.upload_file(P, s.get(Source, sid), "a.pdf", b"x", "application/pdf")
+        started = service.start_sync(s, P, s.get(Source, sid), trigger="run")
+        s.commit()
+    fake.index_states[1] = ["completed"]
+    with session_factory() as s:   # the Sources list poll ends the sync first
+        assert service.refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+        s.commit()
+    polled = service.poll_sync(session_factory, P, sid)
+    assert (polled.status, polled.decision, polled.sync_id) == ("finished", "clean_reindex", started.sync_id)
+
+
+def test_poll_sync_reads_a_failed_sync_that_another_poll_ended(session_factory):
+    fake = FakePlatformClient()
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        service.upload_file(P, s.get(Source, sid), "a.pdf", b"x", "application/pdf")
+        started = service.start_sync(s, P, s.get(Source, sid), trigger="run")
+        s.commit()
+    fake.index_states[1] = ["failed"]
+    with session_factory() as s:
+        assert service.refresh_sync(s, P, s.get(Source, sid)).status == "failed"
+        s.commit()
+    polled = service.poll_sync(session_factory, P, sid)
+    assert (polled.status, polled.sync_id, polled.message) == ("failed", started.sync_id, "index failed")
 
 
 def test_diff_catalog_of_nothing():

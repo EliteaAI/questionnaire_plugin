@@ -2995,3 +2995,77 @@ def test_a_sync_that_runs_too_long_fails_the_run(session_factory, monkeypatch):
     with session_factory() as s:
         assert s.get(Run, run_id).sources_snapshot == {}
         assert s.get(Source, sid).status == "error"
+
+
+def test_a_new_confluence_page_that_the_toolkit_check_cannot_see_is_added(session_factory):
+    fake, sid = _synced_listed_source(session_factory, "confluence")
+    # the app listing shows page 2, but the toolkit check lists only the saved page ids and says up to date
+    fake.tool_results["execute_generic_confluence"] = _search_reply([_page(1), _page(2)])
+    fake.tool_results["check_for_changes"] = _report("up_to_date")
+    fake.calls.clear()
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("running", "add_only")
+    assert _names(fake) == ["execute_generic_confluence", "check_for_changes", "index_data"]
+    assert fake.started_tasks[-1][2]["clean_index"] is False and fake.started_tasks[-1][2]["page_ids"] == ["1", "2"]
+    with session_factory() as s:
+        assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().report["check"]["status"] == "add_only"
+        assert sorted(r.item_key for r in s.query(CatalogItem).filter_by(source_id=sid, removed_at=None)) == ["1", "2"]
+
+
+def test_a_confluence_listing_with_no_new_page_stays_up_to_date(session_factory):
+    fake, sid = _synced_listed_source(session_factory, "confluence")
+    fake.tool_results["check_for_changes"] = _report("up_to_date")
+    fake.started_tasks.clear()
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("finished", "up_to_date")
+    assert fake.started_tasks == []
+
+
+def _uploaded(session_factory, fake, *files):
+    service = SourceService(fake)
+    with session_factory() as s:
+        source = service.create_source(s, P, validate_new_source({"name": "Docs"}))
+        s.commit()
+        sid = source.id
+    with session_factory() as s:
+        for name, data in files:
+            service.upload_file(P, s.get(Source, sid), name, data, "application/pdf")
+    return sid
+
+
+def _finish_sync_of(session_factory, fake, sid):
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        fake.index_states[source.toolkit_id] = ["completed"]
+        assert SourceService(fake).refresh_sync(s, P, source).status == "finished"
+        s.commit()
+
+
+def test_a_run_keeps_the_decision_of_a_sync_that_the_sources_page_ended_first(session_factory, monkeypatch):
+    fake = _fake()
+    sid = _uploaded(session_factory, fake, ("a.pdf", b"x"))
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    poll = SourceService.poll_sync
+
+    def sources_page_polls_first(service, *args):
+        _finish_sync_of(session_factory, fake, sid)
+        return poll(service, *args)
+
+    monkeypatch.setattr(SourceService, "poll_sync", sources_page_polls_first)
+    execute()
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot[str(sid)]["decision"] == "clean_reindex"
+    assert "Sources up to date" not in _run_events(session_factory, run_id)
+
+
+def test_a_run_reuses_the_index_of_uploaded_files_when_the_platform_fails_at_its_start(session_factory):
+    fake = _fake()
+    sid = _uploaded(session_factory, fake, ("a.pdf", b"x"))
+    _sync(session_factory, fake, sid)
+    _finish_sync_of(session_factory, fake, sid)
+    fake.fail_with, fake.fail_on = PlatformError("timeout", kind="timeout"), {"get_toolkit"}
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    execute()
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.sources_snapshot[str(sid)]["decision"] == "check_failed" and run.stale_sources is True

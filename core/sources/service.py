@@ -506,6 +506,10 @@ class SourceService:
         Refuses when a sync is already running (PLAN.md §4: one sync per source).
         ``mcp_tokens`` are the signed-in user's Microsoft tokens for a SharePoint source; they go to the
         platform with each toolkit call of this sync and are never stored. Other source types ignore them.
+
+        For uploaded files the catalog is written here, from the listing ``index_data`` is started for. With trigger
+        ``run`` a platform error before the decision (the toolkit, the listing, the index state) raises
+        ``ChangeCheckFailed``, so the run can keep a usable index.
         """
         listers = {SOURCE_TYPE_SHAREPOINT: self._list_sharepoint, SOURCE_TYPE_CONFLUENCE: self._list_confluence,
                    SOURCE_TYPE_JIRA: self._list_jira}
@@ -520,8 +524,8 @@ class SourceService:
             return self._sync_other_toolkit(session, project_id, source, trigger=trigger, run_id=run_id)
         if source.type != SOURCE_TYPE_UPLOADED_FILES:
             raise SourceError(UNSUPPORTED_TYPE)
-        toolkit = self.ensure_toolkit(project_id, source)
         try:
+            toolkit = self.ensure_toolkit(project_id, source)
             files = self.list_files(project_id, source)
             if not files:
                 raise SourceError("the source has no files to index")
@@ -539,6 +543,7 @@ class SourceService:
                               report={"files": len(files), "check": check})
             session.add(sync)
             session.flush()
+            self._write_catalog(session, project_id, source, sync, uploaded_entries(files))
             return self.finish_sync(session, project_id, source, sync, meta)
         invocation = self.platform.test_toolkit_tool(
             project_id,
@@ -561,6 +566,9 @@ class SourceService:
         source.sync_lock_until = now + dt.timedelta(hours=6)
         source.error = None
         session.flush()
+        # The catalog holds the files this listing showed, which is what index_data is started for. A file that comes
+        # in while the index runs is not in it, so the next run sees it as added.
+        self._write_catalog(session, project_id, source, sync, uploaded_entries(files))
         return SyncOutcome(sync_id=sync.id, status="running", decision=decision, item_count=len(files),
                            message=f"indexing {len(files)} files")
 
@@ -610,7 +618,8 @@ class SourceService:
 
         After the listing and the read of the index state, the toolkit tool ``check_for_changes`` decides:
         ``up_to_date`` writes the catalog and finishes the sync with no ``index_data`` and no removal;
-        ``add_only`` runs ``index_data`` without a clean; ``needs_clean_reindex`` rebuilds. A first sync, a
+        ``add_only`` runs ``index_data`` without a clean; ``needs_clean_reindex`` rebuilds. For Confluence an
+        ``up_to_date`` reply becomes ``add_only`` when the listing holds a page that the catalog lacks. A first sync, a
         clean request or marker, an index that is not found, a source with no usable index, restricted
         rows and an empty listing rebuild with no check. With trigger ``run`` a check that cannot run (a
         platform error, an ``incomplete`` listing, an unknown report) frees the claim and raises
@@ -704,6 +713,12 @@ class SourceService:
                 decision = DECISION_CLEAN
             else:
                 decision, check = _check_listed(call, target, trigger=trigger, source_type=source.type)
+                if source.type == SOURCE_TYPE_CONFLUENCE and decision == DECISION_UP_TO_DATE:
+                    # The toolkit check lists only the page ids saved by the last index_data, so a page that came into
+                    # the scope since is invisible to it. The app listing is the one that sees it.
+                    live = scoped_query(session, CatalogItem, project_id, *listed_rows).all()
+                    if diff_catalog({row.item_key: (row.version, True) for row in live}, entries).added:
+                        decision, check = DECISION_ADD_ONLY, {**(check or {}), "status": "add_only"}
             checking = False
             if source.type != SOURCE_TYPE_SHAREPOINT and decision == DECISION_CLEAN:
                 # A run can take the source between the first look and the claim. A run takes no source that is marked
@@ -1073,16 +1088,15 @@ class SourceService:
         """Write the final state of a sync that ended well: catalog, item list, source row. Caller commits.
 
         A sync that ends in ``up_to_date`` comes here with no ``index_data`` behind it; the index state read
-        before the decision is ``meta``. An Other toolkit source has no catalog, so it gets no item list.
+        before the decision is ``meta``. An Other toolkit source has no catalog, so it gets no item list. The
+        catalog was written when the sync started, from the listing the sync indexed: it is not read again here,
+        or a file that came in since would count as indexed.
         """
         now = utcnow()
-        if source.type == SOURCE_TYPE_UPLOADED_FILES:
-            count = self._write_catalog(session, project_id, source, sync,
-                                        uploaded_entries(self.list_files(project_id, source)))
-        elif source.type == SOURCE_TYPE_OTHER_TOOLKIT:
+        if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             count = meta.indexed or 0   # the toolkit's own index has no catalog rows here
         else:
-            count = sync.added + sync.changed + sync.unchanged   # the sync of a listed source wrote the catalog
+            count = sync.added + sync.changed + sync.unchanged   # the start of the sync wrote the catalog
         added, changed, removed = sync.added, sync.changed, sync.removed
         capped = bool((sync.report or {}).get("capped"))
         capped_message = CAPPED_MESSAGES.get(source.type, CAPPED_MESSAGE) if capped else None
@@ -1122,14 +1136,27 @@ class SourceService:
         return SyncOutcome(sync.id, "failed", sync.decision or "", 0, message)
 
     def poll_sync(self, session_factory, project_id: int, source_id: int) -> SyncOutcome:
-        """One ``refresh_sync`` in its own session. A source with no open sync reads as already synced."""
+        """One ``refresh_sync`` in its own session.
+
+        A source with no open sync was ended by another poll (the Sources list). It reads as already synced, with
+        the decision of its newest sync row, which is the sync the caller waited for or a later one; a failed
+        newest row reads as failed. A source with no sync row at all reads as ``up_to_date``.
+        """
         with session_factory() as session:
             source = scoped_query(session, Source, project_id, Source.id == source_id).one()
             outcome = self.refresh_sync(session, project_id, source)
             session.commit()
-            if outcome is None:
+            if outcome is not None:
+                return outcome
+            newest = scoped_query(session, SourceSync, project_id, SourceSync.source_id == source_id).order_by(
+                SourceSync.id.desc()).first()
+            if newest is None:
                 return SyncOutcome(0, "finished", DECISION_UP_TO_DATE, source.item_count, "already synced")
-            return outcome
+            if newest.status == "failed":
+                return SyncOutcome(newest.id, "failed", newest.decision or "", 0,
+                                   str((newest.report or {}).get("error") or "sync failed"))
+            return SyncOutcome(newest.id, "finished", newest.decision or DECISION_UP_TO_DATE, source.item_count,
+                               "already synced")
 
     def time_out_sync(self, session_factory, project_id: int, source_id: int, outcome: SyncOutcome, *,
                       timeout_seconds: float) -> SyncOutcome:
