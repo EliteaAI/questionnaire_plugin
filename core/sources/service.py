@@ -1121,6 +1121,31 @@ class SourceService:
         session.flush()
         return SyncOutcome(sync.id, "failed", sync.decision or "", 0, message)
 
+    def poll_sync(self, session_factory, project_id: int, source_id: int) -> SyncOutcome:
+        """One ``refresh_sync`` in its own session. A source with no open sync reads as already synced."""
+        with session_factory() as session:
+            source = scoped_query(session, Source, project_id, Source.id == source_id).one()
+            outcome = self.refresh_sync(session, project_id, source)
+            session.commit()
+            if outcome is None:
+                return SyncOutcome(0, "finished", DECISION_UP_TO_DATE, source.item_count, "already synced")
+            return outcome
+
+    def time_out_sync(self, session_factory, project_id: int, source_id: int, outcome: SyncOutcome, *,
+                      timeout_seconds: float) -> SyncOutcome:
+        """Fail the sync of ``outcome`` after a wait that ran out. Another process that finalises it wins."""
+        with session_factory() as session:
+            source = scoped_query(session, Source, project_id, Source.id == source_id).one()
+            sync = session.get(SourceSync, outcome.sync_id)
+            message = f"sync timed out after {int(timeout_seconds // 60)} minutes"
+            result = self._claim_and_fail(session, project_id, source, sync, message, outcome)
+            session.commit()
+        if result.status == "running":
+            # Another process holds the finalising claim; this waiter still gives up.
+            return SyncOutcome(result.sync_id, "timed_out", result.decision, 0,
+                               f"{message}; another process is finalising it")
+        return result
+
     def wait_for_sync(self, session_factory, project_id: int, source_id: int, *, poll_seconds: float = 5.0,
                       timeout_seconds: float = 3600.0, sleep=None, check=None) -> SyncOutcome:
         """Worker helper: poll until the running sync ends; ``check`` is called each tick (cancellation)."""
@@ -1130,26 +1155,12 @@ class SourceService:
         while True:
             if check:
                 check()
-            with session_factory() as session:
-                source = scoped_query(session, Source, project_id, Source.id == source_id).one()
-                outcome = self.refresh_sync(session, project_id, source)
-                session.commit()
-            if outcome is None:
-                return SyncOutcome(0, "finished", DECISION_UP_TO_DATE, source.item_count, "already synced")
+            outcome = self.poll_sync(session_factory, project_id, source_id)
             if outcome.status != "running":
                 return outcome
             if time.monotonic() > deadline:
-                with session_factory() as session:
-                    source = scoped_query(session, Source, project_id, Source.id == source_id).one()
-                    sync = session.get(SourceSync, outcome.sync_id)
-                    message = f"sync timed out after {int(timeout_seconds // 60)} minutes"
-                    result = self._claim_and_fail(session, project_id, source, sync, message, outcome)
-                    session.commit()
-                if result.status == "running":
-                    # Another process holds the finalising claim; this waiter still gives up.
-                    return SyncOutcome(result.sync_id, "timed_out", result.decision, 0,
-                                       f"{message}; another process is finalising it")
-                return result
+                return self.time_out_sync(session_factory, project_id, source_id, outcome,
+                                          timeout_seconds=timeout_seconds)
             sleep(poll_seconds)
 
 
