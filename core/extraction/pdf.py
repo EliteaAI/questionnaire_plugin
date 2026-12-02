@@ -130,9 +130,9 @@ def _page(number: int, pdf_page) -> PageBlocks:
     printed footer has a text layer, and its questions are in the image). A short text layer and no JPEG
     image leaves nothing to read.
 
-    The text path drops the page-number marks ("7", "Page 3 of 12", a footer that holds one) and joins a question
-    that wraps over several physical lines into one line. A vision page keeps its raw lines as context, and the
-    character count above reads the raw lines."""
+    The text path drops the page-number marks ("7", "Page 3 of 12", a footer that holds one); ``load_pdf_pages``
+    then drops the repeated lines and joins a question that wraps over several physical lines into one line. A
+    vision page keeps its raw lines as context, and the character count above reads the raw lines."""
     sheet = f"Page {number}"
     lines = _text_lines(pdf_page)
     chars = len(_NON_SPACE.findall("".join(lines)))
@@ -142,29 +142,17 @@ def _page(number: int, pdf_page) -> PageBlocks:
     if chars < VISION_BELOW_CHARS:
         return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number,
                           skipped=[skipped_entry(1, " ".join(lines) or sheet, PAGE_IMAGE_NOT_SUPPORTED)])
-    # Marks go before the join, so a footer never glues onto a last question that has no sentence end. A line
-    # joins the one before it when it has no number, the one before did not end a sentence and is no heading (a
-    # heading is an unnumbered short line). lean: a wrapped line that is itself short and unnumbered, after a
-    # numbered line with no sentence end, is a continuation, not a heading; a question that wraps over two pages
-    # is not joined.
-    joined: list[str] = []
-    for line in lines:
-        if re.search(r"^(page\s+)?\d+(\s*(of|/)\s*\d+)?$|\bpage\s+\d+\s*(of|/)\s*\d+\b", line, re.IGNORECASE):
-            continue
-        before_number, before = split_typed_number(joined[-1]) if joined else ("", "")
-        if (joined and not split_typed_number(line)[0] and not joined[-1].endswith((".", "?", ":", ";", "!"))
-                and (before_number or not _is_heading(before))):
-            joined[-1] = f"{joined[-1]} {line}"
-        else:
-            joined.append(line)
-    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=joined)
+    # The join of wrapped lines runs in load_pdf_pages, after the repeated header and footer lines of all pages are
+    # dropped, so a footer never glues onto a last question that has no sentence end.
+    marks = re.compile(r"^(page\s+)?\d+(\s*(of|/)\s*\d+)?$|\bpage\s+\d+\s*(of|/)\s*\d+\b", re.IGNORECASE)
+    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=[line for line in lines if not marks.search(line)])
 
 
 def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     """Read a PDF into one ``PageBlocks`` per page.
 
     A short heading-shaped line (same text after trim and lower-case) on ``REPEATED_LINE_PAGES`` or more pages is a
-    running header or footer and is dropped from the text pages.
+    running header or footer and is dropped from the text pages, before the lines of a wrapped question are joined.
 
     Raises ``UnsafeWorkbook`` for a file that is not a PDF, an encrypted or unreadable PDF, and a PDF with more than
     ``MAX_PDF_PAGES`` pages (a page cut off silently would lose questions)."""
@@ -187,9 +175,28 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     shape = {line: line.strip().lower() for part in parts for line in part.lines
              if not split_typed_number(line)[0] and _is_heading(line)}
     pages_with = Counter(key for part in parts for key in {shape[line] for line in part.lines if line in shape})
-    return [part if part.needs_vision else
-            replace(part, lines=[line for line in part.lines if pages_with[shape.get(line)] < REPEATED_LINE_PAGES])
-            for part in parts]
+    # The repeated lines go before the join: a footer without a sentence end would glue onto the last question of
+    # its page. A line joins the one before it when it has no number, the one before did not end a sentence and is
+    # no heading (a heading is an unnumbered short line). lean: a wrapped line that is itself short and unnumbered,
+    # after a numbered line with no sentence end, is a continuation, not a heading; a question that wraps over two
+    # pages is not joined.
+    result: list[PageBlocks] = []
+    for part in parts:
+        if part.needs_vision:
+            result.append(part)
+            continue
+        joined: list[str] = []
+        for line in part.lines:
+            if pages_with[shape.get(line)] >= REPEATED_LINE_PAGES:
+                continue
+            before_number, before = split_typed_number(joined[-1]) if joined else ("", "")
+            if (joined and not split_typed_number(line)[0] and not joined[-1].endswith((".", "?", ":", ";", "!"))
+                    and (before_number or not _is_heading(before))):
+                joined[-1] = f"{joined[-1]} {line}"
+            else:
+                joined.append(line)
+        result.append(replace(part, lines=joined))
+    return result
 
 
 def load_image(data: bytes) -> list[PageBlocks]:

@@ -184,6 +184,17 @@ def test_a_running_header_on_every_page_of_a_four_page_file_keeps_the_section_as
     assert _groups(pages) == [("Access control",)] * 4
 
 
+def test_a_footer_without_a_page_number_never_glues_onto_the_last_question_of_a_page():
+    footer = "Acme Security Questionnaire"
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": ["1. Is MFA on for every admin account?", "2. Describe the backup process", footer]},
+        {"lines": ["3. Who approves access rights to the data centre?", "4. Describe the restore process", footer]},
+        {"lines": ["5. How often are the access rights of staff reviewed?", "6. Describe the retention policy", footer]}]))
+    assert [page.lines[-1] for page in pages] == ["2. Describe the backup process", "4. Describe the restore process",
+                                                  "6. Describe the retention policy"]
+    assert all(footer not in line for page in pages for line in page.lines)
+
+
 def test_the_same_line_on_both_pages_of_a_two_page_file_is_kept():
     pages = load_pdf_pages(pdf_bytes([
         {"lines": ["Access control", "1. Is MFA on for every admin account?"]},
