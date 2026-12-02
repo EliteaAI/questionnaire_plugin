@@ -525,7 +525,7 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
 def split_question(session: Session, project_id: int, run: Run, payload: Any) -> tuple[RunQuestion, RunQuestion]:
     """``{"id", "texts": [first, second]}``: the row keeps the first text and its number; the second text becomes
     the next row with a generated number. Both keep the contexts and the exclusion of the row they came from. A first
-    text other than the old one regroups the duplicate marks of the old and the new first text across the run; the
+    text other than the old one drops the translation, which no longer matches it, and regroups the duplicate marks of the old and the new first text across the run; the
     second text is always regrouped, so it is marked when it equals another question of the run."""
     body = _body(payload, {"id", "texts"})
     texts = body["texts"]
@@ -538,7 +538,9 @@ def split_question(session: Session, project_id: int, run: Run, payload: Any) ->
     keys = {normalise_text(second_text)}
     if reworded:
         keys |= _old_keys(session, project_id, run, [row.id]) | {normalise_text(first_text)}
-    row.text_original, row.text_english, row.review_state = first_text, None, "split"
+    if reworded:
+        row.text_original, row.text_english = first_text, None
+    row.review_state = "split"
     second = _new_row_after(session, project_id, run, row, text_original=second_text, client_number=number,
                             number_generated=True, review_state="split", excluded_by_user=row.excluded_by_user,
                             context_version_ids=list(row.context_version_ids or []))
@@ -549,7 +551,9 @@ def split_question(session: Session, project_id: int, run: Run, payload: Any) ->
 def add_row_contexts(session: Session, project_id: int, run: Run, payload: Any) -> int:
     """``{"ids", "context_ids"}``: add the current versions of the contexts to each row; the current version takes
     the place of an older one of the same context. Every row is checked, for the count and for the size limit of one
-    question, before any is written, so a row over a limit changes nothing."""
+    question, before any is written, so a row over a limit changes nothing. The size limit refuses a row only when its
+    question, run and file contexts pass the limit and are longer than before the call, so a row that is already over
+    the limit does not block the call by itself."""
     body = _body(payload, {"ids", "context_ids"})
     ids = _ids(body["ids"])
     version_ids = _version_ids(session, project_id, _context_ids(body["context_ids"]))
@@ -569,7 +573,8 @@ def add_row_contexts(session: Session, project_id: int, run: Run, payload: Any) 
                                      f"{MAX_CONTEXTS_PER_LEVEL} contexts")
         snapshot = {"limit": limit, "run": run.extra_context, "texts": texts,
                     "questions": {str(row.id): {"ids": wanted[row.id]}}}
-        if len(join_question_context(snapshot, row).text) > limit:
+        before = {**snapshot, "questions": {str(row.id): {"ids": held[row.id]}}}
+        if len(join_question_context(snapshot, row).text) > max(limit, len(join_question_context(before, row).text)):
             raise ReviewRefused(400, "the question, run and file contexts of question "
                                      f"{row.client_number or row.id} pass the size limit")
     for row in rows:

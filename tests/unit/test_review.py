@@ -894,6 +894,15 @@ def test_split_keeps_the_number_and_adds_a_generated_row(session_factory):
         assert (second.context_version_ids, second.excluded_by_user) == ([5], True)
 
 
+def test_split_that_keeps_the_first_text_keeps_its_translation(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Old?", text_english="Old in English?")
+        first, second = review.split_question(session, PROJECT, run, {"id": row.id, "texts": ["Old?", "More?"]})
+        assert (first.text_original, first.text_english, first.review_state) == ("Old?", "Old in English?", "split")
+        assert second.text_english is None
+
+
 @pytest.mark.parametrize("texts", [["only"], ["a", "b", "c"], "a b", ["a", ""], ["a", "x" * 4001], ["a", None]],
                          ids=["one", "three", "text", "empty", "over-cap", "none"])
 def test_split_refuses_bad_texts(session_factory, texts):
@@ -1113,6 +1122,21 @@ def test_row_contexts_count_every_block_of_the_row_and_change_no_row(session_fac
         # The run context is part of every row, so there the first row is already over.
         assert f"of question {'1' if where == 'run' else '2'} pass the size limit" in error.message
         assert (a.context_version_ids or [], full.context_version_ids or []) == ([], before)
+
+
+def test_row_contexts_take_a_row_that_is_already_over_the_limit_when_the_call_adds_nothing(session_factory):
+    with session_factory() as session:
+        set_setting(session, PROJECT, "context.max_chars_per_question", LIMIT, 7)
+        run = make_run(session)
+        big = make_sized_context(session, "Big", 3000)
+        small = make_sized_context(session, "Small", 1)
+        a = make_row(session, run, 1, context_version_ids=[version_of(session, big)])
+        same = {"ids": [a.id], "context_ids": [big.id]}
+        assert review.add_row_contexts(session, PROJECT, run, same) == 1
+        assert a.context_version_ids == [version_of(session, big)]
+        assert refused(review.add_row_contexts, session, PROJECT, run,
+                       {"ids": [a.id], "context_ids": [small.id]}).status == 400
+        assert a.context_version_ids == [version_of(session, big)]
 
 
 def test_row_contexts_without_a_setting_hold_the_default_limit(session_factory):

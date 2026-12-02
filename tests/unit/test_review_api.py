@@ -613,11 +613,13 @@ def test_every_review_write_needs_the_current_revision_and_adds_one(env, name):
     before = question_rows(sf, rid)
     missing = send_revision(c, call, None)
     assert missing.status_code == 400 and missing.get_json()["error"] == "revision is required: reload the page"
+    assert stored_lock(sf, rid) == (None, None)      # the missing revision rolled back the lock it took
     for stale in (0, 2, 4):
         refused = send_revision(c, call, stale)
         assert refused.status_code == 409, (stale, refused.get_json())
-    # Each refusal rolled back the lock it took, and nothing else changed.
-    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (None, None) and revision_of(sf, rid) == 3
+    # A stale revision keeps the renewal of the lock, and nothing else changed.
+    assert question_rows(sf, rid) == before and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+    assert revision_of(sf, rid) == 3
     done = send_revision(c, call, 3)
     assert done.status_code == (201 if name == "add" else 200), done.get_json()
     assert revision_of(sf, rid) == 4 and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
@@ -698,6 +700,24 @@ def test_a_stale_write_answers_409_with_the_current_revision_even_when_it_is_zer
     rid, ids = seed(sf)
     refused = send_revision(c, write_call("edit", rid, ids, 1), 5)
     assert refused.status_code == 409 and refused.get_json()["revision"] == 0, refused.get_json()
+
+
+def test_a_stale_write_by_the_holder_extends_the_lock_and_a_refused_body_does_not_change_it(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=3)
+    hold(sf, rid, EDITOR, 5, "Eddie Editor")
+    with sf() as s:
+        near_end = s.get(Run, rid).review_lock_until
+    stale = send_revision(c, write_call("edit", rid, ids, 1), 2)
+    assert stale.status_code == 409, stale.get_json()
+    with sf() as s:
+        extended = s.get(Run, rid).review_lock_until
+    assert extended > near_end and revision_of(sf, rid) == 3
+    method, path, _good = write_call("edit", rid, ids, 1)
+    bad = c.open(path, method=method, json={"text": ""}, headers=hdr(EDITOR), query_string={"revision": 3})
+    assert bad.status_code == 400, bad.get_json()
+    with sf() as s:
+        assert s.get(Run, rid).review_lock_until == extended and revision_of(sf, rid) == 3
 
 
 def test_question_contexts_in_review_need_the_current_revision_and_add_one(env):
@@ -786,7 +806,7 @@ def test_an_editor_whose_lock_expired_cannot_overwrite_the_change_of_another_edi
                     query_string={"revision": seen_by_editor})
     assert stale.status_code == 409 and stale.get_json()["revision"] == seen_by_editor + 1, stale.get_json()
     assert question_rows(sf, rid)[0][1] == "Admin change?" and revision_of(sf, rid) == seen_by_editor + 1
-    assert stored_lock(sf, rid) == (None, None)
+    assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
 
 
 @pytest.mark.parametrize("holder", [EDITOR, ADMIN], ids=["same-editor", "other-editor"])
@@ -821,7 +841,7 @@ def test_the_language_in_review_needs_the_current_revision_and_adds_one(env):
     for stale in (0, 2, 4):
         refused = send_revision(c, call, stale)
         assert refused.status_code == 409 and refused.get_json()["revision"] == 3, (stale, refused.get_json())
-    # Each refusal rolled back the lock it took, and nothing else changed.
+    # The language route rolls back the lock it took on each refusal.
     assert review_language_of(sf, rid) == ("de", None) and stored_lock(sf, rid) == (None, None)
     assert revision_of(sf, rid) == 3
     done = send_revision(c, call, 3)
