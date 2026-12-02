@@ -165,6 +165,43 @@ def test_a_footer_on_page_one_is_not_the_section_of_the_questions_on_page_two():
     assert groups == [("Access control",)] * 2 and heading == "Access control"
 
 
+def _groups(pages):
+    heading, groups = "", []
+    for page in pages:
+        read, heading = page_blocks(page, page.lines, heading)
+        groups += [block.headings for block in read.blocks]
+    return groups
+
+
+def test_a_running_header_on_every_page_of_a_four_page_file_keeps_the_section_as_the_group():
+    header = "Acme Security Questionnaire"
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": [header, "Access control", "1. Is MFA on for every admin account?"]},
+        {"lines": [header.upper(), "2. Who approves access rights to the data centre?"]},
+        {"lines": [header, "3. How often are the access rights of staff reviewed?"]},
+        {"lines": [header, "4. Are the access logs of the data centre kept for a year?"]}]))
+    assert all(header.lower() not in " ".join(page.lines).lower() for page in pages)
+    assert _groups(pages) == [("Access control",)] * 4
+
+
+def test_the_same_line_on_both_pages_of_a_two_page_file_is_kept():
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": ["Access control", "1. Is MFA on for every admin account?"]},
+        {"lines": ["Access control", "2. Who approves access rights to the data centre?"]}]))
+    assert [page.lines[0] for page in pages] == ["Access control", "Access control"]
+
+
+def test_a_numbered_question_that_repeats_on_many_pages_is_kept():
+    pages = load_pdf_pages(pdf_bytes([{"lines": ["1. Is there an owner for this section?"]} for _ in range(4)]))
+    assert [page.lines for page in pages] == [["1. Is there an owner for this section?"]] * 4
+
+
+def test_a_vision_page_keeps_a_repeated_line():
+    jpeg = jpeg_bytes(("1. Is there a policy?",))
+    pages = load_pdf_pages(pdf_bytes([{"jpeg": jpeg, "lines": ["Acme Questionnaire"]} for _ in range(3)]))
+    assert [page.lines for page in pages] == [["Acme Questionnaire"]] * 3
+
+
 def test_a_line_that_only_mentions_a_page_is_kept():
     page = _text_page("1. Is the policy on page 3 of the handbook still valid every year?")
     assert page.lines == ["1. Is the policy on page 3 of the handbook still valid every year?"]

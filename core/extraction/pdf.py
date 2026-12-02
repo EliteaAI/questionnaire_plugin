@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
 from pypdf import PdfReader
@@ -34,6 +35,7 @@ PAGE_IMAGE_NOT_SUPPORTED = "page_image_not_supported"
 KIND_PAGE = "page"
 MAX_HEADING_WORDS = 8
 MAX_HEADING_CHARS = 80
+REPEATED_LINE_PAGES = 3            # a short heading-shaped line on this many pages is a running header or footer
 HEADING_END = (".", ":", ";", "?", "!", ",")
 _JPEG_SIGNATURE = b"\xff\xd8\xff"
 _NON_SPACE = re.compile(r"\S")
@@ -161,6 +163,9 @@ def _page(number: int, pdf_page) -> PageBlocks:
 def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     """Read a PDF into one ``PageBlocks`` per page.
 
+    A short heading-shaped line (same text after trim and lower-case) on ``REPEATED_LINE_PAGES`` or more pages is a
+    running header or footer and is dropped from the text pages.
+
     Raises ``UnsafeWorkbook`` for a file that is not a PDF, an encrypted or unreadable PDF, and a PDF with more than
     ``MAX_PDF_PAGES`` pages (a page cut off silently would lose questions)."""
     check_pdf_header(data)
@@ -175,7 +180,16 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
         raise UnsafeWorkbook("not a readable PDF document") from exc
     if len(pages) > MAX_PDF_PAGES:
         raise UnsafeWorkbook(f"PDF has more than {MAX_PDF_PAGES} pages")
-    return [_page(number, pdf_page) for number, pdf_page in enumerate(pages, 1)]
+    parts = [_page(number, pdf_page) for number, pdf_page in enumerate(pages, 1)]
+    # A running header or footer with no page number repeats on many pages; as a heading it would replace the
+    # section of the questions below it. Text pages only: a vision page keeps its raw lines. Numbered lines
+    # never count, so a question that repeats in each section stays.
+    shape = {line: line.strip().lower() for part in parts for line in part.lines
+             if not split_typed_number(line)[0] and _is_heading(line)}
+    pages_with = Counter(key for part in parts for key in {shape[line] for line in part.lines if line in shape})
+    return [part if part.needs_vision else
+            replace(part, lines=[line for line in part.lines if pages_with[shape.get(line)] < REPEATED_LINE_PAGES])
+            for part in parts]
 
 
 def load_image(data: bytes) -> list[PageBlocks]:
