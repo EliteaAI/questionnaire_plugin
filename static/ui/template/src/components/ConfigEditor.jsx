@@ -134,7 +134,7 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
         <TextField
           id="config-guidance" multiline minRows={4} fullWidth value={form.guidance} onChange={event => set('guidance', event.target.value)}
           inputProps={{ maxLength: MAX_GUIDANCE_CHARS }} InputProps={{ readOnly }}
-          placeholder="How to answer, for example: Keep answers short and formal."
+          placeholder="Notes on how to answer. They are stored for later use and do not change answers yet."
           helperText={`${form.guidance.length.toLocaleString('en-US')} of ${MAX_GUIDANCE_CHARS.toLocaleString('en-US')} characters`}
           sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
         />

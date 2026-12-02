@@ -89,8 +89,8 @@ function CompareRow({ row }) {
 
 // A field-by-field comparison of two versions. `names` is {sources, contexts} for the readable text.
 function Compare({ id, versions, names, current }) {
-  const [from, setFrom] = useState(String(Math.max(1, current - 1)))
-  const [to, setTo] = useState(String(current))
+  const [from, setFrom] = useState(String(current > 1 ? current - 1 : current))
+  const [to, setTo] = useState(String(current > 1 ? current : current + 1))
   const [state, setState] = useState({ status: 'idle', rows: [], error: null })
 
   function run(event) {

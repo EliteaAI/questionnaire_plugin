@@ -93,21 +93,22 @@ def test_a_new_name_or_description_alone_is_a_rename_that_says_no_version_was_ma
     requests = configs["saveRequests"]
     notice = "Name and description saved. No new version was made."
     assert requests["text"] == notice
-    assert requests["renameName"] == {"renameOnly": True, "body": {"name": "Bänk 日本", "description": "For banks"}, "notice": notice}
-    assert requests["renameDescription"]["body"] == {"name": "Bank", "description": "New text"}
+    # only the changed field is sent, so the other one keeps what another user saved meanwhile
+    assert requests["renameName"] == {"renameOnly": True, "body": {"name": "Bänk 日本"}, "notice": notice}
+    assert requests["renameDescription"]["body"] == {"description": "New text"}
     # a blank description clears it
-    assert requests["clearDescription"]["body"] == {"name": "Bank", "description": None}
+    assert requests["clearDescription"]["body"] == {"description": None}
     # the message never names a version, and the body has no version field and no base_version
-    for key in ("renameName", "renameDescription", "clearDescription"):
+    for key, fields in (("renameName", {"name"}), ("renameDescription", {"description"}), ("clearDescription", {"description"})):
         assert requests[key]["renameOnly"] is True and requests[key]["notice"] == notice
-        assert set(requests[key]["body"]) == {"name", "description"}
+        assert set(requests[key]["body"]) == fields
         assert "version" not in requests[key]["notice"].replace("No new version", "")
 
 
 def test_a_rename_of_a_config_with_no_version_does_not_start_version_one(configs):
     requests = configs["saveRequests"]
     assert requests["renameNoVersion"] == {
-        "renameOnly": True, "body": {"name": "Still empty", "description": None}, "notice": requests["text"]}
+        "renameOnly": True, "body": {"name": "Still empty"}, "notice": requests["text"]}
     # a save with no change at all is still a new version, with the base version the form was loaded from
     assert requests["noChangeNoVersion"]["renameOnly"] is False
     assert requests["noChangeNoVersion"]["body"]["base_version"] == 0 and "name" not in requests["noChangeNoVersion"]["body"]
@@ -118,7 +119,8 @@ def test_any_other_change_makes_a_version_and_a_new_name_rides_along(configs):
     for key in ("renameAndGuidance", "renameAndNote", "renameAndReferences", "deletedContext"):
         request = requests[key]
         assert request["renameOnly"] is False and request["notice"] is None, key
-        assert request["body"]["base_version"] == 2 and request["body"]["name"] == "Other" and request["body"]["description"] == "For banks"
+        # the new name rides along; the description was not changed, so it is not sent
+        assert request["body"]["base_version"] == 2 and request["body"]["name"] == "Other" and "description" not in request["body"], key
     assert requests["renameAndGuidance"]["body"]["guidance"] == "Be short"
     assert requests["renameAndNote"]["body"]["change_note"] == "why"
     assert requests["renameAndReferences"]["body"]["answer_settings"]["max_references"] == 5
@@ -253,6 +255,18 @@ def test_a_config_with_sources_fixes_the_run_sources_and_the_picker_is_the_fallb
         {"fromConfig": False, "ids": [1, 2]}, {"fromConfig": False, "ids": [1]},
         {"fromConfig": False, "ids": [3]}, {"fromConfig": True, "ids": [7, 8]},
     ]
+
+
+def test_a_refused_create_reloads_the_config_only_when_the_config_fixes_the_sources(configs):
+    refused, no_config, server_error, no_text, no_error = configs["createFailure"]
+    hint = "The config may have changed since you opened this page. Check its sources and press Create again."
+    assert refused == {"reload": True, "message": f"unknown sources: [7] {hint}"}
+    # a 400 with no config that fixes the sources, and a 500, keep the server text and do not reload
+    assert no_config == {"reload": False, "message": "unknown sources: [7]"}
+    assert server_error == {"reload": False, "message": "Server error"}
+    # a 400 with no text still gives the hint; a missing error gives no reload
+    assert no_text == {"reload": True, "message": hint}
+    assert no_error == {"reload": False, "message": ""}
 
 
 def test_a_run_from_a_config_sends_the_config_sources_and_drops_picker_leftovers(configs):

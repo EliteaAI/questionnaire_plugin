@@ -150,15 +150,18 @@ export const RENAME_NOTICE = 'Name and description saved. No new version was mad
 // What Save sends for a saved config. Only a new name or description, with every version field as loaded, is a rename:
 // the server changes the config and makes no version, and `base_version` is not needed. Any other change, or no change at all,
 // is a new version, and a new name or description rides in the same body. A deleted context counts as a change, because
-// a save removes it from the version.
+// a save removes it from the version. Only the field the user changed is sent, so the other field keeps the value that
+// another user may have saved since this form was loaded. A description cleared to blank is sent as null.
 export function saveRequest(form, config, defaults) {
   const name = (form.name || '').trim()
   const description = (form.description || '').trim() || null
-  const renamed = name !== (config?.name || '') || description !== ((config?.description || '').trim() || null)
+  const nameChanged = name !== (config?.name || '')
+  const descriptionChanged = description !== ((config?.description || '').trim() || null)
+  const changed = { ...(nameChanged ? { name } : {}), ...(descriptionChanged ? { description } : {}) }
   const loaded = formFromConfig(config, defaults)
   const versionChanged = loaded.skippedContexts.length > 0 || JSON.stringify(versionFields(loaded)) !== JSON.stringify(versionFields(form))
-  if (renamed && !versionChanged) return { renameOnly: true, body: { name, description } }
-  return { renameOnly: false, body: { ...saveBody(form, config.current_version), ...(renamed ? { name, description } : {}) } }
+  if ((nameChanged || descriptionChanged) && !versionChanged) return { renameOnly: true, body: changed }
+  return { renameOnly: false, body: { ...saveBody(form, config.current_version), ...changed } }
 }
 
 // The message above the form after a save. A new version needs none: the page shows the new version number.
@@ -270,6 +273,14 @@ export function runSources(config, picked) {
   const fromConfig = config?.latest?.sources || []
   if (fromConfig.length > 0) return { fromConfig: true, ids: [...fromConfig] }
   return { fromConfig: false, ids: [...(picked || [])] }
+}
+
+// What the New run page does when creating the draft fails. A 400 while the config fixes the sources means the config
+// may have changed since the page loaded it (a source gone), so the page loads it again. The user presses Create again.
+export function createFailure(err, fromConfig) {
+  const text = err?.message || ''
+  if (err?.status !== 400 || !fromConfig) return { reload: false, message: text }
+  return { reload: true, message: `${text} The config may have changed since you opened this page. Check its sources and press Create again.`.trim() }
 }
 
 export function runBody({ name, config, picked, extra }) {

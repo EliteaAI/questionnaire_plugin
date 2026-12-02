@@ -9,7 +9,7 @@ import Field from '../components/Field.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import Stepper from '../components/Stepper.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet, apiPost, uploadToPlatform } from '../lib/api.js'
-import { runBody, runSources } from '../lib/configs.js'
+import { createFailure, runBody, runSources } from '../lib/configs.js'
 import { formatDate, formatSize } from '../lib/format.js'
 
 // Same limit as the backend: a context text is at most 20,000 characters.
@@ -25,6 +25,8 @@ export default function NewRunPage({ me, configId = null }) {
   // The chosen config: its id as text ('' for none), and its latest version once loaded.
   const [configChoice, setConfigChoice] = useState(configId ?? '')
   const [config, setConfig] = useState({ status: 'idle', detail: null, error: null })
+  // Counts the loads the page asks for after a refused create, so the config is read again.
+  const [configReload, setConfigReload] = useState(0)
   const [name, setName] = useState('')
   const [sourceIds, setSourceIds] = useState([])
   const [extra, setExtra] = useState('')
@@ -77,7 +79,7 @@ export default function NewRunPage({ me, configId = null }) {
         })
       })
     return () => controller.abort()
-  }, [configChoice])
+  }, [configChoice, configReload])
 
   const locked = busy || draft != null
   // A config that lists sources fixes them; the picked sources only count with no config or a config without sources.
@@ -94,11 +96,15 @@ export default function NewRunPage({ me, configId = null }) {
   async function start() {
     setBusy(true)
     setError(null)
+    // Only a refused create reloads the config: a later step fails for other reasons.
+    let creating = false
     try {
       let current = draft
       if (current == null) {
         const body = { ...runBody({ name, config: config.detail, picked: sourceIds, extra }), review_questions: review || undefined }
+        creating = true
         const run = await apiPost('/runs', body)
+        creating = false
         current = { id: run.id, upload: run.upload }
         setDraft(current)
       }
@@ -118,7 +124,9 @@ export default function NewRunPage({ me, configId = null }) {
       await apiPost(`/runs/${id}/start`)
       window.location.hash = `runs/${id}`
     } catch (err) {
-      setError(err.message)
+      const failure = creating ? createFailure(err, chosen.fromConfig) : { reload: false, message: err.message }
+      setError(failure.message)
+      if (failure.reload) setConfigReload(count => count + 1)
       setProgress(null)
       setBusy(false)
     }

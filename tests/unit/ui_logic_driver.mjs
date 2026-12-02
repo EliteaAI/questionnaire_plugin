@@ -141,6 +141,13 @@ function configsAnswers() {
       configs.runSources(null, [1, 2]), configs.runSources({ latest: null }, [1]), configs.runSources({ latest: { sources: [] } }, [3]),
       configs.runSources({ latest: { sources: [7, 8] } }, [1, 2]),
     ],
+    createFailure: [
+      configs.createFailure({ status: 400, message: 'unknown sources: [7]' }, true),
+      configs.createFailure({ status: 400, message: 'unknown sources: [7]' }, false),
+      configs.createFailure({ status: 500, message: 'Server error' }, true),
+      configs.createFailure({ status: 400 }, true),
+      configs.createFailure(null, true),
+    ],
     runBody: [
       configs.runBody({ name: ' Q1 ', config: { id: 4, latest: { sources: [7] } }, picked: [1], extra: ' ' }),
       configs.runBody({ name: 'Q2', config: null, picked: [1, 2], extra: 'bank' }),
