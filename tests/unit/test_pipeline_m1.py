@@ -793,6 +793,39 @@ def test_an_exact_repeat_on_another_page_points_at_the_first_question(session_fa
         assert first.duplicate_of_id is None and repeat.duplicate_of_id == first.id
 
 
+def test_a_page_group_loads_only_the_saved_rows_of_its_own_file_and_goes_on_after_the_rows_of_the_run(
+        session_factory, monkeypatch):
+    from sqlalchemy import event
+
+    from plugins.questionnaire_plugin.core.pipeline.extract import ExtractStage
+
+    data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]}])
+    srv = services(files={"scan.pdf": data})
+    run_id, _ = _run(session_factory, srv, data, name="scan.pdf")
+    with session_factory() as s:
+        s.add(RunQuestion(project_id=P, run_id=run_id, ordinal=1, client_number="gen-1", number_generated=True,
+                          text_original="Who owns the other file?", location={"file": "other.pdf", "sheet": "Page 1", "row": 1}))
+        s.commit()
+    loaded, persist = [], ExtractStage._persist
+
+    def count_loads(target, context):
+        loaded.append(target.location.get("file"))
+
+    def persist_counting_loads(*args, **kwargs):
+        event.listen(RunQuestion, "load", count_loads)
+        try:
+            return persist(*args, **kwargs)
+        finally:
+            event.remove(RunQuestion, "load", count_loads)
+
+    monkeypatch.setattr(ExtractStage, "_persist", persist_counting_loads)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert "other.pdf" not in loaded
+    with session_factory() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        assert [(q.ordinal, q.client_number) for q in rows] == [(1, "gen-1"), (2, "1.")]
+
+
 def test_a_pause_in_the_second_page_group_resumes_at_the_first_unsaved_page(session_factory):
     texts = [f"Is control {n} in place?" for n in range(1, 13)]
     texts[11] = texts[0]                                                  # page 12 repeats page 1, in the other group

@@ -414,7 +414,7 @@ def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
     payload, result = llm.complete_json(messages, model=model, max_tokens=200)
     if stats is not None:
         count_result(stats, result)
-    code =str((payload or {}).get("language", "")).lower().strip() if isinstance(payload, dict) else ""
+    code = str((payload or {}).get("language", "")).lower().strip() if isinstance(payload, dict) else ""
     votes = (payload or {}).get("votes") if isinstance(payload, dict) else None
     if stats is not None and isinstance(votes, dict):
         stats.language_votes = {str(k): int(v) for k, v in votes.items() if isinstance(v, (int, float))}

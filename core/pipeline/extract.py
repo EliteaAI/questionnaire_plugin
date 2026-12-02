@@ -216,11 +216,9 @@ class ExtractStage:
         number of exact duplicates."""
         with ctx.session_factory() as session:
             rows = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id)
-            if pages_saved is None:
-                start, prior = rows.count(), []
-            else:
-                saved = rows.order_by(RunQuestion.ordinal).all()
-                start, prior = len(saved), [r for r in saved if (r.location or {}).get("file") == name]
+            start, prior = rows.count(), []
+            if pages_saved is not None:
+                prior = rows.filter(RunQuestion.location["file"].as_string() == name).order_by(RunQuestion.ordinal).all()
             assign_numbers(questions, sum(1 for r in prior if r.number_generated))
             seen: dict[str, dict] = {}
             for r in prior:
