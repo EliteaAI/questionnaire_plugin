@@ -143,6 +143,11 @@ class _FakeObject:
         return self._data
 
 
+class _FakeTable(dict):
+    def get_object(self):
+        return self
+
+
 class _FakeContents:
     def __init__(self, operations):
         self.operations = operations
@@ -150,7 +155,7 @@ class _FakeContents:
 
 class _FakePage:
     def __init__(self, names, table):
-        self._resources = _FakeObject({"/XObject": _FakeObject(table)})
+        self._resources = _FakeObject({"/XObject": _FakeTable(table)})
         self._contents = _FakeContents([([name], b"Do") for name in names])
 
     def get(self, key):
