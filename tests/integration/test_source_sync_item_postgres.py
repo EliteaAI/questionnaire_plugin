@@ -4,11 +4,18 @@ Needs QUESTIONNAIRE_TEST_DATABASE_URL."""
 import os
 
 import pytest
-from sqlalchemy import inspect, select, text
-
-from plugins.questionnaire_plugin.core.db.base import make_engine, make_session_factory, utcnow
+from plugins.questionnaire_plugin.core.db.base import (
+    make_engine,
+    make_session_factory,
+    utcnow,
+)
 from plugins.questionnaire_plugin.core.db.migrate import downgrade_base, upgrade_head
-from plugins.questionnaire_plugin.core.db.models import Source, SourceSync, SourceSyncItem
+from plugins.questionnaire_plugin.core.db.models import (
+    Source,
+    SourceSync,
+    SourceSyncItem,
+)
+from sqlalchemy import inspect, select, text
 
 DB_URL = os.environ.get("QUESTIONNAIRE_TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.integration

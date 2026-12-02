@@ -2690,7 +2690,7 @@ def test_added_items_index_without_a_clean_and_remove_no_index(session_factory, 
     assert (outcome.status, outcome.decision) == ("running", "add_only")
     assert _names(fake) == [_listing_tool(source_type), "check_for_changes", "index_data"]
     assert fake.started_tasks[-1][2]["clean_index"] is False
-    checked = [c for c in _toolkit_calls(fake, checks=True) if c["tool_name"] == "check_for_changes"][0]
+    checked = next(c for c in _toolkit_calls(fake, checks=True) if c["tool_name"] == "check_for_changes")
     assert set(checked["tool_params"]) == {"index_name"} and checked["await_response"] is True
 
 

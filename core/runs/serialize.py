@@ -7,7 +7,12 @@ from typing import Any
 
 from ..contexts.service import MAX_CONTEXT_CHARS
 from ..db.models import Run
-from ..sources.service import DECISION_CHECK_FAILED, DECISION_IN_USE, DECISION_TOOLKIT_INDEX, DECISION_UP_TO_DATE
+from ..sources.service import (
+    DECISION_CHECK_FAILED,
+    DECISION_IN_USE,
+    DECISION_TOOLKIT_INDEX,
+    DECISION_UP_TO_DATE,
+)
 
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
