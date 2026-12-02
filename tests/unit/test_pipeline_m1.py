@@ -2,6 +2,7 @@
 sync → extract → answer (R0) → export, plus pause and resume behaviour."""
 
 import pytest
+from sqlalchemy import event
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
@@ -977,3 +978,52 @@ def test_a_hit_without_a_usable_name_is_kept(session_factory, meta):
 
 def test_no_removed_item_leaves_the_hits_alone(session_factory):
     assert len(_search(session_factory, [_hit(name="A.docx")], [_item(1, "/a/A.docx", "A.docx")])) == 1
+
+
+def _catalog_reads_of_an_answering_stage(session_factory, question_count):
+    """Run the answering stage over ``question_count`` questions and a source with one removed item and one live
+    item; return how many SELECT statements read ``catalog_item`` and the number of search calls the stage made."""
+    srv = services()
+    srv.platform.create_toolkit(P, toolkit_type="jira", name="questionnaire-src-1", settings={})
+    srv.platform.search_results = [_hit(name="Old.docx"), _hit(name="New.docx")]
+    with session_factory() as s:
+        source = Source(project_id=P, name="Docs", type="uploaded_files", scope={}, status="ok", toolkit_id=1)
+        s.add(source)
+        s.flush()
+        source.index_name = f"qsrc{source.id}"
+        s.add_all([_item(source.id, "/a/Old.docx", "Old.docx", removed=True), _item(source.id, "/a/New.docx", "New.docx")])
+        run = Run(project_id=P, name="docs", status=lifecycle.QUEUED, source_ids=[source.id], worker_credential=b"fake",
+                  language="en", sources_snapshot={str(source.id): {"name": "Docs", "toolkit_id": 1,
+                                                                    "index_name": source.index_name}})
+        s.add(run)
+        s.flush()
+        s.add_all([RunQuestion(project_id=P, run_id=run.id, ordinal=n, client_number=str(n), text_original=f"question {n}?",
+                               location={}) for n in range(1, question_count + 1)])
+        s.commit()
+        run_id = run.id
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
+    reads = []
+
+    def count_catalog_reads(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().lower().startswith("select") and "catalog_item" in statement.lower():
+            reads.append(statement)
+
+    engine = session_factory().get_bind()
+    event.listen(engine, "before_cursor_execute", count_catalog_reads)
+    try:
+        AnsweringStage().execute(ctx)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_catalog_reads)
+    with session_factory() as s:
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == question_count
+    return len(reads), len([c for c in srv.platform.calls if c[0] == "search_index"])
+
+
+def test_the_catalog_is_read_the_same_number_of_times_for_one_question_and_for_many(session_factory):
+    one_reads, one_searches = _catalog_reads_of_an_answering_stage(session_factory, 1)
+    many_reads, many_searches = _catalog_reads_of_an_answering_stage(session_factory, 7)
+    assert one_reads >= 1
+    assert many_searches > one_searches      # the per-question search ran more often, so a read inside it would show
+    assert many_reads == one_reads

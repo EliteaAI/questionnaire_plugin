@@ -117,13 +117,16 @@ def test_two_runs_in_a_row_on_an_unchanged_source_both_show_sources_up_to_date(s
 def test_a_run_that_added_a_page_shows_sources_synced_and_not_up_to_date(session_factory, sqlite_url):
     fake, sid = _checked_source(session_factory, "jira", _report("add_only", counts={"added": 1}))
     fake.tool_results[_listing_tool("jira")] = _listing_reply("jira", 1, 2, 3)
-    fake.index_states[1] = [IndexMeta(state="completed", indexed=3, total=3)]
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        name, toolkit_id = source.name, source.toolkit_id
+    fake.index_states[toolkit_id] = [IndexMeta(state="completed", indexed=3, total=3)]
     run_id, _waits = _run_the_stage(session_factory, fake, sid)
     assert len(fake.started_tasks) == 1
     client = _client(session_factory, sqlite_url, fake)
     summary = client.get(f"/backend/runs/{run_id}", headers=hdr(VIEWER)).get_json()["sources_summary"]
     assert summary["up_to_date"] is False and summary["title"] == "Sources synced"
-    assert summary["lines"] == [f"{summary['lines'][0].split(':')[0]}: 1 added"]
+    assert summary["lines"] == [f"{name}: 1 added"]
 
 
 def _two_listed_sources(session_factory):
@@ -175,7 +178,8 @@ def test_the_items_of_a_finished_run_do_not_change_when_the_source_changes_later
     before = client.get(url, headers=hdr(VIEWER)).get_json()
     fake.tool_results[_listing_tool("jira")] = _listing_reply("jira", 1, 2, 3)
     fake.tool_results["check_for_changes"] = _report("add_only", counts={"added": 1})
-    fake.index_states[1] = [IndexMeta(state="completed", indexed=3, total=3)]
+    with session_factory() as s:
+        fake.index_states[s.get(Source, sid).toolkit_id] = [IndexMeta(state="completed", indexed=3, total=3)]
     _sync(session_factory, fake, sid)
     after = client.get(url, headers=hdr(VIEWER)).get_json()
     assert before["total"] == after["total"] == 2
