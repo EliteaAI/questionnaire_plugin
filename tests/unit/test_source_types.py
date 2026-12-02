@@ -20,7 +20,11 @@ from plugins.questionnaire_plugin.core.pipeline.stages import (
 )
 from plugins.questionnaire_plugin.core.pipeline.sync import SyncFailed, SyncStage
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
-from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformError
+from plugins.questionnaire_plugin.core.platform.errors import (
+    BudgetExceeded,
+    CredentialExpired,
+    PlatformError,
+)
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run

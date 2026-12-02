@@ -48,7 +48,13 @@ from ..db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name
-from ..platform.errors import BudgetExceeded, CredentialExpired, NotFound, PlatformError, PlatformTimeout
+from ..platform.errors import (
+    BudgetExceeded,
+    CredentialExpired,
+    NotFound,
+    PlatformError,
+    PlatformTimeout,
+)
 from ..runs import lifecycle
 
 log = logging.getLogger(__name__)
