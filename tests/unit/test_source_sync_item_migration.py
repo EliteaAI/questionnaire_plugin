@@ -51,6 +51,13 @@ def test_downgrade_drops_the_indexes_then_the_table():
     assert sql.index("DROP INDEX ix_source_sync_item_project_id") < sql.index("DROP TABLE source_sync_item")
 
 
+def test_migration_exports_the_four_alembic_names():
+    module = _load()
+    assert set(module.__all__) == {"revision", "down_revision", "branch_labels", "depends_on"}
+    for name in module.__all__:
+        assert hasattr(module, name)
+
+
 def test_migration_follows_0006_and_matches_the_model():
     module = _load()
     assert module.down_revision == "0006_catalog_item_search" and module.revision == "0007_source_sync_item"

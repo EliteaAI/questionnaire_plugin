@@ -12,7 +12,10 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-# Alembic reads these four names from the module by attribute; no code here uses them.
+# Alembic reads these four names from the module by attribute; no code here uses them, so
+# __all__ lists them as the module's public names for the unused-variable scanners.
+__all__ = ["revision", "down_revision", "branch_labels", "depends_on"]
+
 revision: str = "0007_source_sync_item"  # NOSONAR
 down_revision: str | None = "0006_catalog_item_search"  # NOSONAR
 branch_labels: str | Sequence[str] | None = None  # NOSONAR
