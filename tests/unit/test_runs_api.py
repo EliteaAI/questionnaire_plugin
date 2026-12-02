@@ -155,13 +155,23 @@ def test_files_start_and_credential_capture(env):
 def test_word_files_are_registered_and_other_formats_refused(env):
     c, fake, _sf = env
     rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
-    for name in ("q.pdf", "q.doc", "q.docx.exe"):
+    for name in ("q.doc", "q.docx.exe", "q.gif", "q.pdf.txt", "q.PDFX"):
         refused = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": name}]}, headers=hdr(EDITOR))
         assert refused.status_code == 400, refused.get_data(as_text=True)
     fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/q.docx", b"PK")
     ok = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": "q.docx"}]}, headers=hdr(EDITOR))
     assert ok.status_code == 201, ok.get_data(as_text=True)
     assert ok.get_json()["files"] == [{"name": "q.docx", "size": 2}]
+
+
+@pytest.mark.parametrize("name", ["q.pdf", "scan.PDF", "shot.png", "shot.jpg", "Shot.JPEG"])
+def test_pdf_and_screenshot_files_are_registered(env, name):
+    c, fake, _sf = env
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    fake.upload_artifact(P1, "questionnaire-1-runs", f"runs/{rid}/input/{name}", b"data")
+    ok = c.post(f"/backend/runs/{rid}/files", json={"files": [{"name": name}]}, headers=hdr(EDITOR))
+    assert ok.status_code == 201, ok.get_data(as_text=True)
+    assert ok.get_json()["files"] == [{"name": name, "size": 4}]
 
 
 SKIPPED = [{"location": {"file": "q.docx", "sheet": "Text", "row": 1}, "text": "Instructions", "reason": "heading"}]
