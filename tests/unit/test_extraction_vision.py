@@ -18,6 +18,7 @@ from plugins.questionnaire_plugin.core.platform.errors import (
     CredentialExpired,
     GovernanceRefused,
     PlatformError,
+    PlatformTimeout,
     PlatformUnavailable,
 )
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient, LlmJsonError
@@ -81,6 +82,19 @@ def test_a_retryable_error_is_retried_with_backoff_then_succeeds_and_counts_the_
     llm = FakeLlmClient([json.dumps({"lines": ["ok"]})], fail_with=PlatformUnavailable("502"), fail_times=2)
     transcript, stats, slept = _page(llm, retries=3)
     assert transcript.lines == ["ok"] and slept == [2.0, 5.0] and stats.window_retries == 2 and stats.model_calls == 1
+
+
+def test_a_timeout_is_retried_once_then_succeeds():
+    llm = FakeLlmClient([json.dumps({"lines": ["ok"]})], fail_with=PlatformTimeout("slow"), fail_times=1)
+    transcript, stats, slept = _page(llm)
+    assert transcript.lines == ["ok"] and slept == [2.0] and stats.window_retries == 1
+
+
+def test_a_timeout_every_time_gives_page_failed_after_the_retry_count():
+    llm = FakeLlmClient(fail_with=PlatformTimeout("slow"))
+    transcript, _, slept = _page(llm, retries=2)
+    assert transcript.reason == PAGE_FAILED and "timeout" in transcript.detail
+    assert len(llm.calls) == 3 and slept == [2.0, 5.0]
 
 
 def test_a_bad_json_answer_is_retried():

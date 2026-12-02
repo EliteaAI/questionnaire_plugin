@@ -18,6 +18,7 @@ from ..platform.errors import (
     CredentialExpired,
     GovernanceRefused,
     PlatformError,
+    PlatformTimeout,
 )
 from ..platform.llm import LlmJsonError, image_part
 from .questions import STATS_LOCK, ExtractionStats, count_result
@@ -69,7 +70,8 @@ def transcribe_page(
 ) -> Transcript:
     """One vision call for a page, retried like an answering batch.
 
-    A retryable ``PlatformError`` or ``LlmJsonError`` is retried up to ``retries`` times, waiting ``backoff[n]``
+    A retryable ``PlatformError``, a ``PlatformTimeout`` (not flagged retryable, but a vision call is slow and a
+    second try often passes) or an ``LlmJsonError`` is retried up to ``retries`` times, waiting ``backoff[n]``
     seconds; a refusal by policy, a spent retry count and a non-retryable error give a ``page_failed`` transcript,
     and an image over the size cap gives ``image_too_large``. ``CredentialExpired`` and ``BudgetExceeded`` are
     raised again (they are subclasses of ``PlatformError``, so they are caught first), and ``check`` raises
@@ -90,7 +92,7 @@ def transcribe_page(
         except GovernanceRefused as exc:
             return Transcript(reason=PAGE_FAILED, detail=f"refused by the platform: {exc.detail}")
         except PlatformError as exc:
-            if not exc.retryable or attempt >= retries:
+            if not (exc.retryable or isinstance(exc, PlatformTimeout)) or attempt >= retries:
                 return Transcript(reason=PAGE_FAILED, detail=f"{exc.kind}: {exc.detail}"[:500])
             with STATS_LOCK:
                 stats.window_retries += 1
