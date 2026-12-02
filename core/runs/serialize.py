@@ -7,6 +7,7 @@ from typing import Any
 
 from ..contexts.service import MAX_CONTEXT_CHARS
 from ..db.models import Run
+from ..sources.service import DECISION_CHECK_FAILED, DECISION_IN_USE, DECISION_TOOLKIT_INDEX, DECISION_UP_TO_DATE
 
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
@@ -15,6 +16,36 @@ MAX_NAME_LENGTH = 255
 
 def _iso(value: dt.datetime | None) -> str | None:
     return value.isoformat() if value else None
+
+
+# Decisions that mean the run indexed nothing.
+UNCHANGED_DECISIONS = (DECISION_UP_TO_DATE, DECISION_TOOLKIT_INDEX)
+
+_REUSE_LINES = {DECISION_IN_USE: "another run is using the source, last index used",
+                DECISION_CHECK_FAILED: "change check failed, last index used"}
+
+
+def _source_line(entry: dict[str, Any]) -> str:
+    """One line per source of the run, built here so the runs list and the run page read the same words."""
+    name = str(entry.get("name") or "Source")
+    decision = entry.get("decision")
+    if decision in _REUSE_LINES:
+        return f"{name}: {_REUSE_LINES[decision]}"
+    if decision in UNCHANGED_DECISIONS:
+        return f"{name}: up to date"
+    counts = [f"{entry[key]} {key}" for key in ("added", "changed", "removed") if isinstance(entry.get(key), int) and entry[key]]
+    return f"{name}: {', '.join(counts) if counts else 'synced'}"
+
+
+def sources_summary(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    """What the run did with its sources: a title, ``up_to_date`` when it indexed nothing, and one line per source.
+
+    A run with no source in its snapshot yet has no lines.
+    """
+    entries = [entry for entry in (snapshot or {}).values() if isinstance(entry, dict)]
+    unchanged = bool(entries) and all(entry.get("decision") in UNCHANGED_DECISIONS for entry in entries)
+    return {"up_to_date": unchanged, "title": "Sources up to date" if unchanged else "Sources synced",
+            "lines": [_source_line(entry) for entry in entries]}
 
 
 def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int | None = None,
@@ -49,6 +80,7 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
         "files_count": len(run.files or []),
         "source_ids": list(run.source_ids or []),
         "sources": dict(run.sources_snapshot or {}),
+        "sources_summary": sources_summary(run.sources_snapshot),
         "extra_context": run.extra_context,
         "exports": exports or [],
         # where the browser uploads questionnaire files (platform artifacts API, same origin as the UI)

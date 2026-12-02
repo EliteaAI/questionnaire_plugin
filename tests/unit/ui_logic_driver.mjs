@@ -1,6 +1,6 @@
 // Runs the pure helpers of the UI and prints one JSON object. The pytest file test_ui_logic.py reads it.
 import { tokensForCredential } from '../../static/ui/template/src/lib/oauthTokens.js'
-import { clampPage, isSyncStillRunning } from '../../static/ui/template/src/lib/syncState.js'
+import { clampPage, isSyncStillRunning, itemsNote } from '../../static/ui/template/src/lib/syncState.js'
 
 const NOW = 1_000_000
 const store = value => ({ getItem: () => JSON.stringify(value) })
@@ -26,4 +26,12 @@ console.log(JSON.stringify({
     isSyncStillRunning({ status: 504, body: { ok: false, error: 'x' } }),
   ],
   stillRunningNone: [isSyncStillRunning(null), isSyncStillRunning(undefined), isSyncStillRunning(new Error('x'))],
+  itemsNote: [
+    itemsNote({ listed: true, total: 120, offset: 50, items: new Array(50).fill({}) }),
+    itemsNote({ listed: true, total: 3, offset: 0, items: [{}, {}, {}] }),
+    itemsNote({ listed: true, total: 0, offset: 0, items: [] }),
+    itemsNote({ listed: true, total: 5, offset: 10, items: [] }),
+    itemsNote({ listed: false, total: 0, offset: 0, items: [] }),
+    itemsNote(null),
+  ],
 }))

@@ -43,6 +43,17 @@ def test_only_a_gateway_timeout_counts_as_a_sync_still_running(answers):
     assert answers["stillRunningNone"] == [False, False, False]
 
 
+def test_the_items_note_names_the_range_an_empty_source_and_a_missing_list(answers):
+    assert answers["itemsNote"] == [
+        "Items 51-100 of 120",
+        "Items 1-3 of 3",
+        "The source had no items.",
+        "No items on this page, 5 in all.",
+        "No item list was kept for this sync.",
+        "No item list was kept for this sync.",
+    ]
+
+
 def test_a_gateway_error_with_a_json_body_is_a_real_failure(answers):
     # 502 with a body is false; 502 and 504 without a body are true; 504 with a body is false
     assert answers["stillRunningBody"] == [False, True, True, False]

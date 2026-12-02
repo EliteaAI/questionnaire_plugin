@@ -11,12 +11,10 @@ from ..db.models import Run, Source, SourceSync
 from ..db.scoped import scoped_get, scoped_query, scoped_select
 from ..runs import lifecycle
 from ..runs.leasing import fenced_update
-from ..runs.serialize import MAX_SOURCES_PER_RUN
+from ..runs.serialize import MAX_SOURCES_PER_RUN, UNCHANGED_DECISIONS
 from ..sources.service import (
     DECISION_CHECK_FAILED,
     DECISION_IN_USE,
-    DECISION_TOOLKIT_INDEX,
-    DECISION_UP_TO_DATE,
     INDEX_OK_STATUSES,
     SOURCE_TYPE_CONFLUENCE,
     SOURCE_TYPE_JIRA,
@@ -39,9 +37,6 @@ DEFAULT_PARALLEL_SOURCES = 3
 
 # A run that kept the index of an earlier sync because it could not check or take the source.
 REUSED_DECISIONS = (DECISION_IN_USE, DECISION_CHECK_FAILED)
-# Decisions that mean the run indexed nothing.
-UNCHANGED_DECISIONS = (DECISION_UP_TO_DATE, DECISION_TOOLKIT_INDEX)
-
 SAVED, RUNNING, WAIT = "saved", "running", "wait"
 
 

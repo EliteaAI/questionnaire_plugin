@@ -70,7 +70,7 @@ export default function ResultsSection({ run }) {
         selected={status}
         onSelect={live ? undefined : key => { setStatus(prev => (prev === key ? 'all' : key)); setOffset(0) }}
       />
-      {!live && <SourcesUsed sources={run.sources} inline />}
+      {!live && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} inline />}
       {!live && (
         <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'flex-end' }}>
           <Field id="r-status" label="Status" sx={{ width: 170 }}>
