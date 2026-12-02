@@ -14,7 +14,7 @@ from alembic import op
 
 # Alembic reads these four names from the module by attribute; no code here uses them, so
 # __all__ lists them as the module's public names for the unused-variable scanners.
-__all__ = ["revision", "down_revision", "branch_labels", "depends_on"]
+__all__ = ["branch_labels", "depends_on", "down_revision", "revision"]
 
 revision: str = "0007_source_sync_item"  # NOSONAR
 down_revision: str | None = "0006_catalog_item_search"  # NOSONAR
