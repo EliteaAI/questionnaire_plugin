@@ -48,7 +48,7 @@ from ..db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name
-from ..platform.errors import NotFound, PlatformError, PlatformTimeout
+from ..platform.errors import BudgetExceeded, CredentialExpired, NotFound, PlatformError, PlatformTimeout
 from ..runs import lifecycle
 
 log = logging.getLogger(__name__)
@@ -509,7 +509,8 @@ class SourceService:
 
         For uploaded files the catalog is written here, from the listing ``index_data`` is started for. With trigger
         ``run`` a platform error before the decision (the toolkit, the listing, the index state) raises
-        ``ChangeCheckFailed``, so the run can keep a usable index.
+        ``ChangeCheckFailed``, so the run can keep a usable index. An expired credential or a used-up budget
+        is raised unchanged, so the run pauses.
         """
         listers = {SOURCE_TYPE_SHAREPOINT: self._list_sharepoint, SOURCE_TYPE_CONFLUENCE: self._list_confluence,
                    SOURCE_TYPE_JIRA: self._list_jira}
@@ -531,7 +532,7 @@ class SourceService:
                 raise SourceError("the source has no files to index")
             decision, check, meta = self._decide_uploaded(session, project_id, source, files, clean=bool(clean))
         except PlatformError as exc:
-            if trigger == TRIGGER_RUN:
+            if trigger == TRIGGER_RUN and _is_check_trouble(exc):
                 raise ChangeCheckFailed(_error_text(exc)) from exc
             raise
         if decision == DECISION_CLEAN and trigger == TRIGGER_RUN:
@@ -907,13 +908,14 @@ class SourceService:
         """Free the slot of a sync that never started (own commit, see above).
 
         The error is stored on the source, except with ``keep_index_status`` for a source whose old
-        index is fine: the sync did not touch that index, so the row keeps its status and error and
-        the caller gets the message from the exception. With ``owner``, the source is written only while
+        index is fine (``ok``, ``partial`` or ``settings_changed``): the sync did not touch that index,
+        so the row keeps its status and error and the caller gets the message from the exception.
+        With ``owner``, the source is written only while
         its lock still holds that owner; the claim of another sync stays as it is.
         """
         session.rollback()
         current = session.execute(select(Source.status).where(Source.id == source_id, Source.project_id == project_id)).scalar()
-        if keep_index_status and current in INDEX_OK_STATUSES:
+        if keep_index_status and (current in INDEX_OK_STATUSES or current == STATUS_SETTINGS_CHANGED):
             values: dict[str, Any] = {"sync_state": SYNC_STATE_IDLE}
         else:
             values = {"sync_state": SYNC_STATE_ERROR, "status": "error", "error": message[:500]}
@@ -1494,8 +1496,12 @@ def _check_listed(call: Callable, target: str, *, trigger: str, source_type: str
 
 
 def _is_check_trouble(exc: Exception) -> bool:
-    """A platform or source problem while the run could not yet tell whether the source changed."""
-    return isinstance(exc, (PlatformError, SourceError)) and not isinstance(exc, SyncRunning)
+    """A platform or source problem while the run could not yet tell whether the source changed.
+
+    An expired credential or a used-up budget is not one: it reaches the stage unchanged, so the run pauses.
+    """
+    return (isinstance(exc, (PlatformError, SourceError)) and not isinstance(exc, SyncRunning)
+            and not isinstance(exc, (CredentialExpired, BudgetExceeded)))
 
 
 def _confluence_cql(scope: dict[str, Any]) -> str:

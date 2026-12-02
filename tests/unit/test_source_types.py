@@ -20,7 +20,7 @@ from plugins.questionnaire_plugin.core.pipeline.stages import (
 )
 from plugins.questionnaire_plugin.core.pipeline.sync import SyncFailed, SyncStage
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
-from plugins.questionnaire_plugin.core.platform.errors import PlatformError
+from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformError
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
@@ -2783,6 +2783,52 @@ def _mark(session_factory, sid, **fields):
         for key, value in fields.items():
             setattr(row, key, value)
         s.commit()
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_a_failed_check_keeps_the_status_of_a_settings_changed_source(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+    _mark(session_factory, sid, status="settings_changed")
+    fake.tool_results[_listing_tool(source_type)] = ToolInvocation(success=False, error="down")
+    with pytest.raises(ChangeCheckFailed):
+        _sync(session_factory, fake, sid, "run")
+    assert _source_row(session_factory, sid) == ("settings_changed", "idle", None, None)
+
+
+@pytest.mark.parametrize("status", ["new", "error"])
+def test_a_failed_check_still_marks_a_source_without_an_index_as_error(session_factory, status):
+    fake, sid = _checked_source(session_factory, "confluence", _report("up_to_date"))
+    _mark(session_factory, sid, status=status)
+    fake.tool_results[_listing_tool("confluence")] = ToolInvocation(success=False, error="down")
+    with pytest.raises(ChangeCheckFailed):
+        _sync(session_factory, fake, sid, "run")
+    assert _source_row(session_factory, sid)[:2] == ("error", "error")
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+@pytest.mark.parametrize("error", [CredentialExpired("expired"), BudgetExceeded("budget")])
+def test_an_expired_credential_or_budget_at_a_run_start_reaches_the_stage_unchanged(
+        session_factory, source_type, error):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+
+    def refuse(config, params):
+        raise error
+
+    fake.tool_results["check_for_changes"] = refuse
+    with pytest.raises(type(error)) as caught:
+        _sync(session_factory, fake, sid, "run")
+    assert not isinstance(caught.value, ChangeCheckFailed)
+    assert _source_row(session_factory, sid) == ("ok", "idle", None, None)
+
+
+@pytest.mark.parametrize("error", [CredentialExpired("expired"), BudgetExceeded("budget")])
+def test_an_expired_credential_or_budget_for_uploaded_files_reaches_the_stage_unchanged(session_factory, error):
+    fake = _fake()
+    sid = _uploaded(session_factory, fake, ("a.pdf", b"x"))
+    fake.fail_with, fake.fail_on = error, {"get_toolkit"}
+    with pytest.raises(type(error)) as caught:
+        _sync(session_factory, fake, sid, "run")
+    assert not isinstance(caught.value, ChangeCheckFailed)
 
 
 @pytest.mark.parametrize("source_type", ALL_LISTED)
