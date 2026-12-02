@@ -66,6 +66,12 @@ def test_parse_lines_keeps_text_lines_only(payload, expected):
     assert parse_lines(payload) == expected
 
 
+def test_parse_lines_removes_a_nul_byte_and_replaces_a_lone_surrogate_so_the_line_can_be_stored():
+    lines = parse_lines({"lines": ["1. Is\x00 it signed?", "Bad \ud800 char", "\x00"]})
+    assert lines == ["1. Is it signed?", "Bad ? char"]
+    assert all("\x00" not in line and line.encode("utf-8") for line in lines)
+
+
 @pytest.mark.parametrize("payload", [None, "text", 5, {"lines": "one"}, {"rows": []}, {"lines": {"a": 1}}])
 def test_parse_lines_refuses_a_wrong_shape_as_retryable(payload):
     with pytest.raises(LlmJsonError) as caught:

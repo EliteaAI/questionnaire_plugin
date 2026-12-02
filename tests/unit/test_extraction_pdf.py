@@ -246,6 +246,83 @@ def test_a_vision_page_keeps_its_raw_lines_with_the_page_mark():
     assert page.needs_vision and page.lines == ["Page 3 of 12", "Confidential"]
 
 
+# ------------------------------------------------------------ edge lines: marks, headers and footers
+
+
+def _skipped_texts(pages):
+    return [(entry["row"], entry["reason"], entry["text"]) for page in pages for entry in page.skipped]
+
+
+def test_a_line_of_only_digits_in_the_middle_of_a_page_is_kept():
+    lines = ["1. Is MFA on for every admin account?", "2. Who approves access rights to the data centre?", "1200",
+             "3. How often are the access rights of staff reviewed?", "4. Are the access logs kept for a year?"]
+    assert _text_page(*lines).lines == lines
+
+
+@pytest.mark.parametrize("lines,dropped", [
+    (["Page 3 of 12", "1. Is MFA on for every admin account?", "2. Who approves access rights to the data centre?",
+      "3. How often are the access rights of staff reviewed?"], "Page 3 of 12"),
+    (["1. Is MFA on for every admin account?", "2. Who approves access rights to the data centre?",
+      "3. How often are the access rights of staff reviewed?", "7", "Company Confidential"], "7"),
+], ids=["first-line", "second-last-line"])
+def test_a_page_mark_on_an_edge_line_is_dropped_with_no_skipped_entry(lines, dropped):
+    page = _text_page(*lines)
+    assert dropped not in page.lines and page.skipped == []
+
+
+def test_a_question_that_mentions_a_page_in_the_middle_or_at_the_edge_is_kept_when_it_is_numbered():
+    numbered = "4.2 Is the form on page 2 of 5 signed?"
+    assert _text_page(numbered, "4.3 Who approves access rights to the data centre?").lines[0] == numbered
+    middle = "See page 2 of 5 for the list of the systems that are in scope?"
+    lines = ["1. Is MFA on for every admin account?", "2. Who approves access rights to the data centre?", middle,
+             "3. How often are the access rights of staff reviewed?", "4. Are the access logs kept for a year?"]
+    assert _text_page(*lines).lines == lines
+
+
+def test_a_footer_that_ends_in_a_full_stop_is_dropped_once_and_never_glues_onto_a_question():
+    footer = "Confidential - Acme Corp Ltd. All rights reserved."
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": [f"{n}. Describe the backup process of system number {n}", footer]} for n in range(1, 5)]))
+    assert [page.lines for page in pages] == [[f"{n}. Describe the backup process of system number {n}"]
+                                              for n in range(1, 5)]
+    assert _skipped_texts(pages) == [(0, "not_a_question", footer)] and pages[0].skipped[0]["text"] == footer
+
+
+def test_a_footer_with_a_page_number_is_one_repeat_and_never_becomes_a_heading():
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": [f"{n}. Is the policy number {n} reviewed every year?", f"Acme Security Questionnaire - Page {n}"]}
+        for n in range(1, 4)]))
+    assert all("Acme" not in line for page in pages for line in page.lines)
+    assert _groups(pages) == [()] * 3
+    assert _skipped_texts(pages) == [(0, "not_a_question", "Acme Security Questionnaire - Page 1")]
+    read, _ = page_blocks(pages[0], pages[0].lines)
+    assert [entry["row"] for entry in read.skipped] == [0] and [block.row for block in read.blocks] == [1]
+
+
+def test_a_lower_case_wrapped_line_repeated_on_three_pages_is_kept_and_joined():
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": [f"{n}. Describe the backup process of the data centre number {n}", "and the cloud region"]}
+        for n in range(1, 4)]))
+    assert [page.lines for page in pages] == [[f"{n}. Describe the backup process of the data centre number {n} and the cloud region"]
+                                              for n in range(1, 4)]
+    assert _skipped_texts(pages) == []
+
+
+def test_a_short_line_repeated_in_the_middle_of_three_pages_is_kept():
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": [f"{n}.1 Is MFA on for every admin account?", f"{n}.2 Who approves access rights to the data centre?",
+                   "Yes or no", f"{n}.3 How often are the access rights of staff reviewed?",
+                   f"{n}.4 Are the access logs kept for a year?"]} for n in range(1, 4)]))
+    assert all(page.lines[2] == "Yes or no" for page in pages) and _skipped_texts(pages) == []
+
+
+def test_a_header_on_two_pages_only_is_kept_and_the_skipped_list_stays_empty():
+    pages = load_pdf_pages(pdf_bytes([
+        {"lines": ["Acme Questionnaire", "1. Is MFA on for every admin account?"]},
+        {"lines": ["Acme Questionnaire", "2. Who approves access rights to the data centre?"]}]))
+    assert [page.lines[0] for page in pages] == ["Acme Questionnaire"] * 2 and _skipped_texts(pages) == []
+
+
 def test_a_png_screenshot_is_one_page_that_needs_vision():
     png = png_bytes(("1. Is there a policy?",))
     page, = load_image(png)

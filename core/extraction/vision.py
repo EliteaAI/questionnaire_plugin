@@ -21,8 +21,9 @@ from ..platform.errors import (
     PlatformTimeout,
 )
 from ..platform.llm import LlmJsonError, image_part
+from .pdf import clean_line
 from .questions import STATS_LOCK, ExtractionStats, count_result
-from .xlsx import MAX_ROWS_PER_SHEET, clean_text
+from .xlsx import MAX_ROWS_PER_SHEET
 
 PAGE_FAILED = "page_failed"
 IMAGE_TOO_LARGE = "image_too_large"
@@ -56,11 +57,11 @@ def vision_messages(images: Sequence[tuple[bytes, str]], text: str = "") -> list
 
 def parse_lines(payload: Any) -> list[str]:
     """The lines of the model answer: ``{"lines": [...]}`` or a bare list; anything else is a retryable bad answer.
-    A non-text item is dropped, a line is cleaned, and a page keeps at most ``MAX_ROWS_PER_SHEET`` lines."""
+    A non-text item is dropped, a line is cleaned like a text line of a PDF (NUL byte and lone surrogate), and a page keeps at most ``MAX_ROWS_PER_SHEET`` lines."""
     lines = payload.get("lines") if isinstance(payload, dict) else payload
     if not isinstance(lines, list):
         raise LlmJsonError("vision answer has no list of lines")
-    cleaned = (clean_text(item) for item in lines if isinstance(item, str))
+    cleaned = (clean_line(item) for item in lines if isinstance(item, str))
     return [line for line in cleaned if line][:MAX_ROWS_PER_SHEET]
 
 

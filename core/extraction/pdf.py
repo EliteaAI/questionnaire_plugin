@@ -35,7 +35,8 @@ PAGE_IMAGE_NOT_SUPPORTED = "page_image_not_supported"
 KIND_PAGE = "page"
 MAX_HEADING_WORDS = 8
 MAX_HEADING_CHARS = 80
-REPEATED_LINE_PAGES = 3            # a short heading-shaped line on this many pages is a running header or footer
+EDGE_LINES = 2                     # the first and the last lines of a page: where a page mark, header or footer sits
+REPEATED_LINE_PAGES = 3            # an unnumbered edge line on this many pages is a running header or footer
 SHORT_LINE_CHARS = 40              # a line this short is a cut-off start, so the next line is its rest even in upper case
 HEADING_END = (".", ":", ";", "?", "!", ",")
 _JPEG_SIGNATURE = b"\xff\xd8\xff"
@@ -84,7 +85,8 @@ def page_blocks(page: PageBlocks, lines: list[str], heading: str = "") -> tuple[
     return replace(page, blocks=blocks, skipped=skipped, lines=[], needs_vision=False, images=[]), heading
 
 
-def _clean_line(text: str) -> str:
+def clean_line(text: str) -> str:
+    """One text line cleaned for storage; the vision path uses it too, so both paths store the same text."""
     # a NUL byte cannot be stored in PostgreSQL text, and a lone surrogate cannot be encoded as UTF-8
     return clean_text(text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8"))
 
@@ -95,7 +97,7 @@ def _text_lines(page) -> list[str]:
     except _PDF_READ_ERRORS:
         log.warning("a PDF page text layer could not be read", exc_info=True)
         return []
-    return [line for line in (_clean_line(part) for part in raw.splitlines()) if line]
+    return [line for line in (clean_line(part) for part in raw.splitlines()) if line]
 
 
 def _jpeg_images(page) -> list[tuple[bytes, str]]:
@@ -131,9 +133,10 @@ def _page(number: int, pdf_page) -> PageBlocks:
     printed footer has a text layer, and its questions are in the image). A short text layer and no JPEG
     image leaves nothing to read.
 
-    The text path drops the page-number marks ("7", "Page 3 of 12", a footer that holds one); ``load_pdf_pages``
-    then drops the repeated lines and joins a question that wraps over several physical lines into one line. A
-    vision page keeps its raw lines as context, and the character count above reads the raw lines."""
+    The text path drops the page-number marks ("7", "Page 3 of 12", a footer that holds one) on the first and last
+    ``EDGE_LINES`` lines of the page; ``load_pdf_pages`` then drops the repeated lines and joins a question that wraps
+    over several physical lines into one line. A vision page keeps its raw lines as context, and the character count
+    above reads the raw lines."""
     sheet = f"Page {number}"
     lines = _text_lines(pdf_page)
     chars = len(_NON_SPACE.findall("".join(lines)))
@@ -144,16 +147,24 @@ def _page(number: int, pdf_page) -> PageBlocks:
         return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number,
                           skipped=[skipped_entry(1, " ".join(lines) or sheet, PAGE_IMAGE_NOT_SUPPORTED)])
     # The join of wrapped lines runs in load_pdf_pages, after the repeated header and footer lines of all pages are
-    # dropped, so a footer never glues onto a last question that has no sentence end.
-    marks = re.compile(r"^(page\s+)?\d+(\s*(of|/)\s*\d+)?$|\bpage\s+\d+\s*(of|/)\s*\d+\b", re.IGNORECASE)
-    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=[line for line in lines if not marks.search(line)])
+    # dropped, so a footer never glues onto a last question that has no sentence end. A mark sits at the top or the
+    # bottom of a page: a table value of digits, or a question that mentions a page, in the middle is content.
+    whole_mark = re.compile(r"^(page\s+)?\d+(\s*(of|/)\s*\d+)?$", re.IGNORECASE)
+    inner_mark = re.compile(r"\bpage\s+\d+\s*(of|/)\s*\d+\b", re.IGNORECASE)
+    total = len(lines)
+    kept = [line for index, line in enumerate(lines)
+            if not ((index < EDGE_LINES or index >= total - EDGE_LINES)
+                    and (whole_mark.search(line) or (inner_mark.search(line) and not split_typed_number(line)[0])))]
+    return PageBlocks(sheet=sheet, kind=KIND_PAGE, page=number, lines=kept)
 
 
 def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     """Read a PDF into one ``PageBlocks`` per page.
 
-    A short heading-shaped line (same text after trim and lower-case) on ``REPEATED_LINE_PAGES`` or more pages is a
-    running header or footer and is dropped from the text pages, before the lines of a wrapped question are joined.
+    An unnumbered line among the first or last ``EDGE_LINES`` lines of a text page, not starting in lower case, whose
+    text (trimmed, lower-cased, ``page N`` read as one token) is such a line on ``REPEATED_LINE_PAGES`` or more pages is
+    a running header or footer. It is dropped before the lines of a wrapped question are joined, and its text shows
+    once in the skipped report (``not_a_question``, row 0) on the first page it was dropped from.
 
     Raises ``UnsafeWorkbook`` for a file that is not a PDF, an encrypted or unreadable PDF, and a PDF with more than
     ``MAX_PDF_PAGES`` pages (a page cut off silently would lose questions)."""
@@ -170,14 +181,22 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     if len(pages) > MAX_PDF_PAGES:
         raise UnsafeWorkbook(f"PDF has more than {MAX_PDF_PAGES} pages")
     parts = [_page(number, pdf_page) for number, pdf_page in enumerate(pages, 1)]
-    # A running header or footer with no page number repeats on many pages; as a heading it would replace the
-    # section of the questions below it. Text pages only: a vision page keeps its raw lines. Numbered lines
-    # never count, so a question that repeats in each section stays.
-    shape = {line: line.strip().lower() for part in parts for line in part.lines
-             if not split_typed_number(line)[0] and _is_heading(line)}
-    pages_with = Counter(key for part in parts for key in {shape[line] for line in part.lines if line in shape})
+    # A running header or footer repeats on many pages; as a heading it would replace the section of the questions
+    # below it. Only the edge lines of a text page count (a vision page keeps its raw lines), so a short line in the
+    # middle of a page is never dropped. Numbered lines never count, so a question that repeats in each section
+    # stays, and neither does a line that starts in lower case, which is the rest of a wrapped line. The key reads
+    # "page 3" and "page 4 of 9" as one token, so "Acme - Page 3" and "Acme - Page 4" are one footer.
+    candidates: list[dict[int, str]] = []
+    for part in parts:
+        total = len(part.lines)
+        candidates.append({} if part.needs_vision else {
+            index: re.sub(r"\bpage\s+\d+(\s*(of|/)\s*\d+)?", "page #", line.strip().lower())
+            for index, line in enumerate(part.lines)
+            if (index < EDGE_LINES or index >= total - EDGE_LINES)
+            and not split_typed_number(line)[0] and not line[0].islower()})
+    pages_with = Counter(key for found in candidates for key in set(found.values()))
     # The repeated lines go before the join: a footer without a sentence end would glue onto the last question of
-    # its page. A line joins the one before it when it has no number, the one before did not end a sentence and is
+    # its page. Each dropped text shows once in the skipped report, so the drop is never silent. A line joins the one before it when it has no number, the one before did not end a sentence and is
     # no heading (a heading is an unnumbered short line), and the one before is numbered, or short, or the line
     # starts in lower case (a numbered line with no sentence end is wrapped whatever the next line starts with, as in
     # "AES-256"; two long unnumbered questions with no final dot stay two). lean: a wrapped line that is itself short
@@ -185,13 +204,19 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
     # wraps over two pages is not joined; a wrapped line that starts in upper case after a long unnumbered line is
     # a new line.
     result: list[PageBlocks] = []
-    for part in parts:
+    reported: set[str] = set()
+    for part, found in zip(parts, candidates):
         if part.needs_vision:
             result.append(part)
             continue
         joined: list[str] = []
-        for line in part.lines:
-            if pages_with[shape.get(line)] >= REPEATED_LINE_PAGES:
+        skipped = list(part.skipped)
+        for index, line in enumerate(part.lines):
+            key = found.get(index)
+            if key is not None and pages_with[key] >= REPEATED_LINE_PAGES:
+                if key not in reported:
+                    reported.add(key)
+                    skipped.append(skipped_entry(0, line, "not_a_question"))
                 continue
             before_number, before = split_typed_number(joined[-1]) if joined else ("", "")
             if (joined and not split_typed_number(line)[0] and not joined[-1].endswith((".", "?", ":", ";", "!"))
@@ -200,7 +225,7 @@ def load_pdf_pages(data: bytes) -> list[PageBlocks]:
                 joined[-1] = f"{joined[-1]} {line}"
             else:
                 joined.append(line)
-        result.append(replace(part, lines=joined))
+        result.append(replace(part, lines=joined, skipped=skipped))
     return result
 
 
