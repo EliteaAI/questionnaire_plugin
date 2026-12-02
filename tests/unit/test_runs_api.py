@@ -319,10 +319,16 @@ def test_language_can_change_after_extraction_in_every_later_status(env, status)
     assert changed.get_json()["language"] == "nl" and changed.get_json()["review_language"] is None
 
 
+def _post_review_language(c, rid, code, user=EDITOR):
+    """The language write of a run in review, with the revision of a read that the page makes just before."""
+    revision = c.get(f"/backend/runs/{rid}/review", headers=hdr(user)).get_json()["revision"]
+    return c.post(f"/backend/runs/{rid}/language?revision={revision}", json={"language": code}, headers=hdr(user))
+
+
 def test_language_in_review_changes_only_the_label_of_the_review(env):
     c, _fake, sf = env
     rid = _extracted_run(sf, language="de")
-    changed = c.post(f"/backend/runs/{rid}/language", json={"language": " FR "}, headers=hdr(EDITOR))
+    changed = _post_review_language(c, rid, " FR ")
     assert changed.status_code == 200, changed.get_data(as_text=True)
     body = changed.get_json()
     assert body["language"] == "de" and body["review_language"] == "fr"
@@ -335,7 +341,7 @@ def test_language_in_review_changes_only_the_label_of_the_review(env):
     assert _language_events(sf, rid) == []
     summary = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()
     assert summary["summary"]["language"] == "fr"
-    same = c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(EDITOR))
+    same = _post_review_language(c, rid, "fr")
     assert same.status_code == 200
     with sf() as s:
         assert s.query(RunEvent).filter_by(run_id=rid, stage="review_language").count() == 1
@@ -346,7 +352,7 @@ def test_a_language_chosen_in_review_leaves_the_excel_header_and_the_answering_l
     from plugins.questionnaire_plugin.core.export.service import build_workbook
     c, _fake, sf = env
     rid = _extracted_run(sf, language="de")
-    assert c.post(f"/backend/runs/{rid}/language", json={"language": "fr"}, headers=hdr(EDITOR)).status_code == 200
+    assert _post_review_language(c, rid, "fr").status_code == 200
     with sf() as s:
         run = s.get(Run, rid)
         # The answering reads `run.language` as it is, and the Excel names its language from the same field.

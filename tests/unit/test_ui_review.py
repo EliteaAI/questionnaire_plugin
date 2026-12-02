@@ -95,7 +95,11 @@ const walk = (nodes, found = []) => {
 export const textOf = (nodes = tree) => nodes.map(n => (typeof n === 'string' ? n : textOf(n.children))).join('')
 export const all = type => walk(tree).filter(n => n.type === type)
 const nameOf = node => node.props['aria-label'] || textOf(node.children)
-export const button = name => all('Button').find(n => nameOf(n) === name)
+// A button of an open dialog wins over a page button of the same name, like a click in a modal does.
+export const button = name => {
+  const inDialog = all('Dialog').filter(d => d.props.open !== false).flatMap(d => walk(d.children).filter(n => n.type === 'Button'))
+  return inDialog.find(n => nameOf(n) === name) ?? all('Button').find(n => nameOf(n) === name)
+}
 export const field = id => all('TextField').find(n => n.props.id === id)
 export const checkbox = name => all('FormControlLabel').find(n => n.props.label === name)?.children[0]
   || all('Checkbox').find(n => n.props.inputProps?.['aria-label'] === name)
@@ -1401,19 +1405,175 @@ out({ locks: posts('lock').length, listeners: Object.keys(listeners) })
     assert seen == {"locks": 0, "listeners": []}
 
 
+LANGUAGE_POSTS = "calls.filter(c => c.path.split('?')[0] === '/runs/7/language')"
+
+
 def test_the_language_chosen_in_review_changes_the_label_of_the_page_and_the_summary(bundle):
-    seen = bundle("""
+    seen = bundle(f"""
 await open()
-const before = { picker: field('run-language').props.value, text: textOf() }
+const before = {{ picker: field('run-language').props.value, text: textOf() }}
 await change(field('run-language'), 'fr')
-out({ before, posted: calls.filter(c => c.path === '/runs/7/language').map(c => c.body),
-  picker: field('run-language').props.value, text: textOf() })
+out({{ before, posted: {LANGUAGE_POSTS}.map(c => [c.path, c.body]),
+  picker: field('run-language').props.value, text: textOf() }})
 """)
     assert seen["before"]["picker"] == "hu"
     assert "Language Hungarian" in seen["before"]["text"] and "Language: Hungarian." in seen["before"]["text"]
-    assert seen["posted"] == [{"language": "fr"}] and seen["picker"] == "fr"
+    assert seen["posted"] == [["/runs/7/language?revision=4", {"language": "fr"}]] and seen["picker"] == "fr"
     assert "Language French" in seen["text"] and "Language: French." in seen["text"]
     assert "Language Hungarian" not in seen["text"] and "Language: Hungarian." not in seen["text"]
+
+
+def test_the_language_in_review_is_one_picker_that_reads_the_summary_and_the_rows_again_after_the_write(bundle):
+    seen = bundle(f"""
+await open()
+const pickers = () => all('TextField').filter(n => n.props.id === 'run-language').length
+const summaries = () => calls.filter(c => c.path === '/runs/7/review').length
+const rowReads = () => lists().length
+const before = {{ pickers: pickers(), summaries: summaries(), rowReads: rowReads() }}
+world.revision = 5
+await change(field('run-language'), 'fr')
+out({{ before, pickers: pickers(), summaries: summaries(), rowReads: rowReads() }})
+""")
+    assert seen["before"]["pickers"] == 1 and seen["pickers"] == 1
+    assert seen["summaries"] == seen["before"]["summaries"] + 1 and seen["rowReads"] == seen["before"]["rowReads"] + 1
+
+
+def test_the_next_language_write_sends_the_revision_of_the_read_that_followed_the_last_one(bundle):
+    seen = bundle(f"""
+await open()
+world.revision = 5
+await change(field('run-language'), 'fr')
+world.revision = 6
+await change(field('run-language'), 'de')
+out({{ paths: {LANGUAGE_POSTS}.map(c => c.path) }})
+""")
+    assert seen["paths"] == ["/runs/7/language?revision=4", "/runs/7/language?revision=5"]
+
+
+def test_a_language_refused_for_a_changed_list_reads_the_review_again_says_so_and_writes_with_the_new_revision(bundle):
+    seen = bundle(f"""
+await open()
+world.refuse['POST /runs/7/language'] = {json.dumps(STALE)}
+world.revision = 9
+const reads = calls.filter(c => c.path === '/runs/7/review').length
+await change(field('run-language'), 'fr')
+const refused = {{ text: textOf(), picker: field('run-language').props.value,
+  reread: calls.filter(c => c.path === '/runs/7/review').length - reads }}
+delete world.refuse['POST /runs/7/language']
+await change(field('run-language'), 'fr')
+out({{ refused, paths: {LANGUAGE_POSTS}.map(c => c.path), picker: field('run-language').props.value }})
+""")
+    assert "the list changed" in seen["refused"]["text"] and seen["refused"]["picker"] == "hu"
+    assert seen["refused"]["reread"] == 1
+    assert seen["paths"] == ["/runs/7/language?revision=4", "/runs/7/language?revision=9"] and seen["picker"] == "fr"
+
+
+def test_a_language_refused_for_another_editors_lock_names_the_holder_and_keeps_the_label(bundle):
+    seen = bundle(f"""
+await open()
+world.refuse['POST /runs/7/language'] = held
+await change(field('run-language'), 'fr')
+out({{ text: textOf(), picker: field('run-language').props.value }})
+""")
+    assert "another editor is reviewing the questions" in seen["text"] and seen["picker"] == "hu"
+
+
+def test_the_language_picker_is_held_while_another_editor_holds_the_lock_and_comes_back_with_the_lock(bundle):
+    seen = bundle("""
+await open()
+const free = field('run-language').props.disabled
+world.lock = held
+await tick()
+const held_ = field('run-language').props.disabled
+world.lock = mine
+await tick()
+out({ free, held: held_, back: field('run-language').props.disabled })
+""")
+    assert seen == {"free": False, "held": True, "back": False}
+
+
+@pytest.mark.parametrize("read", ["new Promise(() => {})", "{ refused: 500, body: { error: 'boom' } }"],
+                         ids=["pending", "failed"])
+def test_the_language_picker_waits_until_the_summary_is_read(bundle, read):
+    seen = bundle(f"""
+await open()
+const before = field('run-language').props.disabled
+world.refuse['GET /runs/7/review'] = {read}
+await change(checkbox('Select question N1'), true)
+await click('Exclude')
+out({{ before, after: field('run-language').props.disabled }})
+""")
+    assert seen == {"before": False, "after": True}
+
+
+def test_the_language_picker_is_held_while_a_write_of_the_picker_is_in_flight(bundle):
+    seen = bundle("""
+await open()
+let answer
+world.refuse['POST /runs/7/language'] = new Promise(resolve => { answer = resolve })
+const pending = change(field('run-language'), 'fr')
+await settle()
+const during = { picker: field('run-language').props.disabled, confirm: button('Confirm and start answering').props.disabled }
+answer({ refused: 500, body: { error: 'boom' } })
+await pending
+await settle()
+out({ during, after: field('run-language').props.disabled })
+""")
+    assert seen["during"] == {"picker": True, "confirm": True} and seen["after"] is False
+
+
+def test_a_viewer_gets_no_language_picker_in_review(bundle):
+    seen = bundle("""
+await open({ can_edit: false })
+out({ picker: field('run-language') === undefined, posts: calls.filter(c => c.method === 'POST').length })
+""")
+    assert seen == {"picker": True, "posts": 0}
+
+
+def test_the_language_after_review_is_one_picker_and_is_sent_without_a_revision(bundle):
+    seen = bundle(f"""
+world.status = 'checking_config'
+await open()
+const pickers = all('TextField').filter(n => n.props.id === 'run-language').length
+await change(field('run-language'), 'fr')
+out({{ pickers, paths: {LANGUAGE_POSTS}.map(c => c.path), review: calls.filter(c => c.path === '/runs/7/review').length }})
+""")
+    assert seen == {"pickers": 1, "paths": ["/runs/7/language"], "review": 0}
+
+
+def test_the_language_picker_is_only_for_runs_with_questions(bundle):
+    seen = bundle("""
+world.status = 'extracting'
+await open()
+out({ picker: field('run-language') === undefined })
+""")
+    assert seen == {"picker": True}
+
+
+def test_cancel_in_review_posts_the_cancel_without_a_lock_or_a_revision_and_works_under_another_editors_lock(bundle):
+    seen = bundle("""
+await open()
+world.lock = held
+await tick()
+const cancel = button('Cancel')
+const disabled = cancel.props.disabled
+await click('Cancel')
+out({ disabled, posts: calls.filter(c => c.path.startsWith('/runs/7/cancel')).map(c => c.path),
+  confirm: button('Confirm and start answering')?.props.disabled })
+""")
+    assert seen["disabled"] is False and seen["posts"] == ["/runs/7/cancel"]
+
+
+def test_cancel_in_review_is_one_button_for_editors_and_none_for_a_viewer(bundle):
+    seen = bundle("""
+await open()
+const cancels = () => all('Button').filter(n => textOf(n.children) === 'Cancel').length
+const asEditor = cancels()
+await unmount()
+await open({ can_edit: false })
+out({ asEditor, asViewer: cancels() })
+""")
+    assert seen == {"asEditor": 1, "asViewer": 0}
 
 
 def test_a_viewer_sees_the_language_chosen_in_review(bundle):

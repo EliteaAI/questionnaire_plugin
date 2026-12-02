@@ -5,7 +5,7 @@ import time
 
 import pytest
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import Run, RunQuestion, Source
+from plugins.questionnaire_plugin.core.db.models import Run, RunEvent, RunQuestion, Source
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
@@ -59,7 +59,9 @@ def env(session_factory, sqlite_url):
 
 
 def seed(sf, status=lifecycle.REVIEW_PENDING, **fields):
-    """A run in ``status`` with the rows of ``ROWS``: K02 is marked a duplicate of K01 and K03 is excluded."""
+    """A run in ``status`` with the rows of ``ROWS``: K02 is marked a duplicate of K01 and K03 is excluded. The
+    progress counts the rows, as extraction leaves it, unless the caller gives its own."""
+    fields.setdefault("progress", {"total": len(ROWS)})
     with sf() as s:
         run = Run(project_id=P1, name="Brind", status=status, language="de", **fields)
         s.add(run)
@@ -791,3 +793,119 @@ def test_an_expired_lock_is_taken_again_when_the_revision_did_not_change(env, na
     done = send_revision(c, write_call(name, rid, ids, context_id(c)), 3)
     assert done.status_code == (201 if name == "add" else 200), done.get_json()
     assert revision_of(sf, rid) == 4 and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+
+
+# ------------------------------------------------------------------ the language of the review
+
+def language_call(rid, code="fr"):
+    return "POST", f"/backend/runs/{rid}/language", {"language": code}
+
+
+def review_language_of(sf, rid):
+    with sf() as s:
+        run = s.get(Run, rid)
+        return run.language, run.review_language
+
+
+def test_the_language_in_review_needs_the_current_revision_and_adds_one(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, review_revision=3)
+    call = language_call(rid)
+    missing = send_revision(c, call, None)
+    assert missing.status_code == 400 and missing.get_json()["error"] == "revision is required: reload the page"
+    for stale in (0, 2, 4):
+        refused = send_revision(c, call, stale)
+        assert refused.status_code == 409 and refused.get_json()["revision"] == 3, (stale, refused.get_json())
+    # Each refusal rolled back the lock it took, and nothing else changed.
+    assert review_language_of(sf, rid) == ("de", None) and stored_lock(sf, rid) == (None, None)
+    assert revision_of(sf, rid) == 3
+    done = send_revision(c, call, 3)
+    assert done.status_code == 200, done.get_json()
+    assert (done.get_json()["language"], done.get_json()["review_language"]) == ("de", "fr")
+    assert review_language_of(sf, rid) == ("de", "fr") and revision_of(sf, rid) == 4
+    assert stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+
+
+def test_the_same_language_again_in_review_adds_one_to_the_revision_and_writes_no_event(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, review_revision=3)
+    assert send_revision(c, language_call(rid), 3).status_code == 200
+    again = send_revision(c, language_call(rid), 4)
+    assert again.status_code == 200 and revision_of(sf, rid) == 5, again.get_json()
+    with sf() as s:
+        assert s.query(RunEvent).filter_by(run_id=rid, stage="review_language").count() == 1
+
+
+def test_the_language_in_review_is_refused_to_a_viewer_and_changes_nothing(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, review_revision=3)
+    refused = send_revision(c, language_call(rid), 3, user=VIEWER)
+    assert refused.status_code == 403
+    assert review_language_of(sf, rid) == ("de", None) and revision_of(sf, rid) == 3
+    assert stored_lock(sf, rid) == (None, None)
+
+
+@pytest.mark.parametrize("revision", [None, 0, 3], ids=["missing", "stale", "current"])
+def test_the_language_in_review_answers_409_held_while_another_editor_holds_the_lock(env, revision):
+    c, sf, _ = env
+    rid, _ids = seed(sf, review_revision=3)
+    hold(sf, rid, ADMIN, 60, "Ada Admin")
+    refused = send_revision(c, language_call(rid), revision)
+    assert refused.status_code == 409 and refused.get_json()["error"] == HELD, refused.get_json()
+    assert review_language_of(sf, rid) == ("de", None) and revision_of(sf, rid) == 3
+    assert stored_lock(sf, rid) == (ADMIN, "Ada Admin")
+
+
+def test_the_language_in_review_takes_over_an_expired_lock(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, review_revision=3)
+    hold(sf, rid, ADMIN, -1, "Ada Admin")
+    done = send_revision(c, language_call(rid), 3)
+    assert done.status_code == 200 and stored_lock(sf, rid) == (EDITOR, "Eddie Editor")
+
+
+@pytest.mark.parametrize("status", [lifecycle.ANSWERING, lifecycle.FINISHED, lifecycle.CANCELLED, lifecycle.PAUSED])
+def test_the_language_after_review_needs_no_revision_and_leaves_the_review_alone(env, status):
+    c, sf, lookups = env
+    rid, _ids = seed(sf, status=status, review_revision=3, progress={"total": 5})
+    done = send_revision(c, language_call(rid), None)
+    assert done.status_code == 200, done.get_json()
+    assert review_language_of(sf, rid) == ("fr", None) and revision_of(sf, rid) == 3
+    assert stored_lock(sf, rid) == (None, None) and lookups == []
+
+
+def test_the_review_summary_shows_the_language_of_the_review_after_the_change(env):
+    c, sf, _ = env
+    rid, _ids = seed(sf, progress={"total": 5})
+    assert c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["summary"]["language"] == "de"
+    assert send_revision(c, language_call(rid), 0).status_code == 200
+    summary = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()
+    assert summary["summary"]["language"] == "fr" and summary["revision"] == 1
+
+
+# ------------------------------------------------------------------ names that the lock stores
+
+def test_a_question_contexts_write_that_finds_the_run_in_review_after_the_name_read_stores_the_label(env, monkeypatch):
+    from plugins.questionnaire_plugin.routes import runs as runs_routes
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=3)
+    # The run was a draft when the route looked for the name, so the lookup gave none.
+    monkeypatch.setattr(runs_routes, "review_editor_name", lambda module, actor, run_id: None)
+    done = send_revision(c, question_contexts_call(c, rid, ids), 3)
+    assert done.status_code == 200, done.get_json()
+    assert stored_lock(sf, rid) == (EDITOR, f"User {EDITOR}")
+    shown = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()["lock"]
+    assert shown["editor_name"] == f"User {EDITOR}"
+
+
+# ------------------------------------------------------------------ cancel under a lock
+
+def test_cancel_of_a_run_in_review_ignores_the_lock_and_the_revision_and_stops_the_holder(env):
+    c, sf, _ = env
+    rid, ids = seed(sf, review_revision=3)
+    hold(sf, rid, ADMIN, 60, "Ada Admin")
+    cancelled = c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR))
+    assert cancelled.status_code == 202 and cancelled.get_json()["status"] == lifecycle.CANCELLED, cancelled.get_json()
+    holder = send_revision(c, write_call("edit", rid, ids, 1), 3, user=ADMIN)
+    assert holder.status_code == 409 and holder.get_json()["error"] == CONFIRMED, holder.get_json()
+    assert revision_of(sf, rid) == 3

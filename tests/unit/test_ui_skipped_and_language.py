@@ -40,21 +40,7 @@ def test_language_picker_codes_equal_the_export_language_names():
     assert re.findall(r"'([a-z]{2,3})'", declared.group(1)) == export_language_codes()
 
 
-def test_language_picker_posts_the_chosen_code_to_the_language_route():
-    source = ui_source("components/LanguagePicker.jsx")
-    assert "apiPost(`/runs/${runId}/language`, { language: next })" in source
-    assert "setError(err.message)" in source
-    assert "disabled={busy}" in source
-
-
-def test_run_page_shows_the_language_picker_to_editors_only():
-    source = ui_source("pages/RunPage.jsx")
-    shown = re.search(r"\{me\.can_edit && canChangeLanguage\(run\) && \(\s*<LanguagePicker.*?/>\s*\)\}", source, re.DOTALL)
-    assert shown, "the language picker is not behind can_edit and canChangeLanguage"
-    assert source.count("<LanguagePicker") == 1
-    assert "language={shownLanguage}" in shown.group(0)
-    assert "onChanged={updated => setState(" in shown.group(0)
-    assert "`Language ${formatLanguage(shownLanguage)}`" in source, "the language text stays for everyone"
+# The picker posts to the language route and shows to editors only: tests/unit/test_ui_review.py runs the page in node.
 
 
 def test_language_change_is_offered_only_once_questions_are_extracted():

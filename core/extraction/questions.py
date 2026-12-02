@@ -90,7 +90,9 @@ def location_key(location: dict[str, Any]) -> str:
     return f"{location.get('file')}|{location.get('sheet')}|{location.get('row')}"
 
 
-def _normalise(text: str) -> str:
+def normalise_text(text: str) -> str:
+    """The text that decides whether two questions are equal: lower case, runs of non-word characters as one space.
+    Extraction and the review both use it, so the two never disagree on what a duplicate is."""
     return re.sub(r"\W+", " ", text.lower()).strip()
 
 
@@ -354,7 +356,7 @@ def mark_exact_duplicates(questions: list[ExtractedQuestion]) -> int:
     seen: dict[str, ExtractedQuestion] = {}
     count = 0
     for question in questions:
-        key = hashlib.sha256(_normalise(question.text).encode("utf-8")).hexdigest()
+        key = hashlib.sha256(normalise_text(question.text).encode("utf-8")).hexdigest()
         first = seen.get(key)
         if first is None:
             seen[key] = question

@@ -33,8 +33,11 @@ let releasing = Promise.resolve()
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
 // lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change, and
 // while the summary or the rows are not read. It sends the revision of the summary read; the server refuses a
-// revision that is not the current one, so a list that changed after the read is never confirmed.
-function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
+// revision that is not the current one, so a list that changed after the read is never confirmed. The language of the
+// review is changed here and not above the section, because only this component holds the revision of the last read.
+// Cancel is the way out of the review without answering; it needs no lock and no revision, so it stays active while
+// another editor holds the lock.
+function ReviewSection({ runId, me, language, languageEditable, busy, onConfirm, onCancel, onClosed, onRunChanged }) {
   const [writing, setWriting] = useState(false)
   // Ends when the write that is in flight ends, so a review that is left during a write releases the lock after it.
   const writeEnd = useRef(Promise.resolve())
@@ -158,10 +161,23 @@ function ReviewSection({ runId, me, language, busy, onConfirm, onClosed }) {
           <Typography id="review-h" component="h2" variant="h2">Review questions</Typography>
           <Typography color="text.secondary">{summaryText(review?.summary)}</Typography>
         </Box>
-        {me.can_edit && <Button variant="contained" disabled={busy || writing || readOnly || !summaryRead || rowsUnread} onClick={confirmQuestions}>Confirm and start answering</Button>}
+        {me.can_edit && (
+          <Box sx={{ display: 'flex', gap: 1 }}>
+            <Button variant="contained" disabled={busy || writing || readOnly || !summaryRead || rowsUnread} onClick={confirmQuestions}>Confirm and start answering</Button>
+            <Button variant="outlined" disabled={busy} onClick={onCancel}>Cancel</Button>
+          </Box>
+        )}
       </Box>
       {held && <Alert severity="warning" variant="outlined">{held}</Alert>}
       {lockError && <Alert severity="error" variant="outlined">{lockError}</Alert>}
+      {me.can_edit && languageEditable && (
+        <LanguagePicker
+          runId={runId} language={language} revision={review?.revision}
+          disabled={readOnly || writing || !summaryRead || rowsUnread}
+          onRefused={afterRefusal} onBusy={onBusy}
+          onChanged={updated => { onRunChanged(updated); setVersion(value => value + 1) }}
+        />
+      )}
       {loadError && (
         <Alert
           severity="error" variant="outlined"
@@ -229,6 +245,8 @@ export default function RunPage({ id, me }) {
     setBusy(false)
     return refused
   }
+
+  const mergeRun = updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))
 
   async function cloneRun() {
     setBusy(true)
@@ -340,12 +358,13 @@ export default function RunPage({ id, me }) {
           <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} onCancel={() => act('cancel')} />
         )}
         {live && <SourcesUsed sources={run.sources} />}
-        {me.can_edit && canChangeLanguage(run) && (
-          <LanguagePicker runId={id} language={shownLanguage} onChanged={updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))} />
+        {run.status !== 'review_pending' && me.can_edit && canChangeLanguage(run) && (
+          <LanguagePicker runId={id} language={shownLanguage} onChanged={mergeRun} />
         )}
         {run.status === 'review_pending' && (
           <ReviewSection
-            key={run.id} runId={run.id} me={me} language={shownLanguage} busy={busy} onClosed={load}
+            key={run.id} runId={run.id} me={me} language={shownLanguage} languageEditable={canChangeLanguage(run)}
+            busy={busy} onClosed={load} onRunChanged={mergeRun} onCancel={() => act('cancel')}
             onConfirm={revision => act('start', revision == null ? '' : `?revision=${revision}`)}
           />
         )}

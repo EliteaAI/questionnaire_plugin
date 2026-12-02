@@ -16,7 +16,7 @@ from pathlib import PurePath
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import case, delete, distinct, func, select, update
+from sqlalchemy import case, delete, distinct, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from ..contexts.join import clamp_limit, join_question_context, texts_of
@@ -30,7 +30,7 @@ from ..contexts.service import (
 from ..db.base import as_utc
 from ..db.models import Run, RunQuestion
 from ..db.scoped import new_scoped, scoped_select
-from ..extraction.questions import MAX_QUESTION_CHARS, _normalise
+from ..extraction.questions import MAX_QUESTION_CHARS, normalise_text
 from ..pipeline.runtime import settings_map
 from ..sources.service import MAX_ID, like_pattern
 from . import lifecycle
@@ -80,11 +80,18 @@ def lock_view(run: Run, user_id: int, now: dt.datetime) -> dict[str, Any]:
             "until": as_utc(run.review_lock_until).isoformat(), "mine": run.review_editor_id == user_id}
 
 
+def editor_label(user_id: int) -> str:
+    """The name shown for an editor whose platform name is not known."""
+    return f"User {user_id}"
+
+
 def claim(session: Session, project_id: int, run_id: int, user_id: int, name: str | None, now: dt.datetime) -> Run:
     """Take or renew the review lock under a row lock and return the run.
 
     The caller resolves ``name`` before this call (an RPC must not run while the row is locked) and passes
-    ``None`` when it already holds a live lock, which keeps the stored name.
+    ``None`` when it already holds a live lock, which keeps the stored name. A lock that ends up with no name,
+    because the run moved to review after the caller read it, stores ``editor_label``, so the page never shows
+    a holder without a name.
     """
     run = session.execute(scoped_select(Run, project_id, Run.id == run_id).with_for_update()
                           .execution_options(populate_existing=True)).scalar_one_or_none()
@@ -95,8 +102,8 @@ def claim(session: Session, project_id: int, run_id: int, user_id: int, name: st
     live = lock_live(run, now)
     if live and run.review_editor_id != user_id:
         raise ReviewRefused(409, HELD, _holder(run))
-    if not live or name is not None:
-        run.review_editor_name = name
+    # A live lock here is the caller's own, so its stored name is kept when the caller passes none.
+    run.review_editor_name = name or (run.review_editor_name if live else None) or editor_label(user_id)
     run.review_editor_id = user_id
     run.review_lock_until = now + dt.timedelta(seconds=REVIEW_LOCK_SECONDS)
     session.flush()
@@ -332,15 +339,12 @@ def _new_row_after(session: Session, project_id: int, run: Run, anchor: RunQuest
     return row
 
 
-def _remove(session: Session, project_id: int, run: Run, ids: list[int], *, delete_rows: bool = True) -> int:
-    """Delete the rows ``ids``, or with ``delete_rows=False`` keep them because only their text changed.
-    Either way the duplicate marks that point at ``ids`` are cleared first, so no row points at a gone row or at
-    another text, and a group without a row loses its review contexts. Returns how many rows went."""
+def _remove(session: Session, project_id: int, run: Run, ids: list[int]) -> int:
+    """Delete the rows ``ids``. The duplicate marks that point at ``ids`` are cleared first, so no row points at a
+    gone row, and a group without a row loses its review contexts. Returns how many rows went."""
     scope = (RunQuestion.project_id == project_id, RunQuestion.run_id == run.id)
     session.execute(update(RunQuestion).where(*scope, RunQuestion.duplicate_of_id.in_(ids)).values(duplicate_of_id=None))
-    gone = 0
-    if delete_rows:
-        gone = int(session.execute(delete(RunQuestion).where(*scope, RunQuestion.id.in_(ids))).rowcount or 0)
+    gone = int(session.execute(delete(RunQuestion).where(*scope, RunQuestion.id.in_(ids))).rowcount or 0)
     stored = run.review_group_contexts or {}
     if stored:
         used = set(session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id,
@@ -351,19 +355,30 @@ def _remove(session: Session, project_id: int, run: Run, ids: list[int], *, dele
     return gone
 
 
-def _mark_duplicates(session: Session, project_id: int, run: Run, row: RunQuestion) -> None:
-    """Apply the exact-duplicate rule of extraction to a row whose text is new: the rows of the run with the same
-    normalised text form one group, the first in ordinal order is the original and every other row points at it.
-    A row with no equal row loses its mark. Call it after ``_remove`` has cleared the marks that point at ``row``,
-    so the group is built again from the stored texts. It reads the texts of the run once; lean: 4,000 characters
-    a row, so a run of thousands of rows is megabytes; index the normalised text when a run needs more."""
-    key = _normalise(row.text_original)
-    group = [r for r in session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id)
-                                        .order_by(RunQuestion.ordinal)).scalars()
-             if r.id == row.id or _normalise(r.text_original) == key]
-    original = group[0]
-    for member in group:
-        member.duplicate_of_id = None if member is original else original.id
+def _old_keys(session: Session, project_id: int, run: Run, ids: list[int]) -> set[str]:
+    """The normalised texts of the rows ``ids`` and of the rows marked a duplicate of them. Call it before the rows
+    change, so a group that loses its original or a member is regrouped from its old text."""
+    rows = session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id,
+                                         or_(RunQuestion.id.in_(ids), RunQuestion.duplicate_of_id.in_(ids)))).scalars()
+    return {normalise_text(r.text_original) for r in rows}
+
+
+def _regroup_duplicates(session: Session, project_id: int, run: Run, keys: set[str]) -> None:
+    """Apply the exact-duplicate rule of extraction to every row of the run whose normalised text is in ``keys``:
+    the first row of a key in ordinal order is the original and has no mark, every other row of the key points at it.
+    A key of one row leaves that row unmarked. Rows of other keys keep their marks. The texts of the run are read
+    once; lean: 4,000 characters a row, so a run of thousands of rows is megabytes; index the normalised text when a
+    run needs more."""
+    groups: dict[str, list[RunQuestion]] = {}
+    for row in session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == run.id)
+                               .order_by(RunQuestion.ordinal)).scalars():
+        key = normalise_text(row.text_original)
+        if key in keys:
+            groups.setdefault(key, []).append(row)
+    for members in groups.values():
+        original = members[0]
+        for member in members:
+            member.duplicate_of_id = None if member is original else original.id
     session.flush()
 
 
@@ -371,26 +386,30 @@ def _mark_duplicates(session: Session, project_id: int, run: Run, row: RunQuesti
 
 
 def edit_question(session: Session, project_id: int, run: Run, question_id: int, payload: Any) -> RunQuestion:
-    """``{"text"?, "number"?}``; the group of a row is never edited. A new text drops the translation, which no
-    longer matches it, and the duplicate marks from and to the row, then marks the row again when it equals another
-    question of the run; a typed number is the user's, so it is no longer marked generated."""
+    """``{"text"?, "number"?}``; the group of a row is never edited. Only a field that differs from the stored one
+    changes the row: a new text drops the translation, which no longer matches it, and regroups the duplicate marks
+    of the old and the new text across the run; a new number is the user's, so it is no longer marked generated.
+    A body that changes nothing leaves the row as it is, with its state."""
     body = _body(payload, set(), {"text", "number"})
     if not body:
         raise ReviewRefused(400, "nothing to change")
-    changes: dict[str, Any] = {}
-    if "text" in body:
-        changes.update(text_original=_text(body["text"]), text_english=None)
-    if "number" in body:
-        changes.update(client_number=_number(body["number"]), number_generated=False)
+    text = _text(body["text"]) if "text" in body else None
+    number = _number(body["number"]) if "number" in body else None
     [row] = _rows(session, project_id, run, [_id(question_id, "id")])
-    reworded = changes.get("text_original", row.text_original) != row.text_original
-    for key, value in changes.items():
-        setattr(row, key, value)
+    reworded = text is not None and text != row.text_original
+    renumbered = number is not None and number != row.client_number
+    if not (reworded or renumbered):
+        return row
+    keys: set[str] = set()
+    if reworded:
+        keys = _old_keys(session, project_id, run, [row.id]) | {normalise_text(text)}
+        row.text_original, row.text_english = text, None
+    if renumbered:
+        row.client_number, row.number_generated = number, False
     row.review_state = "edited"
     session.flush()
-    _remove(session, project_id, run, [row.id] if reworded else [], delete_rows=False)
     if reworded:
-        _mark_duplicates(session, project_id, run, row)
+        _regroup_duplicates(session, project_id, run, keys)
     return row
 
 
@@ -407,15 +426,19 @@ def add_question(session: Session, project_id: int, run: Run, payload: Any) -> R
         generated = False
     row = _new_row_after(session, project_id, run, anchor, text_original=text, client_number=number,
                          number_generated=generated, review_state="added")
-    _mark_duplicates(session, project_id, run, row)
+    _regroup_duplicates(session, project_id, run, {normalise_text(text)})
     return row
 
 
 def delete_questions(session: Session, project_id: int, run: Run, payload: Any) -> int:
-    """``{"ids"}``: delete the rows; returns how many went."""
+    """``{"ids"}``: delete the rows; returns how many went. A row that was the original of a duplicate group hands
+    that part to the next equal row of the run, and the rows marked a duplicate of a deleted row are regrouped."""
     ids = _ids(_body(payload, {"ids"})["ids"])
     _rows(session, project_id, run, ids)
-    return _remove(session, project_id, run, ids)
+    keys = _old_keys(session, project_id, run, ids)
+    gone = _remove(session, project_id, run, ids)
+    _regroup_duplicates(session, project_id, run, keys)
+    return gone
 
 
 def set_excluded(session: Session, project_id: int, run: Run, payload: Any, excluded: bool) -> int:
@@ -450,9 +473,10 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     so a repeated merge keeps the numbers of the earlier one; the other rows are deleted. It takes the distinct file
     contexts of all rows and the newest attached version of each context, within the count limit of one question.
     The size limit refuses only a merge whose question, run and file contexts pass it and are longer than those of
-    every merged row, so a row that is already over the limit does not block the merge by itself. Its new text ends
-    the duplicate marks from and to it, then marks it again when it equals another question of the run. Excluded and included rows are not merged, so no text changes between
-    answered and not answered without the user's choice."""
+    every merged row, so a row that is already over the limit does not block the merge by itself. The duplicate groups
+    of every merged text and of the new text are regrouped across the run: a row that was the original hands that
+    part to the next equal row. Excluded and included rows are not merged, so no text changes between answered and
+    not answered without the user's choice."""
     ids = _ids(_body(payload, {"ids"})["ids"], minimum=2)
     rows = _rows(session, project_id, run, ids)
     refusal = _merge_refusal(rows)
@@ -487,22 +511,22 @@ def merge_questions(session: Session, project_id: int, run: Run, payload: Any) -
     note_lines = [r.note for r in rows if r.note and r.note.strip()]
     if numbers:
         note_lines.append("Merged numbers: " + ", ".join(numbers))
+    keys = _old_keys(session, project_id, run, ids) | {normalise_text(text)}
     _remove(session, project_id, run, [r.id for r in others])
     first.text_original, first.text_english = text, None
     first.context_version_ids, first.file_context = contexts, file_context
     first.note = "\n".join(note_lines) or None
-    first.review_state, first.duplicate_of_id = "merged", None
+    first.review_state = "merged"
     session.flush()
-    _remove(session, project_id, run, [first.id], delete_rows=False)
-    _mark_duplicates(session, project_id, run, first)
+    _regroup_duplicates(session, project_id, run, keys)
     return first
 
 
 def split_question(session: Session, project_id: int, run: Run, payload: Any) -> tuple[RunQuestion, RunQuestion]:
     """``{"id", "texts": [first, second]}``: the row keeps the first text and its number; the second text becomes
     the next row with a generated number. Both keep the contexts and the exclusion of the row they came from. A first
-    text other than the old one ends the duplicate marks from and to the row. Each of the two rows is marked again
-    when its text equals another question of the run."""
+    text other than the old one regroups the duplicate marks of the old and the new first text across the run; the
+    second text is always regrouped, so it is marked when it equals another question of the run."""
     body = _body(payload, {"id", "texts"})
     texts = body["texts"]
     if not isinstance(texts, list) or len(texts) != 2:
@@ -511,16 +535,14 @@ def split_question(session: Session, project_id: int, run: Run, payload: Any) ->
     [row] = _rows(session, project_id, run, [_id(body["id"], "id")])
     number = next_generated_number(session, project_id, run)
     reworded = first_text != row.text_original
+    keys = {normalise_text(second_text)}
     if reworded:
-        row.duplicate_of_id = None
+        keys |= _old_keys(session, project_id, run, [row.id]) | {normalise_text(first_text)}
     row.text_original, row.text_english, row.review_state = first_text, None, "split"
     second = _new_row_after(session, project_id, run, row, text_original=second_text, client_number=number,
                             number_generated=True, review_state="split", excluded_by_user=row.excluded_by_user,
                             context_version_ids=list(row.context_version_ids or []))
-    if reworded:
-        _remove(session, project_id, run, [row.id], delete_rows=False)
-        _mark_duplicates(session, project_id, run, row)
-    _mark_duplicates(session, project_id, run, second)
+    _regroup_duplicates(session, project_id, run, keys)
     return row, second
 
 

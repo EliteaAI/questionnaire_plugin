@@ -81,7 +81,7 @@ def review_editor_name(module, actor, run_id) -> str | None:
             return None
         if review.lock_live(run, utcnow()) and run.review_editor_id == actor.user_id:
             return run.review_editor_name
-    return module.user_name_of(actor.user_id) or f"User {actor.user_id}"
+    return module.user_name_of(actor.user_id) or review.editor_label(actor.user_id)
 
 
 def _event(session, actor, run, message, stage=None, **data):
@@ -372,18 +372,32 @@ class Route:
         ``run.progress`` has one writer (the worker that holds the lease), so the route never touches it.
 
         While the questions are in review it writes ``run.review_language`` only, so the label of the review changes
-        and the Excel and the answering keep the language that extraction found."""
+        and the Excel and the answering keep the language that extraction found. It is a review write like the
+        others: it takes the review lock, needs the ``revision`` of the caller's last read and adds 1 to the revision,
+        also for the code that is already set. The lock comes first, so another editor's lock answers 409 with the
+        editor even when the revision is missing. Outside review it needs neither. The run row is locked before the
+        status decides which of the two applies."""
         actor = current_actor()
         payload = _json_body()
         code = payload.get("language") if isinstance(payload, dict) and set(payload) == {"language"} else None
         code = code.strip().lower() if isinstance(code, str) else ""
         if not LANG_CODE_RE.match(code):
             return _error(400, 'body must be {"language": "<2 or 3 letter language code>"}')
+        seen = seen_revision()
+        name = review_editor_name(self, actor, run_id)
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)
+            session.refresh(run, with_for_update=True)
             if run.status in LANGUAGE_LOCKED_STATUSES or not (run.progress or {}).get("total"):
                 return _error(409, "the language can be changed after the questions are extracted")
             in_review = run.status == lifecycle.REVIEW_PENDING
+            if in_review:
+                try:
+                    review.claim(session, actor.project_id, run.id, actor.user_id, name, utcnow())
+                    review.check_revision(run, seen)
+                except review.ReviewRefused as exc:
+                    session.rollback()
+                    return review_refusal(exc)
             shown = (run.review_language or run.language) if in_review else run.language
             if shown != code:
                 _event(session, actor, run, f"language changed from {shown or 'unknown'} to {code}",
@@ -392,6 +406,9 @@ class Route:
                     run.review_language = code
                 else:
                     run.language = code
+            if in_review:
+                review.bump_revision(run)
+            if in_review or shown != code:
                 session.commit()
             body = _body(session, actor, run)
         log.info("project %s: run %s language set to %s by user %s", actor.project_id, run_id, code, actor.user_id)

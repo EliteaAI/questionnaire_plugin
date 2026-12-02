@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from plugins.questionnaire_plugin.core.contexts import service as contexts
 from plugins.questionnaire_plugin.core.db.models import Run, RunQuestion
+from plugins.questionnaire_plugin.core.extraction.questions import normalise_text
 from plugins.questionnaire_plugin.core.runs import lifecycle, review
 from plugins.questionnaire_plugin.core.runs.review import ReviewRefused
 from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
@@ -97,7 +98,30 @@ def test_claim_after_expiry_moves_the_lock_and_drops_the_old_name(session_factor
         run = make_run(session)
         review.claim(session, PROJECT, run.id, 7, "Ann", NOW)
         review.claim(session, PROJECT, run.id, 8, None, NOW + dt.timedelta(seconds=120))
-        assert (run.review_editor_id, run.review_editor_name) == (8, None)
+        assert (run.review_editor_id, run.review_editor_name) == (8, "User 8")
+
+
+def test_claim_without_a_name_on_a_free_lock_stores_the_editor_label(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        review.claim(session, PROJECT, run.id, 7, None, NOW)
+        assert (run.review_editor_id, run.review_editor_name) == (7, review.editor_label(7))
+        assert review.editor_label(7) == "User 7"
+
+
+def test_claim_by_a_live_holder_with_no_stored_name_stores_the_editor_label(session_factory):
+    with session_factory() as session:
+        run = make_run(session, review_editor_id=7, review_editor_name=None, review_lock_until=NOW + dt.timedelta(seconds=30))
+        review.claim(session, PROJECT, run.id, 7, None, NOW)
+        assert run.review_editor_name == "User 7"
+
+
+def test_claim_with_a_name_replaces_the_label_of_a_live_holder(session_factory):
+    with session_factory() as session:
+        run = make_run(session, review_editor_id=7, review_editor_name="User 7",
+                       review_lock_until=NOW + dt.timedelta(seconds=30))
+        review.claim(session, PROJECT, run.id, 7, "Ann", NOW)
+        assert run.review_editor_name == "Ann"
 
 
 def test_claim_reads_the_lock_from_the_database_not_from_a_loaded_row(session_factory):
@@ -370,6 +394,57 @@ def test_edit_number_is_no_longer_generated(session_factory):
         row = make_row(session, run, 1, number="gen-1", number_generated=True)
         review.edit_question(session, PROJECT, run, row.id, {"number": "4.1"})
         assert (row.client_number, row.number_generated) == ("4.1", False)
+
+
+@pytest.mark.parametrize("text", ["Old?", "  Old?  ", "Old?\t"], ids=["same", "edge-spaces", "edge-tab"])
+def test_edit_with_the_same_text_keeps_the_translation_and_the_state(session_factory, text):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Old?", text_english="Old in English?")
+        assert review.edit_question(session, PROJECT, run, row.id, {"text": text}) is row
+        assert (row.text_original, row.text_english, row.review_state) == ("Old?", "Old in English?", "extracted")
+
+
+def test_edit_with_a_text_of_another_case_is_a_new_text(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Old?", text_english="Old in English?")
+        review.edit_question(session, PROJECT, run, row.id, {"text": "OLD?"})
+        assert (row.text_original, row.text_english, row.review_state) == ("OLD?", None, "edited")
+
+
+def test_edit_of_the_number_only_keeps_the_translation_and_marks_the_row_edited(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Old?", number="gen-1", number_generated=True,
+                       text_english="Old in English?")
+        review.edit_question(session, PROJECT, run, row.id, {"number": "4.1"})
+        assert (row.text_english, row.review_state, row.number_generated) == ("Old in English?", "edited", False)
+
+
+def test_edit_with_the_stored_number_changes_nothing(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, number="gen-1", number_generated=True)
+        review.edit_question(session, PROJECT, run, row.id, {"number": " gen-1 "})
+        assert (row.client_number, row.number_generated, row.review_state) == ("gen-1", True, "extracted")
+
+
+def test_edit_of_the_text_and_the_stored_number_marks_only_the_text_as_changed(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Old?", number="gen-1", number_generated=True, text_english="Old?")
+        review.edit_question(session, PROJECT, run, row.id, {"text": "New?", "number": "gen-1"})
+        assert (row.text_original, row.text_english, row.number_generated, row.review_state) == (
+            "New?", None, True, "edited")
+
+
+def test_edit_with_the_same_text_and_a_new_number_keeps_the_translation(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        row = make_row(session, run, 1, text="Old?", number="1", text_english="Old in English?")
+        review.edit_question(session, PROJECT, run, row.id, {"text": "Old?", "number": "2"})
+        assert (row.text_english, row.client_number, row.review_state) == ("Old in English?", "2", "edited")
 
 
 def test_edit_keeps_a_multibyte_text_of_exactly_the_limit(session_factory):
@@ -1387,6 +1462,130 @@ def test_split_that_keeps_the_first_text_marks_only_the_new_row(session_factory)
         row = make_row(session, run, 1, text="same")
         review.split_question(session, PROJECT, run, {"id": row.id, "texts": ["same", "Same"]})
         assert targets(session, run) == {"same": None, "Same": "same"}
+
+
+# ------------------------------------------------------------------ duplicate groups across the run
+
+
+def three_equal(session):
+    """Three rows with one normalised text and a fourth of another; the first is the original of the other two."""
+    run = make_run(session)
+    one = make_row(session, run, 1, text="Same?")
+    make_row(session, run, 2, text="same", duplicate_of_id=one.id)
+    make_row(session, run, 3, text="SAME!", duplicate_of_id=one.id)
+    make_row(session, run, 4, text="Other?")
+    return run, rows_of(session, run)
+
+
+def assert_the_duplicate_rule(session, run):
+    """Every row of the run: the first row of a normalised text has no mark, every later one points at that first row."""
+    session.commit()
+    session.expire_all()
+    first_of = {}
+    for row in rows_of(session, run):
+        key = normalise_text(row.text_original)
+        if key not in first_of:
+            first_of[key] = row.id
+            assert row.duplicate_of_id is None, f"{row.text_original!r} is the original of its text"
+        else:
+            assert row.duplicate_of_id == first_of[key], f"{row.text_original!r} points at the original of its text"
+
+
+def test_add_after_the_first_of_three_equal_rows_keeps_the_first_as_the_original(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.add_question(session, PROJECT, run, {"after_id": rows[0].id, "text": "Same ?"})
+        assert targets(session, run) == {"Same?": None, "Same ?": "Same?", "same": "Same?", "SAME!": "Same?",
+                                         "Other?": None}
+
+
+def test_edit_of_the_original_hands_the_group_to_the_next_row(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.edit_question(session, PROJECT, run, rows[0].id, {"text": "Changed?"})
+        assert targets(session, run) == {"Changed?": None, "same": None, "SAME!": "same", "Other?": None}
+
+
+def test_merge_of_the_original_hands_the_group_to_the_next_row(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.merge_questions(session, PROJECT, run, {"ids": [rows[0].id, rows[3].id]})
+        assert targets(session, run) == {"Same?\n\nOther?": None, "same": None, "SAME!": "same"}
+
+
+def test_split_of_the_original_into_new_texts_hands_the_group_to_the_next_row(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.split_question(session, PROJECT, run, {"id": rows[0].id, "texts": ["Alpha", "Beta"]})
+        assert targets(session, run) == {"Alpha": None, "Beta": None, "same": None, "SAME!": "same", "Other?": None}
+
+
+def test_split_that_keeps_the_old_text_as_the_second_part_makes_that_part_the_original(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.split_question(session, PROJECT, run, {"id": rows[0].id, "texts": ["New", "Same?"]})
+        assert targets(session, run) == {"New": None, "Same?": None, "same": "Same?", "SAME!": "Same?", "Other?": None}
+
+
+def test_split_that_keeps_the_first_text_keeps_the_original_of_equal_rows(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.split_question(session, PROJECT, run, {"id": rows[0].id, "texts": ["Same?", "Tail"]})
+        assert targets(session, run) == {"Same?": None, "Tail": None, "same": "Same?", "SAME!": "Same?", "Other?": None}
+
+
+def test_delete_of_the_original_hands_the_group_to_the_next_row(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.delete_questions(session, PROJECT, run, {"ids": [rows[0].id]})
+        assert targets(session, run) == {"same": None, "SAME!": "same", "Other?": None}
+
+
+@pytest.mark.parametrize("gone, left", [
+    ([1], {"Same?": None, "SAME!": "Same?", "Other?": None}),
+    ([2], {"Same?": None, "same": "Same?", "Other?": None}),
+    ([0, 1], {"SAME!": None, "Other?": None}),
+    ([0, 1, 2], {"Other?": None}),
+], ids=["middle", "last-equal", "two-first", "whole-group"])
+def test_delete_regroups_the_rows_that_are_left(session_factory, gone, left):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        review.delete_questions(session, PROJECT, run, {"ids": [rows[i].id for i in gone]})
+        assert targets(session, run) == left
+
+
+def test_a_touched_text_regroups_equal_rows_of_other_files(session_factory):
+    with session_factory() as session:
+        run = make_run(session)
+        make_row(session, run, 1, text="Shared?", file="a.xlsx")
+        make_row(session, run, 2, text="shared", file="b.xlsx")
+        third = make_row(session, run, 3, text="Third?", file="b.xlsx")
+        review.edit_question(session, PROJECT, run, third.id, {"text": "SHARED"})
+        assert targets(session, run) == {"Shared?": None, "shared": "Shared?", "SHARED": "Shared?"}
+
+
+def test_an_edit_that_keeps_the_text_leaves_marks_of_unequal_texts(session_factory):
+    with session_factory() as session:
+        run, rows = marked_rows(session)
+        review.edit_question(session, PROJECT, run, rows[0].id, {"number": "5"})
+        assert marks(session, run) == {"one": False, "two": True, "three": True, "four": False, "five": True}
+
+
+def test_a_mixed_sequence_of_changes_keeps_the_rule_for_every_row(session_factory):
+    with session_factory() as session:
+        run, rows = three_equal(session)
+        added = review.add_question(session, PROJECT, run, {"after_id": rows[1].id, "text": "same ?"})
+        assert_the_duplicate_rule(session, run)
+        review.edit_question(session, PROJECT, run, rows[0].id, {"text": "Fresh?"})
+        assert_the_duplicate_rule(session, run)
+        review.split_question(session, PROJECT, run, {"id": rows[1].id, "texts": ["Other?", "same"]})
+        assert_the_duplicate_rule(session, run)
+        review.merge_questions(session, PROJECT, run, {"ids": [rows[2].id, added.id]})
+        assert_the_duplicate_rule(session, run)
+        review.delete_questions(session, PROJECT, run, {"ids": [rows[0].id]})
+        assert_the_duplicate_rule(session, run)
+        review.edit_question(session, PROJECT, run, rows[3].id, {"text": "OTHER"})
+        assert_the_duplicate_rule(session, run)
 
 
 # ------------------------------------------------------------------ review revision
