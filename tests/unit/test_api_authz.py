@@ -293,6 +293,33 @@ def test_context_routes_follow_the_role_rules(app):
     assert c.delete(f"/backend/contexts/{cid}", headers=hdr(ADMIN)).status_code == 200
 
 
+def test_config_routes_follow_the_access_policy(app):
+    c = app.test_client()
+    made = c.post("/backend/configs", json={"name": "Bank", "guidance": "g"}, headers=hdr(EDITOR))
+    assert made.status_code == 201
+    base = f"/backend/configs/{made.get_json()['id']}"
+    own_reads = [base, f"{base}/versions", f"{base}/versions/1", f"{base}/compare?from=1&to=1"]
+    list_reads = ["/backend/configs", "/backend/configs/defaults"]
+    writes = [("POST", "/backend/configs", {"name": "X"}, 201), ("PUT", base, {"base_version": 1}, 200),
+              ("POST", f"{base}/copy", None, 201)]
+    for path in own_reads + list_reads:
+        assert c.get(path, headers=hdr(VIEWER)).status_code == 200, path
+        assert c.get(path, headers=hdr(EDITOR)).status_code == 200, path
+        assert c.get(path, headers=hdr(STRANGER)).status_code == 403, path
+        assert c.get(path).status_code == 403, path
+    for path in own_reads:
+        assert c.get(path, headers=hdr(ADMIN, project=P2)).status_code == 404, path
+    assert c.get("/backend/configs", headers=hdr(ADMIN, project=P2)).get_json()["total"] == 0
+    assert c.get("/backend/configs/defaults", headers=hdr(ADMIN, project=P2)).status_code == 200
+    for method, path, body, ok in writes:
+        assert c.open(path, method=method, json=body, headers=hdr(VIEWER)).status_code == 403, path
+        assert c.open(path, method=method, json=body, headers=hdr(STRANGER)).status_code == 403, path
+        assert c.open(path, method=method, json=body, headers=hdr(EDITOR)).status_code == ok, path
+    assert c.put(base, json={"base_version": 2, "sources": [1]}, headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.post(f"{base}/copy", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.delete(base, headers=hdr(ADMIN)).status_code == 405
+
+
 def test_viewer_is_refused_to_set_a_category_column_or_file_types(app):
     c = app.test_client()
     settings = {"site_url": "https://example.sharepoint.com/sites/team", "credential": "sp-cred", "library": "Docs",

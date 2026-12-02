@@ -1,0 +1,258 @@
+"""Configs: the saved setup of a run (sources, exclusions, guidance, contexts, answer settings), saved as versions.
+
+``config`` holds the name and the description and is not versioned. Every save writes a new
+``config_version`` that holds every other field, so an earlier version is never edited and a run keeps the
+version it used. Functions flush and never commit; the route commits.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..contexts.service import (
+    COPY_PREFIX,
+    MAX_CONTEXT_CHARS,
+    MAX_NAME_CHARS,
+    ContextError,
+    VersionConflict,
+    clean_description,
+    clean_name,
+    context_entries,
+    create_config,
+    current_version_ids,
+    flush_version,
+    latest_config_version,
+    validate_config_contexts,
+)
+from ..db.base import utcnow
+from ..db.models import Config, ConfigVersion, Run, Source
+from ..db.scoped import new_scoped, scoped_select
+from ..runs.serialize import MAX_SOURCES_PER_RUN
+from ..runs.settings_store import effective_settings
+
+MAX_EXCLUSIONS = 200
+MAX_EXCLUSION_CHARS = 2000
+MAX_NOTE_CHARS = 500
+MAX_REFERENCES = 10
+ANSWER_SETTING_KEYS = ("max_references", "show_suggestions")
+VERSION_FIELDS = frozenset({"sources", "exclusions", "guidance", "overall_context_ids", "group_contexts",
+                            "answer_settings", "change_note"})
+# The versioned fields of a version row, by the names of the row.
+COPIED_FIELDS = ("sources", "exclusions", "guidance", "overall_context_version_ids", "group_contexts", "answer_settings")
+
+
+class ConfigError(ContextError):
+    """A user-facing problem with a config body; the message is fixed text that names the field."""
+
+
+def _text(value: Any, field: str, limit: int) -> str | None:
+    """Text of at most ``limit`` characters with no NUL byte (PostgreSQL refuses it); blank is ``None``."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > limit or "\x00" in value:
+        raise ConfigError(f"{field} must be text of at most {limit} characters")
+    return value if value.strip() else None
+
+
+def _int_list(value: Any, field: str, limit: int) -> list[int]:
+    if (not isinstance(value, list) or len(value) > limit
+            or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in value)):
+        raise ConfigError(f"{field} must be a list of at most {limit} positive numbers")
+    return list(dict.fromkeys(value))
+
+
+def _exclusions(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list) or len(value) > MAX_EXCLUSIONS:
+        raise ConfigError(f"exclusions must be a list of at most {MAX_EXCLUSIONS} items")
+    out = []
+    for entry in value:
+        text = entry.get("text") if isinstance(entry, dict) and set(entry) == {"kind", "text"} and entry["kind"] == "text" else None
+        if _text(text, "exclusions", MAX_EXCLUSION_CHARS) is None:
+            raise ConfigError(f"each exclusion is {{kind: text, text}} with 1 to {MAX_EXCLUSION_CHARS} characters")
+        out.append({"kind": "text", "text": text})
+    return out
+
+
+def _answer_settings(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) - set(ANSWER_SETTING_KEYS):
+        raise ConfigError("answer_settings holds max_references and show_suggestions only")
+    refs = value.get("max_references", 1)
+    if isinstance(refs, bool) or not isinstance(refs, int) or not 1 <= refs <= MAX_REFERENCES:
+        raise ConfigError(f"max_references must be a number from 1 to {MAX_REFERENCES}")
+    if not isinstance(value.get("show_suggestions", True), bool):
+        raise ConfigError("show_suggestions must be true or false")
+    return dict(value)
+
+
+def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
+    """Body of ``POST /backend/configs`` (``create``) or ``PUT /backend/configs/<id>``. Only the fields of a config
+    are allowed: any other key (a model, a prompt, a version, an owner) is refused.
+
+    The result has ``name``, ``description`` and ``versioned`` (a create with a versioned field writes version 1)
+    for a create, or ``base_version`` for a save. A save replaces the whole field set: a missing field is empty.
+    """
+    allowed = VERSION_FIELDS | ({"name", "description"} if create else {"base_version"})
+    if not isinstance(payload, dict):
+        raise ConfigError("body must be a JSON object")
+    if set(payload) - allowed:
+        raise ConfigError("unknown field in the body")
+    out: dict[str, Any] = {}
+    if create:
+        out.update(name=clean_name(payload.get("name")), description=clean_description(payload.get("description")),
+                   versioned=bool(set(payload) & VERSION_FIELDS))
+    else:
+        base = payload.get("base_version")
+        if isinstance(base, bool) or not isinstance(base, int) or base < 0:
+            raise ConfigError("base_version is required: the version number the form was loaded from")
+        out["base_version"] = base
+    contexts = validate_config_contexts({"overall_context_ids": payload.get("overall_context_ids", []),
+                                         "group_contexts": payload.get("group_contexts", [])})
+    guidance = _text(payload.get("guidance"), "guidance", MAX_CONTEXT_CHARS)
+    out.update(sources=_int_list(payload.get("sources", []), "sources", MAX_SOURCES_PER_RUN),
+               exclusions=_exclusions(payload.get("exclusions", [])), guidance=guidance,
+               overall=contexts["overall"], groups=contexts["groups"],
+               answer_settings=_answer_settings(payload.get("answer_settings", {})),
+               change_note=_text(payload.get("change_note"), "change_note", MAX_NOTE_CHARS))
+    return out
+
+
+def _version_values(session: Session, project_id: int, data: dict[str, Any]) -> dict[str, Any]:
+    """The checked columns of a new version: every source is live and in the project, every context is live."""
+    ids = data["sources"]
+    if ids:
+        found = set(session.execute(scoped_select(Source, project_id, Source.id.in_(ids), Source.is_deleted.is_(False))
+                                    .with_only_columns(Source.id)).scalars())
+        if found != set(ids):
+            raise ConfigError("sources: one of the sources does not exist")
+    wanted = list(data["overall"]) + [i for ids in data["groups"].values() for i in ids]
+    current = current_version_ids(session, project_id, wanted)
+    return {"sources": data["sources"], "exclusions": data["exclusions"], "guidance": data["guidance"],
+            "overall_context_version_ids": [current[i] for i in data["overall"]],
+            "group_contexts": [{"group": name, "context_version_ids": [current[i] for i in ids]}
+                               for name, ids in data["groups"].items() if ids],
+            "answer_settings": data["answer_settings"], "change_note": data["change_note"]}
+
+
+def _write_version(session: Session, project_id: int, user_id: int | None, config: Config, values: dict[str, Any]) -> ConfigVersion:
+    row = new_scoped(ConfigVersion, project_id, config_id=config.id, version=config.current_version + 1,
+                     created_by=user_id, created_at=utcnow(), **values)
+    session.add(row)
+    config.current_version += 1
+    config.updated_at = utcnow()
+    flush_version(session)
+    return row
+
+
+def create_full_config(session: Session, project_id: int, user_id: int | None, data: dict[str, Any]) -> Config:
+    """A config; with a versioned field in the body it also gets version 1. Every check runs before a row is added."""
+    values = _version_values(session, project_id, data) if data["versioned"] else None
+    config = create_config(session, project_id, user_id, data)
+    if values is not None:
+        _write_version(session, project_id, user_id, config, values)
+    return config
+
+
+def save_config(session: Session, project_id: int, user_id: int | None, config: Config, data: dict[str, Any]) -> ConfigVersion:
+    """Write the next version. A ``base_version`` that is not the current one means another save came first."""
+    if data["base_version"] != config.current_version:
+        raise VersionConflict
+    return _write_version(session, project_id, user_id, config, _version_values(session, project_id, data))
+
+
+def copy_config(session: Session, project_id: int, user_id: int | None, source: Config) -> Config:
+    """A new config named ``Copy of <name>`` with the latest version of the original as its version 1 (none when it has none)."""
+    copy = create_config(session, project_id, user_id, {"name": (COPY_PREFIX + source.name)[:MAX_NAME_CHARS],
+                                                        "description": source.description})
+    latest = latest_config_version(session, project_id, source)
+    if latest is not None:
+        values = {field: deepcopy(getattr(latest, field)) for field in COPIED_FIELDS}
+        _write_version(session, project_id, user_id, copy, {**values, "change_note": f"copied from version {latest.version}"})
+    return copy
+
+
+def default_answer_settings(session: Session, project_id: int) -> dict[str, Any]:
+    """The admin values a new config form starts from; only these two keys leave the settings list."""
+    wanted = {"run.max_references", "run.show_suggestions"}
+    return {row["key"]: row["value"] for row in effective_settings(session, project_id) if row["key"] in wanted}
+
+
+# ------------------------------------------------------------------ views
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if value else None
+
+
+def config_to_dict(config: Config) -> dict[str, Any]:
+    return {"id": config.id, "name": config.name, "description": config.description,
+            "current_version": config.current_version, "owner_user_id": config.owner_user_id,
+            "created_at": _iso(config.created_at), "updated_at": _iso(config.updated_at)}
+
+
+def version_to_dict(version: ConfigVersion) -> dict[str, Any]:
+    return {"id": version.id, "config_id": version.config_id, "version": version.version,
+            **{field: getattr(version, field) for field in COPIED_FIELDS}, "change_note": version.change_note,
+            "created_by": version.created_by, "created_at": _iso(version.created_at)}
+
+
+def version_contexts(session: Session, project_id: int, version: ConfigVersion | None) -> dict[str, Any]:
+    """Names of the contexts of one version, with a flag for a deleted one."""
+    if version is None:
+        return {"overall": [], "groups": []}
+    return {"overall": context_entries(session, project_id, [int(i) for i in version.overall_context_version_ids or []]),
+            "groups": [{"group": e.get("group"),
+                        "contexts": context_entries(session, project_id, [int(i) for i in e.get("context_version_ids") or []])}
+                       for e in version.group_contexts or []]}
+
+
+def config_detail(session: Session, project_id: int, config: Config) -> dict[str, Any]:
+    latest = latest_config_version(session, project_id, config)
+    return {**config_to_dict(config), "latest": version_to_dict(latest) if latest else None,
+            "contexts": version_contexts(session, project_id, latest)}
+
+
+def get_version(session: Session, project_id: int, config: Config, number: int) -> ConfigVersion | None:
+    return session.execute(scoped_select(ConfigVersion, project_id, ConfigVersion.config_id == config.id,
+                                         ConfigVersion.version == number)).scalar_one_or_none()
+
+
+def _page(session: Session, base, order: list, limit: int, offset: int, to_dict) -> dict[str, Any]:
+    total = session.execute(select(func.count()).select_from(base.subquery())).scalar_one()
+    rows = session.execute(base.order_by(*order).limit(limit).offset(offset)).scalars().all()
+    return {"items": [to_dict(r) for r in rows], "total": int(total), "limit": limit, "offset": offset}
+
+
+def list_configs(session: Session, project_id: int, limit: int, offset: int) -> dict[str, Any]:
+    base = scoped_select(Config, project_id, Config.is_deleted.is_(False))
+    return _page(session, base, [Config.updated_at.desc(), Config.id.desc()], limit, offset, config_to_dict)
+
+
+def list_versions(session: Session, project_id: int, config: Config, limit: int, offset: int) -> dict[str, Any]:
+    base = scoped_select(ConfigVersion, project_id, ConfigVersion.config_id == config.id)
+    return _page(session, base, [ConfigVersion.version.desc()], limit, offset, version_to_dict)
+
+
+def config_labels(session: Session, project_id: int, runs: list[Run]) -> dict[int, dict[str, Any]]:
+    """``{run.id: {"config_name", "config_version"}}`` for the runs that have a config, in at most two queries.
+
+    A run that started shows the version it pinned; a draft shows the latest version number (``None`` when the
+    config has no version). A deleted config keeps its name, because the run is history. A run with no config has no entry.
+    """
+    config_ids = sorted({r.config_id for r in runs if r.config_id})
+    if not config_ids:
+        return {}
+    configs = {c.id: c for c in session.execute(scoped_select(Config, project_id, Config.id.in_(config_ids))).scalars()}
+    pinned_ids = sorted({r.config_version_id for r in runs if r.config_version_id})
+    pinned = {v.id: v.version for v in session.execute(
+        scoped_select(ConfigVersion, project_id, ConfigVersion.id.in_(pinned_ids))).scalars()} if pinned_ids else {}
+    labels = {}
+    for run in runs:
+        config = configs.get(run.config_id)
+        if config is not None:
+            version = pinned.get(run.config_version_id) if run.config_version_id else (config.current_version or None)
+            labels[run.id] = {"config_name": config.name, "config_version": version}
+    return labels
