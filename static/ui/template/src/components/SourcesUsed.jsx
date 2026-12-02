@@ -70,9 +70,14 @@ export default function SourcesUsed({ runId, sources, summary, inline = false })
   const items = Object.entries(sources || {})
   if (items.length === 0) return null
   const lines = summary?.lines || []
+  // A source that kept its last index (change check failed, or another run used it) shows without a click.
+  const warnings = (summary?.warnings || []).map(line => (
+    <Alert key={line} severity="warning" variant="outlined" sx={{ mb: 1 }}>{line}</Alert>
+  ))
   if (inline) {
     return (
       <Box>
+        {warnings}
         <Typography variant="caption" color="text.secondary" component="div">
           {summary?.title ? `${summary.title}. ` : ''}Sources used: {items.map(([, source]) => `${source.name} (${source.item_count ?? 0} items, synced ${formatDate(source.synced_at)})`).join(' · ')}
         </Typography>
@@ -81,16 +86,19 @@ export default function SourcesUsed({ runId, sources, summary, inline = false })
     )
   }
   return (
-    <Paper component="details" variant="outlined" sx={{ p: 2.5 }}>
-      <Typography component="summary" sx={{ fontWeight: 600, cursor: 'pointer' }}>{summary?.title || 'Sources used in this run'}</Typography>
-      {lines.length > 0 && (
-        <Box component="ul" sx={{ m: 0, mt: 1, pl: 3 }}>
-          {lines.map(line => <li key={line}>{line}</li>)}
+    <>
+      {warnings}
+      <Paper component="details" variant="outlined" sx={{ p: 2.5 }}>
+        <Typography component="summary" sx={{ fontWeight: 600, cursor: 'pointer' }}>{summary?.title || 'Sources used in this run'}</Typography>
+        {lines.length > 0 && (
+          <Box component="ul" sx={{ m: 0, mt: 1, pl: 3 }}>
+            {lines.map(line => <li key={line}>{line}</li>)}
+          </Box>
+        )}
+        <Box component="ul" sx={{ listStyle: 'none', m: 0, mt: 1.5, p: 0 }}>
+          {items.map(([id, source]) => <SourceRow key={id} runId={runId} id={id} source={source} />)}
         </Box>
-      )}
-      <Box component="ul" sx={{ listStyle: 'none', m: 0, mt: 1.5, p: 0 }}>
-        {items.map(([id, source]) => <SourceRow key={id} runId={runId} id={id} source={source} />)}
-      </Box>
-    </Paper>
+      </Paper>
+    </>
   )
 }

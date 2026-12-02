@@ -43,14 +43,16 @@ def _source_line(entry: dict[str, Any]) -> str:
 
 
 def sources_summary(snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    """What the run did with its sources: a title, ``up_to_date`` when it indexed nothing, and one line per source.
+    """What the run did with its sources: a title, ``up_to_date`` when it indexed nothing, one line per source,
+    and ``warnings``: the lines of the sources that kept their last index (the page shows these without a click).
 
     A run with no source in its snapshot yet has no lines.
     """
     entries = [entry for entry in (snapshot or {}).values() if isinstance(entry, dict)]
     unchanged = bool(entries) and all(entry.get("decision") in UNCHANGED_DECISIONS for entry in entries)
     return {"up_to_date": unchanged, "title": "Sources up to date" if unchanged else "Sources synced",
-            "lines": [_source_line(entry) for entry in entries]}
+            "lines": [_source_line(entry) for entry in entries],
+            "warnings": [_source_line(entry) for entry in entries if entry.get("decision") in _REUSE_LINES]}
 
 
 def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int | None = None,

@@ -736,7 +736,7 @@ def test_run_detail_has_a_summary_with_one_line_per_source(env):
     rid, _sync = _run_with_sources(sf, snapshot, source_ids=(1, 2))
     summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
     assert summary == {"up_to_date": False, "title": "Sources synced",
-                       "lines": ["Jira OPS: 12 added, 2 changed", "Wiki: synced"]}
+                       "lines": ["Jira OPS: 12 added, 2 changed", "Wiki: synced"], "warnings": []}
     listed = next(r for r in c.get("/backend/runs", headers=hdr(VIEWER)).get_json()["items"] if r["id"] == rid)
     assert listed["sources_summary"] == summary
 
@@ -747,7 +747,7 @@ def test_summary_says_sources_up_to_date_only_when_every_source_is(env):
     rid, _sync = _run_with_sources(sf, {"1": quiet, "2": {"name": "Other", "decision": "toolkit_index"}}, source_ids=(1, 2))
     summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
     assert summary["up_to_date"] is True and summary["title"] == "Sources up to date"
-    assert summary["lines"] == ["Jira OPS: up to date", "Other: up to date"]
+    assert summary["lines"] == ["Jira OPS: up to date", "Other: up to date"] and summary["warnings"] == []
     mixed, _sync = _run_with_sources(sf, {"1": quiet, "2": {"name": "Wiki", "decision": "clean_reindex", "changed": 1}},
                                      source_ids=(1, 2))
     assert c.get(f"/backend/runs/{mixed}", headers=hdr(VIEWER)).get_json()["sources_summary"]["up_to_date"] is False
@@ -761,7 +761,12 @@ def test_summary_shows_a_visible_line_when_the_change_check_failed_or_the_source
     summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
     assert summary["lines"] == ["Jira OPS: change check failed, last index used",
                                 "Wiki: another run is using the source, last index used"]
+    assert summary["warnings"] == summary["lines"]      # the page shows these two without a click
     assert summary["up_to_date"] is False
+    mixed, _sync = _run_with_sources(sf, {"1": snapshot["1"], "2": {"name": "Wiki", "decision": "clean_reindex"}},
+                                     source_ids=(1, 2))
+    kept = c.get(f"/backend/runs/{mixed}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert kept["warnings"] == ["Jira OPS: change check failed, last index used"]
 
 
 def test_summary_of_a_run_with_no_synced_source_has_no_lines(env):
@@ -771,7 +776,7 @@ def test_summary_of_a_run_with_no_synced_source_has_no_lines(env):
         s.add(run); s.commit()
         rid = run.id
     summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
-    assert summary == {"up_to_date": False, "title": "Sources synced", "lines": []}
+    assert summary == {"up_to_date": False, "title": "Sources synced", "lines": [], "warnings": []}
 
 
 def test_items_route_pages_the_items_and_versions_the_run_used(env):
@@ -824,6 +829,7 @@ def test_items_route_says_not_listed_when_the_sync_has_no_list(env, case):
 def test_items_route_refuses_a_source_the_run_does_not_use_and_another_project(env):
     c, _fake, sf = env
     rid, _sync = _run_with_sources(sf, {"1": {"name": "Lib", "decision": "up_to_date"}}, items=[("A", "A", "1")])
+    assert c.get(f"/backend/runs/{rid}/sources/1/items", headers=hdr(VIEWER)).get_json()["total"] == 1
     assert c.get(f"/backend/runs/{rid}/sources/7/items", headers=hdr(VIEWER)).status_code == 404
     assert c.get(f"/backend/runs/{rid}/sources/1/items", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.get("/backend/runs/9999/sources/1/items", headers=hdr(VIEWER)).status_code == 404
