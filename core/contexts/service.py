@@ -291,7 +291,7 @@ def set_config_contexts(session: Session, project_id: int, user_id: int | None, 
                else [int(i) for i in (latest.overall_context_version_ids if latest else None) or []])
     if "groups" in data:
         groups = [{"group": name, "context_version_ids": [current[i] for i in ids]}
-                  for name, ids in data["groups"].items() if ids]
+                  for name, ids in data["groups"].items()]
     else:
         groups = [dict(e) for e in (latest.group_contexts if latest else None) or []]
     row = new_scoped(

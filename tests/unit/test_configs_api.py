@@ -588,7 +588,10 @@ def test_compare_still_lists_a_swapped_context_as_added_and_removed(env):
 
 
 def test_compare_of_context_fields_matches_entries_by_context_id():
-    from plugins.questionnaire_plugin.core.configs.compare import compare_versions, context_version_ids
+    from plugins.questionnaire_plugin.core.configs.compare import (
+        compare_versions,
+        context_version_ids,
+    )
     old = {"overall_context_version_ids": [10, 20], "group_contexts": [{"group": "g", "context_version_ids": [30]},
                                                                       {"group": "h", "context_version_ids": [40]}]}
     new = {"overall_context_version_ids": [11, 21, 50], "group_contexts": [{"group": "g", "context_version_ids": [31]},

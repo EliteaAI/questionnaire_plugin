@@ -124,7 +124,7 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
       <Field id="config-exclusions" label="Exclusions, one per line">
         <TextField
           id="config-exclusions" multiline minRows={3} fullWidth value={form.exclusionsText} onChange={event => set('exclusionsText', event.target.value)}
-          InputProps={{ readOnly }} placeholder="Text the app must leave out of its answers, for example: Do not mention price lists."
+          InputProps={{ readOnly }} placeholder="Text to keep with this config. It is stored for later use and does not change answers yet."
           helperText={`Each line is at most ${MAX_EXCLUSION_CHARS.toLocaleString('en-US')} characters.`}
           sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
         />

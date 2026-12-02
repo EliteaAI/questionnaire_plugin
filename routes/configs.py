@@ -34,7 +34,12 @@ from ..core.configs.service import (
     version_contexts,
     version_to_dict,
 )
-from ..core.contexts.service import ContextError, VersionConflict, context_entries, get_live_config
+from ..core.contexts.service import (
+    ContextError,
+    VersionConflict,
+    context_entries,
+    get_live_config,
+)
 from ..core.runs.serialize import clamp_page
 from ..web.auth import MAX_ID, current_actor
 from .api import _error, _json_body
