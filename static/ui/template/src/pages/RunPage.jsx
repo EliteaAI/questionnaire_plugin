@@ -318,16 +318,26 @@ export default function RunPage({ id, me }) {
         {run.status === 'draft' && (
           <Alert
             severity="info" variant="outlined"
-            action={me.can_edit && run.files_count > 0 ? <Button color="inherit" size="small" disabled={busy} onClick={() => act('start')}>Start run</Button> : null}
+            action={me.can_edit ? (
+              <Box sx={{ display: 'flex', gap: 1 }}>
+                {run.files_count > 0 && <Button color="inherit" size="small" disabled={busy} onClick={() => act('start')}>Start run</Button>}
+                <Button color="inherit" size="small" disabled={busy} onClick={() => act('cancel')}>Cancel</Button>
+              </Box>
+            ) : null}
           >
             {run.files_count > 0 ? 'This run has not started yet. Check it, then start it.' : 'This run has not started yet. Files are still being added.'}
           </Alert>
+        )}
+        {me.can_edit && (run.status === 'waiting_clarification' || run.status === 'waiting_user') && (
+          <Box>
+            <Button variant="outlined" size="small" disabled={busy} onClick={() => act('cancel')}>Cancel</Button>
+          </Box>
         )}
         {live && (
           <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} partialHref={viewerHref} />
         )}
         {(run.status === 'paused' || run.status === 'failed') && (
-          <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} />
+          <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} onCancel={() => act('cancel')} />
         )}
         {live && <SourcesUsed sources={run.sources} />}
         {me.can_edit && canChangeLanguage(run) && (

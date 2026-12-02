@@ -77,8 +77,8 @@ def test_a_draft_with_files_has_a_start_run_button_for_editors_only():
     source = ui_source("pages/RunPage.jsx")
     draft = re.search(r"\{run\.status === 'draft' && \((.*?)\n        \)\}", source, re.DOTALL)
     assert draft, "no notice for a draft run"
-    assert re.search(r"action=\{me\.can_edit && run\.files_count > 0 \? <Button[^>]*onClick=\{\(\) => act\('start'\)\}>Start run</Button> : null\}",
-                     draft.group(1))
+    assert re.search(r"action=\{me\.can_edit \? \(.*?\{run\.files_count > 0 && <Button[^>]*onClick=\{\(\) => act\('start'\)\}>"
+                     r"Start run</Button>\}.*?\) : null\}", draft.group(1), re.DOTALL)
     assert "Files are still being added." in draft.group(1) and source.count("Start run") == 1
 
 
