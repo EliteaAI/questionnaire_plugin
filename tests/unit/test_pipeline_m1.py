@@ -670,7 +670,7 @@ def test_a_screenshot_gives_questions_through_vision(session_factory, name, make
 
 def test_pages_up_to_the_vision_limit_are_read(session_factory):
     data = pdf_bytes([{"jpeg": jpeg_bytes((f"{n}. Is item {n} checked?",))} for n in (1, 2, 3)])
-    srv, run_id, status = _scan_run(session_factory, data, settings={"extraction.max_vision_pages": 3})
+    srv, _run_id, status = _scan_run(session_factory, data, settings={"extraction.max_vision_pages": 3})
     assert status == lifecycle.FINISHED and len(_vision_calls(srv)) == 3
 
 

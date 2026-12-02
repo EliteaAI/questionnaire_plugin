@@ -9,10 +9,16 @@ report. A credential or budget refusal is raised again, because the stage runner
 from __future__ import annotations
 
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any
 
-from ..platform.errors import BudgetExceeded, CredentialExpired, GovernanceRefused, PlatformError
+from ..platform.errors import (
+    BudgetExceeded,
+    CredentialExpired,
+    GovernanceRefused,
+    PlatformError,
+)
 from ..platform.llm import LlmJsonError, image_part
 from .questions import STATS_LOCK, ExtractionStats, count_result
 from .xlsx import MAX_ROWS_PER_SHEET, clean_text

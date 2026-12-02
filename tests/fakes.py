@@ -163,6 +163,7 @@ def pdf_bytes(pages, password: str | None = None) -> bytes:
     drawn on the page, as a scan has; a list gives several). ``password`` encrypts the file."""
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+
     writer = PdfWriter()
     font = writer._add_object(DictionaryObject({
         NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),

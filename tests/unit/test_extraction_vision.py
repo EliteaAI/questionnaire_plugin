@@ -3,15 +3,22 @@
 import json
 
 import pytest
-
 from plugins.questionnaire_plugin.core.extraction.questions import ExtractionStats
 from plugins.questionnaire_plugin.core.extraction.vision import (
-    IMAGE_TOO_LARGE, PAGE_FAILED, parse_lines, transcribe_page, vision_messages,
+    IMAGE_TOO_LARGE,
+    PAGE_FAILED,
+    parse_lines,
+    transcribe_page,
+    vision_messages,
 )
 from plugins.questionnaire_plugin.core.extraction.xlsx import MAX_ROWS_PER_SHEET
 from plugins.questionnaire_plugin.core.platform import llm as llm_module
 from plugins.questionnaire_plugin.core.platform.errors import (
-    BudgetExceeded, CredentialExpired, GovernanceRefused, PlatformUnavailable, PlatformError,
+    BudgetExceeded,
+    CredentialExpired,
+    GovernanceRefused,
+    PlatformError,
+    PlatformUnavailable,
 )
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient, LlmJsonError
 

@@ -4,12 +4,15 @@ import json
 
 import httpx
 import pytest
-
 from plugins.questionnaire_plugin.core.platform import llm as llm_module
 from plugins.questionnaire_plugin.core.platform.client import PlatformAuth
 from plugins.questionnaire_plugin.core.platform.errors import PlatformError
 from plugins.questionnaire_plugin.core.platform.llm import (
-    MAX_IMAGE_BYTES, MAX_PROMPT_CHARS, LlmClient, image_part, prompt_chars,
+    MAX_IMAGE_BYTES,
+    MAX_PROMPT_CHARS,
+    LlmClient,
+    image_part,
+    prompt_chars,
 )
 
 

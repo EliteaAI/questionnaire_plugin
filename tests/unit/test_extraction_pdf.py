@@ -1,10 +1,13 @@
 """The PDF and screenshot loaders: text pages, pages that need vision, refused files, and the row blocks of a page."""
 
 import pytest
-
 from plugins.questionnaire_plugin.core.extraction import pdf as pdf_module
 from plugins.questionnaire_plugin.core.extraction.pdf import (
-    MAX_PAGE_IMAGES, PAGE_IMAGE_NOT_SUPPORTED, load_image, load_pdf_pages, page_blocks,
+    MAX_PAGE_IMAGES,
+    PAGE_IMAGE_NOT_SUPPORTED,
+    load_image,
+    load_pdf_pages,
+    page_blocks,
 )
 from plugins.questionnaire_plugin.core.files import UnsafeWorkbook
 from plugins.questionnaire_plugin.tests.fakes import jpeg_bytes, pdf_bytes, png_bytes
