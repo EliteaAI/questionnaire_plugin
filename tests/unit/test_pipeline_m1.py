@@ -795,9 +795,8 @@ def test_an_exact_repeat_on_another_page_points_at_the_first_question(session_fa
 
 def test_a_page_group_loads_only_the_saved_rows_of_its_own_file_and_goes_on_after_the_rows_of_the_run(
         session_factory, monkeypatch):
-    from sqlalchemy import event
-
     from plugins.questionnaire_plugin.core.pipeline.extract import ExtractStage
+    from sqlalchemy import event
 
     data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]}])
     srv = services(files={"scan.pdf": data})
