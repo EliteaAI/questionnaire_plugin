@@ -42,14 +42,18 @@ def _source_line(entry: dict[str, Any]) -> str:
     return f"{name}: {', '.join(counts) if counts else 'synced'}"
 
 
-def sources_summary(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+def sources_summary(snapshot: dict[str, Any] | None, source_ids: list[int] | None) -> dict[str, Any]:
     """What the run did with its sources: a title, ``up_to_date`` when it indexed nothing, one line per source,
     and ``warnings``: the lines of the sources that kept their last index (the page shows these without a click).
 
-    A run with no source in its snapshot yet has no lines.
+    The stage saves a source when its sync ends, so ``up_to_date`` holds only when every source of the run
+    (``source_ids``) is in the snapshot and none of them indexed anything. A run with no source in its
+    snapshot yet has no lines.
     """
-    entries = [entry for entry in (snapshot or {}).values() if isinstance(entry, dict)]
-    unchanged = bool(entries) and all(entry.get("decision") in UNCHANGED_DECISIONS for entry in entries)
+    snapshot = snapshot or {}
+    entries = [entry for entry in snapshot.values() if isinstance(entry, dict)]
+    complete = all(str(source_id) in snapshot for source_id in source_ids or ())
+    unchanged = bool(entries) and complete and all(entry.get("decision") in UNCHANGED_DECISIONS for entry in entries)
     return {"up_to_date": unchanged, "title": "Sources up to date" if unchanged else "Sources synced",
             "lines": [_source_line(entry) for entry in entries],
             "warnings": [_source_line(entry) for entry in entries if entry.get("decision") in _REUSE_LINES]}
@@ -87,7 +91,7 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
         "files_count": len(run.files or []),
         "source_ids": list(run.source_ids or []),
         "sources": dict(run.sources_snapshot or {}),
-        "sources_summary": sources_summary(run.sources_snapshot),
+        "sources_summary": sources_summary(run.sources_snapshot, run.source_ids),
         "extra_context": run.extra_context,
         "exports": exports or [],
         # where the browser uploads questionnaire files (platform artifacts API, same origin as the UI)

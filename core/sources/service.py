@@ -1146,23 +1146,6 @@ class SourceService:
                                f"{message}; another process is finalising it")
         return result
 
-    def wait_for_sync(self, session_factory, project_id: int, source_id: int, *, poll_seconds: float = 5.0,
-                      timeout_seconds: float = 3600.0, sleep=None, check=None) -> SyncOutcome:
-        """Worker helper: poll until the running sync ends; ``check`` is called each tick (cancellation)."""
-        import time
-        sleep = sleep or time.sleep
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            if check:
-                check()
-            outcome = self.poll_sync(session_factory, project_id, source_id)
-            if outcome.status != "running":
-                return outcome
-            if time.monotonic() > deadline:
-                return self.time_out_sync(session_factory, project_id, source_id, outcome,
-                                          timeout_seconds=timeout_seconds)
-            sleep(poll_seconds)
-
 
 STALL_SECONDS = 15 * 60
 CLOCK_SKEW_SECONDS = 10   # the platform and the plugin clocks may differ by this much
@@ -1171,7 +1154,7 @@ CLOCK_SKEW_SECONDS = 10   # the platform and the plugin clocks may differ by thi
 def _is_transient(exc: PlatformError) -> bool:
     """A status check that timed out says nothing about the index: the platform can be slow while a
     busy index worker holds the queue. The poll tries again; the stall check and the deadline of
-    ``wait_for_sync`` still end a sync that never gets an answer."""
+    the sync stage (``time_out_sync``) still end a sync that never gets an answer."""
     return exc.retryable or isinstance(exc, PlatformTimeout)
 
 

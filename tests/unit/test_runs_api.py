@@ -753,6 +753,17 @@ def test_summary_says_sources_up_to_date_only_when_every_source_is(env):
     assert c.get(f"/backend/runs/{mixed}", headers=hdr(VIEWER)).get_json()["sources_summary"]["up_to_date"] is False
 
 
+def test_summary_does_not_say_up_to_date_while_a_later_source_is_still_syncing(env):
+    c, _fake, sf = env
+    rid, _sync = _run_with_sources(sf, {"1": {"name": "Jira OPS", "decision": "up_to_date"}}, source_ids=(1, 2))
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary["up_to_date"] is False and summary["title"] == "Sources synced"
+    assert summary["lines"] == ["Jira OPS: up to date"]
+    done, _sync = _run_with_sources(sf, {"1": {"name": "Jira OPS", "decision": "up_to_date"},
+                                         "2": {"name": "Wiki", "decision": "up_to_date"}}, source_ids=(1, 2))
+    assert c.get(f"/backend/runs/{done}", headers=hdr(VIEWER)).get_json()["sources_summary"]["up_to_date"] is True
+
+
 def test_summary_shows_a_visible_line_when_the_change_check_failed_or_the_source_was_in_use(env):
     c, _fake, sf = env
     snapshot = {"1": {"name": "Jira OPS", "decision": "check_failed"},

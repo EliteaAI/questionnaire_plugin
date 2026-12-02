@@ -192,7 +192,7 @@ def test_index_data_refusal_raises(session_factory):
         assert s.query(SourceSync).count() == 0
 
 
-def test_wait_for_sync_polls_until_terminal(session_factory):
+def test_poll_sync_reports_running_until_the_index_is_terminal(session_factory):
     fake = FakePlatformClient(index_states={1: ["in_progress", "in_progress", IndexMeta(state="partly_indexed", indexed=1, total=2, indexed_chunks=5)]})
     service = SourceService(fake)
     sid = _source(session_factory)
@@ -200,9 +200,9 @@ def test_wait_for_sync_polls_until_terminal(session_factory):
         src = s.get(Source, sid)
         service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
         service.start_sync(s, P, src, trigger="run"); s.commit()
-    slept = []
-    out = service.wait_for_sync(session_factory, P, sid, poll_seconds=1, sleep=slept.append)
-    assert out.status == "finished" and len(slept) == 2
+    states = [service.poll_sync(session_factory, P, sid).status for _ in range(3)]
+    assert states == ["running", "running", "finished"]
+    assert service.poll_sync(session_factory, P, sid).message == "already synced"
     with session_factory() as s:
         assert s.get(Source, sid).status == "partial"
 
@@ -280,7 +280,7 @@ def test_takeover_with_status_check_timeout_hands_the_sync_back(session_factory)
         assert s.query(SourceSync).one().status == "running"
 
 
-def test_wait_for_sync_timeout_while_another_process_finalises_says_timed_out(session_factory):
+def test_time_out_sync_while_another_process_finalises_says_timed_out(session_factory):
     from plugins.questionnaire_plugin.core.db.base import utcnow
     fake = FakePlatformClient(index_states={1: ["in_progress"] * 5})
     service = SourceService(fake)
@@ -292,12 +292,12 @@ def test_wait_for_sync_timeout_while_another_process_finalises_says_timed_out(se
         sync = s.query(SourceSync).one()
         sync.status = "finalising"; sync.claimed_at = utcnow(); s.commit()   # a live claim held by another process
 
-    out = service.wait_for_sync(session_factory, P, sid, poll_seconds=1, timeout_seconds=0, sleep=lambda _s: None)
+    out = service.time_out_sync(session_factory, P, sid, service.poll_sync(session_factory, P, sid), timeout_seconds=0)
     assert out.status == "timed_out"
     assert "timed out" in out.message and "indexed" not in out.message
 
 
-def test_wait_for_sync_timeout_fails_the_sync_with_a_timeout_message(session_factory):
+def test_time_out_sync_fails_the_sync_with_a_timeout_message(session_factory):
     fake = FakePlatformClient(index_states={1: ["in_progress"] * 5})
     service = SourceService(fake)
     sid = _source(session_factory)
@@ -305,7 +305,7 @@ def test_wait_for_sync_timeout_fails_the_sync_with_a_timeout_message(session_fac
         src = s.get(Source, sid)
         service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
         service.start_sync(s, P, src, trigger="run"); s.commit()
-    out = service.wait_for_sync(session_factory, P, sid, poll_seconds=1, timeout_seconds=0, sleep=lambda _s: None)
+    out = service.time_out_sync(session_factory, P, sid, service.poll_sync(session_factory, P, sid), timeout_seconds=0)
     assert out.status == "failed" and out.message.startswith("sync timed out")
 
 

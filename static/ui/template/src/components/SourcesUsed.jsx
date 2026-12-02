@@ -65,7 +65,8 @@ function SourceRow({ runId, id, source }) {
 // run.sources is keyed by source id: {name, item_count, decision, synced_at}. run.sources_summary holds the title
 // ("Sources up to date" or "Sources synced") and one line per source, also for a source that kept its last index
 // because the change check failed.
-// Collapsed card while the run works, one muted line above the results table.
+// Collapsed card while the run works; once it ends, muted lines above the results table and a collapsed
+// "Items and versions" block, so the items stay reachable on a finished run.
 export default function SourcesUsed({ runId, sources, summary, inline = false }) {
   const items = Object.entries(sources || {})
   if (items.length === 0) return null
@@ -82,6 +83,12 @@ export default function SourcesUsed({ runId, sources, summary, inline = false })
           {summary?.title ? `${summary.title}. ` : ''}Sources used: {items.map(([, source]) => `${source.name} (${source.item_count ?? 0} items, synced ${formatDate(source.synced_at)})`).join(' · ')}
         </Typography>
         {lines.map(line => <Typography key={line} variant="caption" color="text.secondary" component="div">{line}</Typography>)}
+        <Box component="details" sx={{ mt: 0.5 }}>
+          <Typography component="summary" variant="caption" sx={{ cursor: 'pointer' }}>Items and versions</Typography>
+          <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0 }}>
+            {items.map(([id, source]) => <SourceRow key={id} runId={runId} id={id} source={source} />)}
+          </Box>
+        </Box>
       </Box>
     )
   }
