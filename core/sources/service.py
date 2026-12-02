@@ -6,18 +6,24 @@ plus one ``artifact`` toolkit the app creates and owns, indexed into ``qsrc<sour
 listing → write ``source_sync``. ``sharepoint``, ``confluence`` and ``jira``: the app creates one
 toolkit of that type with a credential reference, lists the files (``get_files_list``), pages
 (``execute_generic_confluence``) or issues (``search_using_jql``) into ``catalog_item`` and
-then runs ``index_data``. A ``confluence`` or ``jira`` sync removes the source's index
+then runs ``index_data``. A ``confluence`` or ``jira`` rebuild removes the source's index
 (``remove_index``) before that, so each index holds the current list only; searches find
-nothing from the source until the new index is ready; the sync is refused while a run that has
+nothing from the source until the new index is ready; the rebuild is refused while a run that has
 not ended uses the source. ``other_toolkit``: reads the index of a
 toolkit the user already has; it never creates a toolkit, never indexes and stores no
 credential.
 
 The platform expands the pgvector reference itself before dispatching the task
 (``elitea_core/rpc/application.py`` test_toolkit_tool_sio), so the toolkit config sent here
-carries only the stored settings, never a connection string. ``check_changes`` is M2
-(#7353): the decision is ``clean_reindex`` on the first sync and ``add_only`` afterwards
-(the SDK skips unchanged files by ``updated_on``; a removed index is built again in full).
+carries only the stored settings, never a connection string.
+
+Every sync after the first looks for changes before it indexes. A SharePoint, Confluence or Jira
+source asks the toolkit tool ``check_for_changes`` (it compares the source listing with the stored
+index); an uploaded files source compares the bucket listing with ``catalog_item`` by name and
+version. The answer is the decision: ``up_to_date`` (nothing is indexed, the catalog and the item
+list are still written), ``add_only``, or ``clean_reindex``. A first sync, a clean request, an index
+that is not found and a source without a usable index skip the check and rebuild. A check that cannot
+run raises ``ChangeCheckFailed`` for a run, which keeps its index, and takes the old path for "Sync now".
 """
 
 from __future__ import annotations
@@ -29,16 +35,16 @@ import logging
 import re
 import unicodedata
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from sqlalchemy import distinct, func, or_, select, update
+from sqlalchemy import distinct, func, insert, literal, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from ..db.base import as_utc, utcnow
-from ..db.models import CatalogItem, Run, Source, SourceSync
+from ..db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name
@@ -142,7 +148,19 @@ MAX_FILE_NAME = 255
 ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx", ".txt", ".md", ".xlsx", ".csv", ".pptx", ".json"})
 SYNC_STATE_IDLE, SYNC_STATE_INDEXING, SYNC_STATE_ERROR = "idle", "indexing", "error"
 INDEX_OK_STATUSES = ("ok", "partial")   # the stored index still answers; a sync that never started leaves it alone
+# The index may be gone, half built or hold items that left the source: such a source is rebuilt with no check.
+# ``settings_changed`` keeps its index, so the check compares it with the listing.
+INDEX_UNUSABLE_STATUSES = ("new", "error")
 DECISION_CLEAN, DECISION_ADD_ONLY, DECISION_UP_TO_DATE = "clean_reindex", "add_only", "up_to_date"
+# ``in_use`` and ``check_failed`` are decisions of a run snapshot only: no sync row holds them.
+DECISION_IN_USE, DECISION_CHECK_FAILED, DECISION_TOOLKIT_INDEX = "in_use", "check_failed", "toolkit_index"
+TRIGGER_RUN, TRIGGER_MANUAL = "run", "manual"
+CHECK_TOOL = "check_for_changes"
+CHECK_SCHEMA_VERSION = 1
+MAX_CHECK_WARNINGS = 5
+MAX_CHECK_TEXT = 300
+# The status of the toolkit report, and the decision each one gives; ``incomplete`` is a failed check.
+CHECK_DECISIONS = {"up_to_date": DECISION_UP_TO_DATE, "add_only": DECISION_ADD_ONLY, "needs_clean_reindex": DECISION_CLEAN}
 _SAFE_FILE = re.compile(r"^[^/\\\x00-\x1f]{1,255}$")
 
 
@@ -152,6 +170,14 @@ class SourceError(ValueError):
 
 class SyncRunning(SourceError):
     """The source is busy with a sync, or a run uses it; the API answers 409 instead of 400."""
+
+
+class SourceInUse(SyncRunning):
+    """A run start found another open run that searches this source's index; the run reuses the index."""
+
+
+class ChangeCheckFailed(SourceError):
+    """A run start could not tell whether the source changed; the claim is freed and the index is untouched."""
 
 
 def bucket_name(project_id: int, source_id: int) -> str:
@@ -495,10 +521,25 @@ class SourceService:
         if source.type != SOURCE_TYPE_UPLOADED_FILES:
             raise SourceError(UNSUPPORTED_TYPE)
         toolkit = self.ensure_toolkit(project_id, source)
-        files = self.list_files(project_id, source)
-        if not files:
-            raise SourceError("the source has no files to index")
-        decision = DECISION_CLEAN if (clean or source.last_sync_at is None) else DECISION_ADD_ONLY
+        try:
+            files = self.list_files(project_id, source)
+            if not files:
+                raise SourceError("the source has no files to index")
+            decision, check, meta = self._decide_uploaded(session, project_id, source, files, clean=bool(clean))
+        except PlatformError as exc:
+            if trigger == TRIGGER_RUN:
+                raise ChangeCheckFailed(_error_text(exc)) from exc
+            raise
+        if decision == DECISION_CLEAN and trigger == TRIGGER_RUN:
+            # A run start never cleans an index that another open run searches.
+            self._refuse_while_a_run_uses_the_source(session, project_id, source, trigger=trigger)
+        if decision == DECISION_UP_TO_DATE:
+            sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
+                              decision=decision, started_at=utcnow(), status="running",
+                              report={"files": len(files), "check": check})
+            session.add(sync)
+            session.flush()
+            return self.finish_sync(session, project_id, source, sync, meta)
         invocation = self.platform.test_toolkit_tool(
             project_id,
             toolkit_config=toolkit_config_for(source, toolkit),
@@ -512,7 +553,8 @@ class SourceService:
         now = utcnow()
         sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
                           decision=decision, started_at=now, status="running",
-                          report={"task_id": invocation.task_id, "files": len(files)})
+                          report={"task_id": invocation.task_id, "files": len(files),
+                                  **({"check": check} if check else {})})
         session.add(sync)
         source.sync_state = SYNC_STATE_INDEXING
         source.sync_lock_owner = f"sync:{invocation.task_id}"
@@ -522,20 +564,68 @@ class SourceService:
         return SyncOutcome(sync_id=sync.id, status="running", decision=decision, item_count=len(files),
                            message=f"indexing {len(files)} files")
 
+    def _decide_uploaded(self, session: Session, project_id: int, source: Source, files: list[dict[str, Any]], *,
+                         clean: bool) -> tuple[str, dict[str, Any] | None, IndexMeta | None]:
+        """The decision of an uploaded files sync, the check it rests on and the index state it read.
+
+        The toolkit of this type cannot list its own index, so the bucket listing is compared with the live
+        ``catalog_item`` rows by name and version. A first sync, a clean request, a source with no usable
+        index and an index that is not found skip the compare and rebuild: ``(clean_reindex, None, None)``.
+        """
+        if clean or source.last_sync_at is None or source.status in INDEX_UNUSABLE_STATUSES:
+            return DECISION_CLEAN, None, None
+        meta = self.platform.index_meta(project_id, source.toolkit_id, index_name=source.index_name or index_name(source.id))
+        if meta.state == "not_found":
+            return DECISION_CLEAN, None, None
+        live = scoped_query(session, CatalogItem, project_id, CatalogItem.source_id == source.id,
+                            CatalogItem.removed_at.is_(None)).all()
+        diff = diff_catalog({row.item_key: (row.version, True) for row in live}, uploaded_entries(files))
+        if diff.changed or diff.removed:
+            decision = DECISION_CLEAN
+        else:
+            decision = DECISION_ADD_ONLY if diff.added else DECISION_UP_TO_DATE
+        status = {DECISION_UP_TO_DATE: "up_to_date", DECISION_ADD_ONLY: "add_only", DECISION_CLEAN: "needs_clean_reindex"}
+        counts = {"added": len(diff.added), "changed": len(diff.changed), "removed": len(diff.removed),
+                  "unchanged": diff.seen - len(diff.added) - len(diff.changed)}
+        return decision, {"status": status[decision], "listing_complete": True, "counts": counts}, meta
+
+    @staticmethod
+    def _refuse_while_a_run_uses_the_source(session: Session, project_id: int, source: Source, *, trigger: str) -> None:
+        """Raise while a run that is neither finished nor cancelled holds the source in its sources snapshot.
+
+        A run searches the index until it ends, and a resume skips its sync. A run start gets ``SourceInUse``,
+        so it can reuse the index; "Sync now" gets ``SyncRunning``, which the API answers with 409.
+        """
+        open_runs = scoped_select(Run, project_id, Run.status.not_in(lifecycle.TERMINAL)).order_by(Run.id)
+        for run in session.execute(open_runs.with_only_columns(Run.id, Run.sources_snapshot)):
+            if str(source.id) in (run.sources_snapshot or {}):
+                refusal = SourceInUse if trigger == TRIGGER_RUN else SyncRunning
+                raise refusal(f"run #{run.id} is using this source; sync it again when that run has "
+                              "finished or is cancelled")
+
     def _sync_listed(self, session: Session, project_id: int, source: Source, *, trigger: str,
                      run_id: int | None, clean: bool | None, lister: Callable,
                      mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
-        """List the files, pages or issues into the catalog, then start ``index_data``. Caller commits.
+        """List the files, pages or issues into the catalog, ask the toolkit what changed, then act. Caller commits.
 
-        A Confluence or Jira sync is refused with ``SyncRunning`` while a run that is neither finished nor
-        cancelled holds the source in its sources snapshot. It looks twice: before anything is written, and
-        again before it commits ``status`` as ``new`` for the removal. The second refusal frees the claim and
-        keeps the index.
+        After the listing and the read of the index state, the toolkit tool ``check_for_changes`` decides:
+        ``up_to_date`` writes the catalog and finishes the sync with no ``index_data`` and no removal;
+        ``add_only`` runs ``index_data`` without a clean; ``needs_clean_reindex`` rebuilds. A first sync, a
+        clean request or marker, an index that is not found, a source with no usable index, restricted
+        rows and an empty listing rebuild with no check. With trigger ``run`` a check that cannot run (a
+        platform error, an ``incomplete`` listing, an unknown report) frees the claim and raises
+        ``ChangeCheckFailed``; with ``manual`` the sync goes on as before the check existed.
 
-        After the listing and the read of the index state, a Confluence or Jira sync commits ``status``
-        as ``new`` and removes the index when there is one, so content that left the source stops being
-        found. Then, with or without an index, the items the listing did not return are marked removed
-        and committed. A listing or an index state read that raises keeps the index.
+        A Confluence or Jira sync is refused while a run that is neither finished nor cancelled holds the
+        source in its sources snapshot (``SourceInUse`` for a run, ``SyncRunning`` for "Sync now"). A
+        SharePoint run start looks only when the result is a clean rebuild. The look is before anything is
+        written, and for a Confluence or Jira rebuild again before it commits ``status`` as ``new``. The
+        second refusal frees the claim and keeps the index.
+
+        A Confluence or Jira rebuild commits ``status`` as ``new`` and removes the index when there is one,
+        so content that left the source stops being found. Then, with or without an index, the items the
+        listing did not return are marked removed and committed. A listing or an index state read that
+        raises keeps the index.
 
         ``lister(call, scope)`` returns the catalog entries, whether the listing stopped at its limit,
         the ``index_data`` parameters of the same scope and the keys of the items that readers are
@@ -556,14 +646,6 @@ class SourceService:
         other sync began; renew the lock when a removal can take about as long as ``LISTING_LOCK``.
         """
 
-        def refuse_while_a_run_uses_the_source() -> None:
-            # A run with the source in its snapshot searches the index until it ends, and a resume skips its sync.
-            open_runs = scoped_select(Run, project_id, Run.status.not_in(lifecycle.TERMINAL)).order_by(Run.id)
-            for run in session.execute(open_runs.with_only_columns(Run.id, Run.sources_snapshot)):
-                if str(source.id) in (run.sources_snapshot or {}):
-                    raise SyncRunning(f"run #{run.id} is using this source; sync it again when that run has "
-                                      "finished or is cancelled")
-
         def keep_the_claim(*, lock: bool = True) -> None:
             if owner is None:
                 return
@@ -578,11 +660,12 @@ class SourceService:
                     raise SyncRunning("a sync is already running for this source")
 
         if source.type != SOURCE_TYPE_SHAREPOINT:
-            refuse_while_a_run_uses_the_source()
+            self._refuse_while_a_run_uses_the_source(session, project_id, source, trigger=trigger)
         owner: str | None = self._claim_listing(session, project_id, source)
         if source.type == SOURCE_TYPE_SHAREPOINT:
             owner = None   # a SharePoint sync removes no index and goes on after its claim expired
         source_id = source.id
+        checking = True   # a platform error before the decision is a failed check; after it the sync fails as before
         try:
             toolkit = self.ensure_toolkit(project_id, source)
             keep_the_claim()
@@ -611,11 +694,21 @@ class SourceService:
                 source.status = "new"
                 session.commit()
             target = source.index_name or index_name(source.id)
-            if source.type != SOURCE_TYPE_SHAREPOINT:
-                indexed = self.platform.index_meta(project_id, source.toolkit_id, index_name=target).state != "not_found"
+            clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
+            meta = self.platform.index_meta(project_id, source.toolkit_id, index_name=target)
+            indexed = meta.state != "not_found"
+            check: dict[str, Any] | None = None
+            if (clean or clean_marked or source.last_sync_at is None or source.status in INDEX_UNUSABLE_STATUSES
+                    or not indexed or not entries):
+                # No usable index to compare with, or a rebuild was asked for, or nothing is left in the source.
+                decision = DECISION_CLEAN
+            else:
+                decision, check = _check_listed(call, target, trigger=trigger, source_type=source.type)
+            checking = False
+            if source.type != SOURCE_TYPE_SHAREPOINT and decision == DECISION_CLEAN:
                 # A run can take the source between the first look and the claim. A run takes no source that is marked
                 # as indexing, so this look, after the claim, finds every run that holds it.
-                refuse_while_a_run_uses_the_source()
+                self._refuse_while_a_run_uses_the_source(session, project_id, source, trigger=trigger)
                 keep_the_claim()
                 # Committed before the removal: a run must not reuse an index that is gone or that this sync takes
                 # away, even when the removal times out or the sync fails or stops later.
@@ -638,11 +731,13 @@ class SourceService:
                 session.commit()
             if not entries:
                 raise SourceError(EMPTY_MESSAGES[source.type])
-            clean_marked = bool(scope.get(CLEAN_NEXT_SYNC))
-            decision = DECISION_CLEAN if (clean or clean_marked or source.last_sync_at is None) else DECISION_ADD_ONLY
+            if source.type == SOURCE_TYPE_SHAREPOINT and decision == DECISION_CLEAN and trigger == TRIGGER_RUN:
+                # A SharePoint rebuild at a run start never cleans an index that another open run searches.
+                self._refuse_while_a_run_uses_the_source(session, project_id, source, trigger=trigger)
             now = utcnow()
             sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
-                              decision=decision, started_at=now, status="running", report={"files": len(entries)})
+                              decision=decision, started_at=now, status="running",
+                              report={"files": len(entries), **({"check": check} if check else {})})
             session.add(sync)
             session.flush()
             # A listing that hit the limit may be missing items, so the catalog write removes no row it did not
@@ -652,6 +747,10 @@ class SourceService:
             count = self._write_catalog(session, project_id, source, sync, entries, capped=capped,
                                         scope_changed=clean_marked)
             sync.removed += len(hidden)
+            if decision == DECISION_UP_TO_DATE:
+                keep_the_claim()
+                # finish_sync frees the claim, keeps the index and copies the item list.
+                return self.finish_sync(session, project_id, source, sync, meta)
             if source.type != SOURCE_TYPE_SHAREPOINT:
                 source.item_count = count   # the count set above lacks the new rows
             keep_the_claim(lock=False)   # a row lock here would last as long as the platform call
@@ -663,8 +762,11 @@ class SourceService:
             _check_invocation(invocation, "index_data refused")
             keep_the_claim()   # holds until the caller commits what follows
         except Exception as exc:
-            self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True,
-                                 owner=owner)
+            message = _error_text(exc)
+            self._release_failed(session, project_id, source_id, message, keep_index_status=True, owner=owner)
+            if checking and trigger == TRIGGER_RUN and _is_check_trouble(exc):
+                # The run cannot tell whether the source changed; it reuses a usable index instead of failing.
+                raise ChangeCheckFailed(message) from exc
             raise
         sync.report = {**(sync.report or {}), "task_id": invocation.task_id}
         source.sync_lock_owner = f"sync:{invocation.task_id}"
@@ -823,7 +925,7 @@ class SourceService:
             self._release_failed(session, project_id, source_id, str(exc))
             raise
         sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
-                          decision=DECISION_UP_TO_DATE, started_at=utcnow(), status="running",
+                          decision=DECISION_TOOLKIT_INDEX, started_at=utcnow(), status="running",
                           report={"index_name": source.index_name})
         session.add(sync)
         session.flush()
@@ -834,7 +936,7 @@ class SourceService:
         source.sync_lock_until = utcnow() + dt.timedelta(hours=6)
         source.error = None
         session.flush()
-        return SyncOutcome(sync_id=sync.id, status="running", decision=DECISION_UP_TO_DATE,
+        return SyncOutcome(sync_id=sync.id, status="running", decision=DECISION_TOOLKIT_INDEX,
                            message="the toolkit is still indexing")
 
     def refresh_sync(self, session: Session, project_id: int, source: Source) -> SyncOutcome | None:
@@ -928,13 +1030,9 @@ class SourceService:
         now = utcnow()
         existing = {row.item_key: row for row in scoped_query(session, CatalogItem, project_id,
                                                               CatalogItem.source_id == source.id).all()}
-        seen: set[str] = set()
-        added = changed = 0
-        for entry in entries:
+        diff = diff_catalog({key: (row.version, row.removed_at is None) for key, row in existing.items()}, entries)
+        for entry in diff.entries:
             key = entry["key"]
-            if key in seen:
-                continue
-            seen.add(key)
             row = existing.get(key)
             if row is None:
                 session.add(new_scoped(CatalogItem, project_id, source_id=source.id, item_key=key,
@@ -942,10 +1040,7 @@ class SourceService:
                                        name=entry["name"], url=entry["url"], version=entry["version"],
                                        metadata_=entry["metadata"], first_seen_sync_id=sync.id,
                                        last_seen_sync_id=sync.id))
-                added += 1
             else:
-                if row.version != entry["version"]:
-                    changed += 1
                 row.name, row.url, row.version, row.metadata_ = entry["name"], entry["url"], entry["version"], entry["metadata"]
                 row.last_seen_sync_id = sync.id
                 row.removed_at = None
@@ -953,22 +1048,37 @@ class SourceService:
         if capped:
             sync.report = {**(sync.report or {}), "capped": True}
         if scope_changed or not capped:
-            for key, row in existing.items():
-                if key not in seen and row.removed_at is None:
-                    row.removed_at = now
-                    removed += 1
-        sync.added, sync.changed, sync.removed = added, changed, removed
-        sync.unchanged = max(0, len(seen) - added - changed)
-        return len(seen)
+            for key in diff.removed:
+                existing[key].removed_at = now
+                removed += 1
+        sync.added, sync.changed, sync.removed = len(diff.added), len(diff.changed), removed
+        sync.unchanged = max(0, diff.seen - len(diff.added) - len(diff.changed))
+        return diff.seen
+
+    @staticmethod
+    def _copy_items(session: Session, project_id: int, source: Source, sync: SourceSync) -> None:
+        """Copy the live catalog rows of the source into ``source_sync_item`` for this sync, in one statement.
+
+        The copy is the list of items and versions the sync saw; it is never changed afterwards. The catalog
+        rows are flushed first so the statement sees what the sync wrote.
+        """
+        session.flush()
+        live = select(CatalogItem.project_id, literal(sync.id), CatalogItem.item_key, CatalogItem.name,
+                      CatalogItem.version, CatalogItem.url).where(
+            CatalogItem.project_id == project_id, CatalogItem.source_id == source.id, CatalogItem.removed_at.is_(None))
+        session.execute(insert(SourceSyncItem).from_select(
+            ["project_id", "sync_id", "item_key", "name", "version", "url"], live))
 
     def finish_sync(self, session: Session, project_id: int, source: Source, sync: SourceSync, meta: IndexMeta) -> SyncOutcome:
+        """Write the final state of a sync that ended well: catalog, item list, source row. Caller commits.
+
+        A sync that ends in ``up_to_date`` comes here with no ``index_data`` behind it; the index state read
+        before the decision is ``meta``. An Other toolkit source has no catalog, so it gets no item list.
+        """
         now = utcnow()
         if source.type == SOURCE_TYPE_UPLOADED_FILES:
-            entries = [{"key": str(f.get("name") or f.get("key") or ""), "name": str(f.get("name") or f.get("key") or ""),
-                        "url": None, "metadata": {"size": f.get("size")},
-                        "version": str(f.get("modified") or f.get("updated_on") or f.get("size") or "")}
-                       for f in self.list_files(project_id, source)]
-            count = self._write_catalog(session, project_id, source, sync, [e for e in entries if e["key"]])
+            count = self._write_catalog(session, project_id, source, sync,
+                                        uploaded_entries(self.list_files(project_id, source)))
         elif source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             count = meta.indexed or 0   # the toolkit's own index has no catalog rows here
         else:
@@ -977,10 +1087,14 @@ class SourceService:
         capped = bool((sync.report or {}).get("capped"))
         capped_message = CAPPED_MESSAGES.get(source.type, CAPPED_MESSAGE) if capped else None
         index_updated_at = _index_updated_at(meta)
+        recorded = source.type != SOURCE_TYPE_OTHER_TOOLKIT
+        if recorded:
+            self._copy_items(session, project_id, source, sync)
         sync.status = "finished"
         sync.finished_at = now
         sync.report = {**(sync.report or {}), "state": meta.state, "indexed": meta.indexed, "total": meta.total,
-                       "indexed_chunks": meta.indexed_chunks, "index_updated_at": index_updated_at}
+                       "indexed_chunks": meta.indexed_chunks, "index_updated_at": index_updated_at,
+                       **({"items_recorded": True} if recorded else {})}
         source.sync_state = SYNC_STATE_IDLE
         source.sync_lock_owner = None
         source.sync_lock_until = None
@@ -1273,6 +1387,94 @@ def _confluence_entries(rows: list[Any], base: Any) -> tuple[list[dict[str, Any]
 
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+@dataclass(frozen=True)
+class CatalogDiff:
+    """What a listing changes in the catalog: the listed entries once each, and the keys that moved."""
+
+    entries: list[dict[str, Any]]
+    added: list[str]
+    changed: list[str]
+    removed: list[str]
+
+    @property
+    def seen(self) -> int:
+        return len(self.entries)
+
+
+def diff_catalog(existing: Mapping[str, tuple[str | None, bool]], entries: Sequence[dict[str, Any]]) -> CatalogDiff:
+    """Compare a listing with catalog rows; pure, so the catalog write and the uploaded files check agree.
+
+    ``existing`` maps each item key to its stored version and whether the row is live. A key that is not
+    stored is added; a stored key with another version is changed (also a removed row that comes back with
+    another version); a live row whose key is not listed is removed. The first entry of a repeated key wins.
+    """
+    listed: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        listed.setdefault(entry["key"], entry)
+    added = [key for key in listed if key not in existing]
+    changed = [key for key, entry in listed.items() if key in existing and existing[key][0] != entry["version"]]
+    removed = [key for key, (_, live) in existing.items() if live and key not in listed]
+    return CatalogDiff(list(listed.values()), added, changed, removed)
+
+
+def uploaded_entries(files: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Catalog entries of a bucket listing; a file without a name is dropped. The version is its change mark."""
+    entries = []
+    for file in files:
+        name = str(file.get("name") or file.get("key") or "")
+        if name:
+            entries.append({"key": name, "name": name, "url": None, "metadata": {"size": file.get("size")},
+                            "version": str(file.get("modified") or file.get("updated_on") or file.get("size") or "")})
+    return entries
+
+
+def parse_change_report(result: Any) -> tuple[str, dict[str, Any]]:
+    """The decision and the stored summary of a ``check_for_changes`` reply (a dict, or JSON text of one).
+
+    Raises ``SourceError`` for a reply that cannot be trusted: not a report, another schema version, a status
+    that is ``incomplete`` or unknown, or a listing the tool marks as not complete.
+    """
+    if isinstance(result, str):
+        with contextlib.suppress(ValueError):
+            result = json.loads(result)
+    if not isinstance(result, dict):
+        raise SourceError("the change check gave no report")
+    if result.get("schema_version") != CHECK_SCHEMA_VERSION:
+        raise SourceError("the change check report has an unknown version")
+    status = result.get("status")
+    decision = CHECK_DECISIONS.get(status) if isinstance(status, str) else None
+    if decision is None or result.get("listing_complete") is False:
+        reason = str(result.get("reason") or "")[:MAX_CHECK_TEXT]
+        raise SourceError(f"the change check could not finish: {reason or status}")
+    counts = {key: value for key, value in _as_dict(result.get("counts")).items()
+              if isinstance(value, int) and not isinstance(value, bool)}
+    warnings = result.get("warnings")
+    check: dict[str, Any] = {"status": status, "listing_complete": True, "counts": counts}
+    if isinstance(warnings, list) and warnings:
+        check["warnings"] = [str(item)[:MAX_CHECK_TEXT] for item in warnings[:MAX_CHECK_WARNINGS]]
+    return decision, check
+
+
+def _check_listed(call: Callable, target: str, *, trigger: str, source_type: str) -> tuple[str, dict[str, Any]]:
+    """Ask the toolkit what changed in the index ``target``: ``(decision, check)``.
+
+    A check that cannot run raises for a run, so the run keeps its index. For "Sync now" it gives the decision
+    of a sync with no check: SharePoint adds only, Confluence and Jira rebuild.
+    """
+    try:
+        return parse_change_report(call(CHECK_TOOL, {"index_name": target}))
+    except (PlatformError, SourceError) as exc:
+        if trigger == TRIGGER_RUN:
+            raise
+        decision = DECISION_ADD_ONLY if source_type == SOURCE_TYPE_SHAREPOINT else DECISION_CLEAN
+        return decision, {"status": "check_failed", "reason": _error_text(exc)[:MAX_CHECK_TEXT]}
+
+
+def _is_check_trouble(exc: Exception) -> bool:
+    """A platform or source problem while the run could not yet tell whether the source changed."""
+    return isinstance(exc, (PlatformError, SourceError)) and not isinstance(exc, SyncRunning)
 
 
 def _confluence_cql(scope: dict[str, Any]) -> str:

@@ -6,14 +6,15 @@ import json
 
 import pytest
 
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync
+from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
 from plugins.questionnaire_plugin.core.platform.errors import PlatformError
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.core.sources.service import (
-    SourceError, SourceService, bucket_name, index_name, validate_file_name, validate_new_source,
+    ChangeCheckFailed, SourceError, SourceInUse, SourceService, bucket_name, diff_catalog, index_name,
+    uploaded_entries, validate_file_name, validate_new_source,
 )
 from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
 from plugins.questionnaire_plugin.tests.unit.test_api_authz import ADMIN, EDITOR, P1, P2, SECRET, VIEWER, hdr
@@ -102,12 +103,12 @@ def test_sync_lifecycle_fills_catalog_and_report(session_factory):
         assert sync.status == "finished" and sync.added == 2 and sync.report["indexed_chunks"] == 40
         # nothing running any more
         assert service.refresh_sync(s, P, src) is None
-        # second sync is add_only and marks a removed file
+        # a deleted file leaves chunks in the index, so the second sync rebuilds and marks the file removed
         fake.delete_artifact(P, "questionnaire-1-src-1", "b.pdf")
         fake.index_states[1] = [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=20)]
         second = service.start_sync(s, P, src, trigger="run", run_id=None)
-        assert second.decision == "add_only"
-        assert params_clean(fake) is False
+        assert second.decision == "clean_reindex"
+        assert params_clean(fake) is True
         service.refresh_sync(s, P, src); s.commit()
         removed = [i for i in s.query(CatalogItem).filter_by(source_id=sid) if i.removed_at]
         assert [i.item_key for i in removed] == ["b.pdf"]
@@ -763,3 +764,171 @@ def test_sync_conflict_answers_409_by_error_type(app):
     no_files = c.post(f"/backend/sources/{empty}/sync", json={}, headers=hdr(EDITOR))
     assert no_files.status_code == 400, no_files.data     # another source error stays a 400
     assert c.patch(f"/backend/sources/{sid}", json={"role": "boss"}, headers=hdr(EDITOR)).status_code == 400
+
+
+# ------------------------------------------------- the change check of an uploaded files source
+
+def _synced_uploads(sf, files=(("a.pdf", b"aaaa"), ("b.pdf", b"bbbbbb"))):
+    """An uploaded files source whose first sync finished; the toolkit holds its index."""
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=2, total=2, indexed_chunks=4)]})
+    service = SourceService(fake)
+    sid = _source(sf)
+    with sf() as s:
+        src = s.get(Source, sid)
+        for name, data in files:
+            service.upload_file(P, src, name, data, "application/pdf")
+        service.start_sync(s, P, src, trigger="manual")
+        assert service.refresh_sync(s, P, src).status == "finished"
+        s.commit()
+    fake.started_tasks.clear()
+    return fake, service, sid
+
+
+def _again(sf, service, sid, **kw):
+    with sf() as s:
+        outcome = service.start_sync(s, P, s.get(Source, sid), trigger=kw.pop("trigger", "run"), **kw)
+        s.commit()
+        return outcome
+
+
+def test_unchanged_files_index_nothing_and_finish_up_to_date(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    outcome = _again(session_factory, service, sid)
+    assert (outcome.status, outcome.decision, outcome.item_count) == ("finished", "up_to_date", 2)
+    assert fake.started_tasks == []
+    with session_factory() as s:
+        source, sync = s.get(Source, sid), s.query(SourceSync).order_by(SourceSync.id.desc()).first()
+        assert (source.status, source.sync_state, source.sync_lock_owner) == ("ok", "idle", None)
+        assert sync.decision == "up_to_date" and sync.status == "finished" and sync.unchanged == 2
+        assert sync.report["check"] == {"status": "up_to_date", "listing_complete": True,
+                                        "counts": {"added": 0, "changed": 0, "removed": 0, "unchanged": 2}}
+        assert sync.report["items_recorded"] is True
+        items = s.query(SourceSyncItem).filter_by(sync_id=sync.id).order_by(SourceSyncItem.item_key).all()
+        assert [(i.item_key, i.version) for i in items] == [("a.pdf", "4"), ("b.pdf", "6")]
+
+
+def test_an_added_file_indexes_without_a_clean(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    with session_factory() as s:
+        service.upload_file(P, s.get(Source, sid), "c.pdf", b"c", "application/pdf")
+    outcome = _again(session_factory, service, sid)
+    assert (outcome.status, outcome.decision) == ("running", "add_only")
+    assert fake.started_tasks[-1][2]["clean_index"] is False
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted", "edited and added"])
+def test_an_edited_or_deleted_file_rebuilds_the_index(session_factory, change):
+    fake, service, sid = _synced_uploads(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        if change == "deleted":
+            fake.delete_artifact(P, "questionnaire-1-src-1", "b.pdf")
+        else:
+            service.upload_file(P, src, "a.pdf", b"a longer text", "application/pdf")
+        if change == "edited and added":
+            service.upload_file(P, src, "c.pdf", b"c", "application/pdf")
+    outcome = _again(session_factory, service, sid)
+    assert (outcome.status, outcome.decision) == ("running", "clean_reindex")
+    assert fake.started_tasks[-1][2]["clean_index"] is True
+
+
+def test_a_deleted_file_is_not_in_the_next_item_list(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    fake.delete_artifact(P, "questionnaire-1-src-1", "b.pdf")
+    outcome = _again(session_factory, service, sid)
+    with session_factory() as s:
+        assert service.refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+        s.commit()
+        listed = [i.item_key for i in s.query(SourceSyncItem).filter_by(sync_id=outcome.sync_id)]
+        assert listed == ["a.pdf"]
+        assert [r.item_key for r in s.query(CatalogItem).filter(CatalogItem.removed_at.isnot(None))] == ["b.pdf"]
+
+
+@pytest.mark.parametrize("why", ["no index", "status new", "status error", "no last sync", "clean request"])
+def test_files_with_no_usable_index_rebuild_without_a_compare(session_factory, why):
+    fake, service, sid = _synced_uploads(session_factory)
+    if why == "no index":
+        fake.index_states[1] = []
+    elif why != "clean request":
+        with session_factory() as s:
+            source = s.get(Source, sid)
+            if why == "no last sync":
+                source.last_sync_at = None
+            else:
+                source.status = why.split()[1]
+            s.commit()
+    outcome = _again(session_factory, service, sid, clean=True if why == "clean request" else None)
+    assert (outcome.status, outcome.decision) == ("running", "clean_reindex")
+    assert fake.started_tasks[-1][2]["clean_index"] is True
+
+
+@pytest.mark.parametrize("trigger, refused", [("run", True), ("manual", False)])
+def test_a_run_start_never_cleans_files_that_another_run_searches(session_factory, trigger, refused):
+    fake, service, sid = _synced_uploads(session_factory)
+    fake.delete_artifact(P, "questionnaire-1-src-1", "b.pdf")
+    with session_factory() as s:
+        s.add(Run(project_id=P, name="Run", status="extracting", source_ids=[sid], files=[],
+                  sources_snapshot={str(sid): {"index_name": f"qsrc{sid}"}}))
+        s.commit()
+    if refused:
+        with pytest.raises(SourceInUse):
+            _again(session_factory, service, sid, trigger=trigger)
+        assert fake.started_tasks == []
+        with session_factory() as s:
+            assert s.get(Source, sid).sync_state == "idle"
+    else:
+        assert _again(session_factory, service, sid, trigger=trigger).decision == "clean_reindex"
+
+
+def test_another_run_does_not_stop_an_unchanged_files_check(session_factory):
+    _, service, sid = _synced_uploads(session_factory)
+    with session_factory() as s:
+        s.add(Run(project_id=P, name="Run", status="extracting", source_ids=[sid], files=[],
+                  sources_snapshot={str(sid): {"index_name": f"qsrc{sid}"}}))
+        s.commit()
+    assert _again(session_factory, service, sid).decision == "up_to_date"
+
+
+@pytest.mark.parametrize("trigger, error", [("run", ChangeCheckFailed), ("manual", PlatformError)])
+@pytest.mark.parametrize("failing", ["list_artifacts", "index_meta"])
+def test_a_platform_error_before_the_decision_is_a_failed_check_for_a_run(session_factory, monkeypatch, failing,
+                                                                          trigger, error):
+    fake, service, sid = _synced_uploads(session_factory)
+
+    def refuse(*args, **kwargs):
+        raise PlatformError("down", kind="platform_unavailable")
+
+    monkeypatch.setattr(fake, failing, refuse)
+    with pytest.raises(error):
+        _again(session_factory, service, sid, trigger=trigger)
+    assert fake.started_tasks == []
+    with session_factory() as s:
+        assert (s.get(Source, sid).status, s.get(Source, sid).sync_state) == ("ok", "idle")
+        assert s.query(SourceSync).count() == 1
+
+
+def test_diff_catalog_of_nothing():
+    diff = diff_catalog({}, [])
+    assert (diff.entries, diff.added, diff.changed, diff.removed, diff.seen) == ([], [], [], [], 0)
+
+
+def test_diff_catalog_sorts_each_key_once():
+    existing = {"same": ("1", True), "edit": ("1", True), "gone": ("1", True), "old": ("1", False),
+                "back": ("1", False), "back-edit": ("1", False)}
+    listed = [{"key": "same", "version": "1"}, {"key": "edit", "version": "2"}, {"key": "new", "version": "1"},
+              {"key": "new", "version": "9"}, {"key": "back", "version": "1"}, {"key": "back-edit", "version": "2"}]
+    diff = diff_catalog(existing, listed)
+    assert diff.added == ["new"] and diff.changed == ["edit", "back-edit"]
+    assert diff.removed == ["gone"]                      # a row that was already removed is not removed twice
+    assert diff.seen == 5 and [e["version"] for e in diff.entries if e["key"] == "new"] == ["1"]
+
+
+def test_diff_catalog_treats_a_missing_version_as_a_change_only_when_the_listing_differs():
+    assert diff_catalog({"k": (None, True)}, [{"key": "k", "version": ""}]).changed == ["k"]
+    assert diff_catalog({"k": ("", True)}, [{"key": "k", "version": ""}]).changed == []
+
+
+def test_uploaded_entries_drop_unnamed_files_and_keep_non_ascii_names():
+    entries = uploaded_entries([{"name": "Zażółć.pdf", "size": 5}, {"name": "", "size": 1}, {"key": "k.txt"}, {}])
+    assert [(e["key"], e["version"]) for e in entries] == [("Zażółć.pdf", "5"), ("k.txt", "")]
+    assert uploaded_entries([{"name": "a", "modified": "2026-01-02", "size": 3}])[0]["version"] == "2026-01-02"

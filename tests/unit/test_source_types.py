@@ -10,6 +10,7 @@ from plugins.questionnaire_plugin.core.db.models import (
     RunEvent,
     Source,
     SourceSync,
+    SourceSyncItem,
 )
 from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices
 from plugins.questionnaire_plugin.core.pipeline.stages import (
@@ -25,9 +26,12 @@ from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.sources.service import (
     INDEX_OK_STATUSES,
+    ChangeCheckFailed,
     SourceError,
+    SourceInUse,
     SourceService,
     SyncRunning,
+    parse_change_report,
     source_to_dict,
     status_line,
     toolkit_config_for,
@@ -264,8 +268,15 @@ def test_sharepoint_authorization_hint_when_the_credential_needs_sign_in(session
 TOKENS = {"cred-uuid:https://login.microsoftonline.com/tenant/v2.0": {"access_token": "user-token"}}
 
 
-def _toolkit_calls(fake):
-    return [c[1] for c in fake.calls if c[0] == "test_toolkit_tool"]
+def _report(status, **fields):
+    """A ``check_for_changes`` reply of the SDK."""
+    return {"schema_version": 1, "index_name": "idx", "status": status, "listing_complete": True,
+            "counts": {"added": 0, "changed": 0, "removed": 0, "unchanged": 1, "not_indexed": 0}, **fields}
+
+
+def _toolkit_calls(fake, *, checks=False):
+    """The toolkit tool calls in order; the change check is left out unless ``checks`` is set."""
+    return [c[1] for c in fake.calls if c[0] == "test_toolkit_tool" and (checks or c[1]["tool_name"] != "check_for_changes")]
 
 
 def test_sharepoint_sync_passes_the_user_tokens_to_the_listing_and_the_index_call(session_factory):
@@ -633,9 +644,9 @@ def _patch(sf, fake, sid, settings):
         s.commit()
 
 
-def _sync(sf, fake, sid):
+def _sync(sf, fake, sid, trigger="manual"):
     with sf() as s:
-        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual")
+        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger=trigger)
         s.commit()
         return outcome
 
@@ -748,7 +759,7 @@ def test_sharepoint_sync_of_an_old_source_without_file_types_sends_none(session_
     {"site_url": "https://other.sharepoint.com/sites/b"}, {"path": "Other"}, {"library": "Other"},
     {"file_types": [".pdf"]}, {"credential": "sp-cred-2"}, {"site_path": "/sites/b"}])
 def test_scope_change_forces_clean_index_on_next_sync(session_factory, change):
-    fake = _fake(tool_results={"get_files_list": FILES})
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed", indexed=2, total=2)]})
     fake.configurations.append({**CRED, "id": 3, "elitea_title": "sp-cred-2", "label": "Two"})
     sid = _sharepoint(session_factory, fake, library="Docs")
     _settle(session_factory, sid)
@@ -764,7 +775,7 @@ def test_scope_change_forces_clean_index_on_next_sync(session_factory, change):
 
 
 def test_a_name_only_patch_and_an_unchanged_scope_keep_the_index(session_factory):
-    fake = _fake(tool_results={"get_files_list": FILES})
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed", indexed=2, total=2)]})
     sid = _sharepoint(session_factory, fake, library="Docs", file_types=[".pdf"])
     _settle(session_factory, sid)
     with session_factory() as s:
@@ -790,7 +801,7 @@ def test_scope_and_category_change_together_clean_and_write_new_categories(sessi
 
 
 def test_category_change_alone_lists_again_without_clean_index(session_factory):
-    fake = _fake(tool_results={"get_files_list": FILES})
+    fake = _fake(tool_results={"get_files_list": FILES}, index_states={1: [IndexMeta(state="completed", indexed=2, total=2)]})
     sid = _sharepoint(session_factory, fake, library="Docs")
     _settle(session_factory, sid)
     _patch(session_factory, fake, sid, {"category_field": "_Category"})
@@ -987,8 +998,10 @@ def _meta_at(state, seconds_ago, **fields):
 
 @pytest.mark.parametrize("old_state", ["completed", "failed", "cancelled"])
 def test_poll_ignores_a_terminal_row_of_an_earlier_run_until_a_new_one_comes(session_factory, old_state):
+    # The first row is read by the sync start (it looks for an index before it decides), the next two by the polls.
     fake = _fake(tool_results={"get_files_list": FILES},
-                 index_states={1: [_meta_at(old_state, 3600, indexed=9), _meta_at("completed", 0, indexed=2, total=2)]})
+                 index_states={1: [_meta_at(old_state, 3600, indexed=9), _meta_at(old_state, 3600, indexed=9),
+                                   _meta_at("completed", 0, indexed=2, total=2)]})
     sid = _sharepoint(session_factory, fake)
     _settle(session_factory, sid)
     first = _sync_and_poll(session_factory, fake, sid)
@@ -1634,7 +1647,7 @@ def _synced_listed_source(session_factory, source_type):
 
 
 def _listing_tool(source_type):
-    return "execute_generic_confluence" if source_type == "confluence" else "search_using_jql"
+    return {"sharepoint": "get_files_list", "confluence": "execute_generic_confluence"}.get(source_type, "search_using_jql")
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
@@ -1647,7 +1660,7 @@ def test_a_confluence_or_jira_resync_removes_the_index_between_the_listing_and_i
             seen.append(other.get(Source, sid).status)
 
     fake.tool_results["remove_index"] = remove
-    assert _sync(session_factory, fake, sid).decision == "add_only"
+    assert _sync(session_factory, fake, sid).decision == "clean_reindex"   # the check gave no report: rebuild
     listing, removal, index = _toolkit_calls(fake)
     assert [c["tool_name"] for c in (listing, removal, index)] == [_listing_tool(source_type), "remove_index", "index_data"]
     assert removal["tool_params"] == {"index_name": f"qsrc{sid}"} and removal["await_response"] is True
@@ -2272,7 +2285,9 @@ def test_finish_sync_counts_listed_pages_and_issues(session_factory, source_type
 ])
 def test_scope_change_of_confluence_or_jira_cleans_the_next_index(session_factory, source_type, change):
     fake = _atlassian_fake(tool_results={"execute_generic_confluence": _search_reply([_page(1)]),
-                                         "search_using_jql": [_issue(1)]})
+                                         "search_using_jql": [_issue(1)],
+                                         "check_for_changes": _report("add_only")},
+                           index_states={1: [IndexMeta(state="completed", indexed=1, total=1)]})
     sid = _add(session_factory, fake, source_type)
     _settle(session_factory, sid)
     assert _sync(session_factory, fake, sid).decision == "add_only"
@@ -2587,3 +2602,255 @@ def test_a_sharepoint_sync_goes_on_after_another_claim(session_factory):
     fake.tool_results["get_files_list"] = _take_over_during(session_factory, sid, lambda config, params: FILES)
     assert _sync(session_factory, fake, sid).status == "running"
     assert _claim_of(session_factory, sid)[1].startswith("sync:fake-task-")
+
+
+# ------------------------------------------------------------------ the change check of a listed source
+
+ALL_LISTED = ["sharepoint", "confluence", "jira"]
+
+
+def _checked_source(session_factory, source_type, reply):
+    """A listed source with two items whose first sync finished and left an index; the next check answers ``reply``."""
+    if source_type == "sharepoint":
+        fake = _fake(tool_results={"get_files_list": FILES})
+        sid = _sharepoint(session_factory, fake)
+    else:
+        fake = _atlassian_fake(tool_results={_listing_tool(source_type): _listing_reply(source_type, 1, 2)})
+        sid = _add(session_factory, fake, source_type)
+    _sync(session_factory, fake, sid)
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2)]
+    with session_factory() as s:
+        assert SourceService(fake).refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+        s.commit()
+    fake.tool_results["check_for_changes"] = reply
+    fake.calls.clear()
+    fake.started_tasks.clear()
+    return fake, sid
+
+
+def _names(fake):
+    return [c["tool_name"] for c in _toolkit_calls(fake, checks=True)]
+
+
+def _source_row(session_factory, sid):
+    with session_factory() as s:
+        row = s.get(Source, sid)
+        return row.status, row.sync_state, row.sync_lock_owner, row.error
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_an_unchanged_source_indexes_nothing_and_keeps_its_index(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("finished", "up_to_date")
+    assert _names(fake) == [_listing_tool(source_type), "check_for_changes"]
+    assert fake.started_tasks == []
+    assert _source_row(session_factory, sid) == ("ok", "idle", None, None)
+    with session_factory() as s:
+        sync = s.query(SourceSync).order_by(SourceSync.id.desc()).first()
+        assert (sync.decision, sync.status, sync.trigger) == ("up_to_date", "finished", "run")
+        assert sync.report["check"]["status"] == "up_to_date" and sync.report["items_recorded"] is True
+        assert sync.unchanged == 2 and sync.added == sync.changed == sync.removed == 0
+        keys = {row.item_key for row in s.query(SourceSyncItem).filter_by(sync_id=sync.id)}
+        assert keys == {row.item_key for row in s.query(CatalogItem).filter_by(source_id=sid, removed_at=None)}
+        assert len(keys) == 2
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_each_check_keeps_its_own_item_list(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+    first, second = _sync(session_factory, fake, sid, "run").sync_id, _sync(session_factory, fake, sid, "run").sync_id
+    with session_factory() as s:
+        assert first != second
+        for sync_id in (first, second):
+            assert s.query(SourceSyncItem).filter_by(sync_id=sync_id).count() == 2
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_added_items_index_without_a_clean_and_remove_no_index(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("add_only"))
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("running", "add_only")
+    assert _names(fake) == [_listing_tool(source_type), "check_for_changes", "index_data"]
+    assert fake.started_tasks[-1][2]["clean_index"] is False
+    checked = [c for c in _toolkit_calls(fake, checks=True) if c["tool_name"] == "check_for_changes"][0]
+    assert set(checked["tool_params"]) == {"index_name"} and checked["await_response"] is True
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_changed_or_removed_items_rebuild_the_index(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("needs_clean_reindex"))
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("running", "clean_reindex")
+    expected = [_listing_tool(source_type), "check_for_changes", "index_data"]
+    if source_type != "sharepoint":
+        expected.insert(2, "remove_index")
+    assert _names(fake) == expected
+    assert fake.started_tasks[-1][2]["clean_index"] is True
+
+
+def test_a_report_sent_as_json_text_is_read_like_a_dict(session_factory):
+    fake, sid = _checked_source(session_factory, "confluence", json.dumps(_report("up_to_date")))
+    assert _sync(session_factory, fake, sid, "run").decision == "up_to_date"
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_an_item_removed_from_the_source_leaves_the_next_item_list(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("needs_clean_reindex"))
+    if source_type == "sharepoint":
+        fake.tool_results["get_files_list"] = FILES[:1]
+    else:
+        fake.tool_results[_listing_tool(source_type)] = _listing_reply(source_type, 1)
+    outcome = _sync(session_factory, fake, sid, "run")
+    with session_factory() as s:
+        assert SourceService(fake).refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+        s.commit()
+        removed = s.query(CatalogItem).filter(CatalogItem.source_id == sid, CatalogItem.removed_at.isnot(None)).all()
+        listed = {row.item_key for row in s.query(SourceSyncItem).filter_by(sync_id=outcome.sync_id)}
+        assert len(removed) == 1 and removed[0].item_key not in listed and len(listed) == 1
+
+
+BAD_REPORTS = [
+    pytest.param(ToolInvocation(success=False, error="boom"), id="tool error"),
+    pytest.param(_report("incomplete", listing_complete=False, reason="the listing was cut"), id="incomplete"),
+    pytest.param(_report("up_to_date", listing_complete=False), id="listing not complete"),
+    pytest.param(_report("up_to_date", schema_version=2), id="other schema version"),
+    pytest.param(_report("something_new"), id="unknown status"),
+    pytest.param("not json", id="text"),
+    pytest.param("a\x00b", id="NUL byte"),
+    pytest.param(["up_to_date"], id="list"),
+    pytest.param(None, id="no reply"),
+]
+
+
+@pytest.mark.parametrize("reply", BAD_REPORTS)
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_a_run_whose_check_cannot_run_frees_the_claim_and_keeps_the_index(session_factory, source_type, reply):
+    fake, sid = _checked_source(session_factory, source_type, reply)
+    with pytest.raises(ChangeCheckFailed):
+        _sync(session_factory, fake, sid, "run")
+    assert _names(fake) == [_listing_tool(source_type), "check_for_changes"]
+    assert fake.started_tasks == []
+    assert _source_row(session_factory, sid) == ("ok", "idle", None, None)
+    assert len(_sync_rows(session_factory, sid)) == 1     # no failed row: the run stage reads none
+
+
+@pytest.mark.parametrize("reply", BAD_REPORTS)
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_sync_now_goes_on_without_the_check(session_factory, source_type, reply):
+    fake, sid = _checked_source(session_factory, source_type, reply)
+    outcome = _sync(session_factory, fake, sid)
+    assert outcome.status == "running"
+    assert outcome.decision == ("add_only" if source_type == "sharepoint" else "clean_reindex")
+    with session_factory() as s:
+        sync = s.query(SourceSync).order_by(SourceSync.id.desc()).first()
+        assert sync.report["check"]["status"] == "check_failed"
+    if source_type != "sharepoint":
+        assert "remove_index" in _names(fake)
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_a_listing_that_fails_at_a_run_start_is_a_failed_check(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+    fake.tool_results[_listing_tool(source_type)] = ToolInvocation(success=False, error="down")
+    with pytest.raises(ChangeCheckFailed):
+        _sync(session_factory, fake, sid, "run")
+    assert _source_row(session_factory, sid) == ("ok", "idle", None, None)
+    with pytest.raises(PlatformError):
+        _sync(session_factory, fake, sid)           # "Sync now" keeps the error it had before
+
+
+def _mark(session_factory, sid, **fields):
+    with session_factory() as s:
+        row = s.get(Source, sid)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        s.commit()
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+@pytest.mark.parametrize("why", ["no index", "status new", "status error", "no last sync", "clean marker"])
+def test_a_source_with_no_usable_index_rebuilds_without_a_check(session_factory, source_type, why):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+    if why == "no index":
+        fake.index_states[1] = []
+    elif why == "no last sync":
+        _mark(session_factory, sid, last_sync_at=None)
+    elif why == "clean marker":
+        with session_factory() as s:
+            row = s.get(Source, sid)
+            row.scope = {**row.scope, "clean_next_sync": True}
+            s.commit()
+    else:
+        _mark(session_factory, sid, status=why.split()[1])
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("running", "clean_reindex")
+    assert "check_for_changes" not in _names(fake)
+    assert fake.started_tasks[-1][2]["clean_index"] is True
+
+
+@pytest.mark.parametrize("source_type", ALL_LISTED)
+def test_a_clean_request_skips_the_check(session_factory, source_type):
+    fake, sid = _checked_source(session_factory, source_type, _report("up_to_date"))
+    with session_factory() as s:
+        outcome = SourceService(fake).start_sync(s, P, s.get(Source, sid), trigger="manual", clean=True)
+        s.commit()
+    assert outcome.decision == "clean_reindex" and "check_for_changes" not in _names(fake)
+
+
+def test_a_source_whose_settings_changed_is_still_compared_with_its_index(session_factory):
+    fake, sid = _checked_source(session_factory, "sharepoint", _report("up_to_date"))
+    _mark(session_factory, sid, status="settings_changed")
+    assert _sync(session_factory, fake, sid, "run").decision == "up_to_date"
+    assert _source_row(session_factory, sid)[0] == "ok"
+
+
+@pytest.mark.parametrize("trigger, refused", [("run", True), ("manual", False)])
+def test_a_run_start_never_cleans_a_sharepoint_index_that_another_run_searches(session_factory, trigger, refused):
+    fake, sid = _checked_source(session_factory, "sharepoint", _report("needs_clean_reindex"))
+    _run_holding(session_factory, P, lifecycle.EXTRACTING, sid)
+    if refused:
+        with pytest.raises(SourceInUse):
+            _sync(session_factory, fake, sid, trigger)
+        assert fake.started_tasks == [] and _source_row(session_factory, sid) == ("ok", "idle", None, None)
+    else:
+        assert _sync(session_factory, fake, sid, trigger).decision == "clean_reindex"
+
+
+def test_another_run_does_not_stop_an_unchanged_sharepoint_check(session_factory):
+    fake, sid = _checked_source(session_factory, "sharepoint", _report("up_to_date"))
+    _run_holding(session_factory, P, lifecycle.EXTRACTING, sid)
+    assert _sync(session_factory, fake, sid, "run").decision == "up_to_date"
+
+
+def test_an_other_toolkit_sync_is_a_toolkit_index_with_no_item_list(session_factory):
+    fake = _fake()
+    tid = _own_toolkit(fake, IndexMeta(state="completed", indexed=3, total=3, index_name="idx"))
+    sid = _other(session_factory, fake, toolkit_id=tid)
+    outcome = _sync(session_factory, fake, sid, "run")
+    assert (outcome.status, outcome.decision) == ("finished", "toolkit_index")
+    with session_factory() as s:
+        sync = s.query(SourceSync).one()
+        assert sync.decision == "toolkit_index" and "items_recorded" not in sync.report
+        assert s.query(SourceSyncItem).count() == 0
+
+
+@pytest.mark.parametrize("reply, decision", [
+    (_report("up_to_date"), "up_to_date"), (_report("add_only"), "add_only"),
+    (_report("needs_clean_reindex"), "clean_reindex"), (json.dumps(_report("add_only")), "add_only")])
+def test_the_status_map(reply, decision):
+    assert parse_change_report(reply)[0] == decision
+
+
+def test_the_stored_check_is_capped_and_holds_only_numbers_as_counts():
+    reply = _report("add_only", warnings=[f"w{i}" + "é" * 400 for i in range(9)], items=[{"key": "k"}] * 50,
+                    counts={"added": 2, "changed": True, "removed": "x", "unchanged": 0})
+    _, check = parse_change_report(reply)
+    assert len(check["warnings"]) == 5 and all(len(w) == 300 for w in check["warnings"])
+    assert check["counts"] == {"added": 2, "unchanged": 0} and "items" not in check
+
+
+def test_an_incomplete_report_names_its_reason_with_a_cap():
+    with pytest.raises(SourceError, match="the change check could not finish: .{0,400}") as caught:
+        parse_change_report(_report("incomplete", listing_complete=False, reason="ü" * 1000))
+    assert len(str(caught.value)) < 400
