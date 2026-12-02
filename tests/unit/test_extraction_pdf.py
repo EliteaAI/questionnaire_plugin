@@ -118,6 +118,59 @@ def test_a_page_takes_its_images_in_draw_order_and_each_image_once():
     assert [data for data, _ in page.images] == [jpegs[1], jpegs[0]]
 
 
+class _CountedName(str):
+    """An image name that counts how often it is compared, so a list scan of the drawn names shows up."""
+
+    compares = 0
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        _CountedName.compares += 1
+        return str.__eq__(self, other)
+
+
+class _FakeObject:
+    def __init__(self, entries, data=b""):
+        self._entries, self._data = entries, data
+
+    def get_object(self):
+        return self
+
+    def get(self, key, default=None):
+        return self._entries.get(key, default)
+
+    def get_data(self):
+        return self._data
+
+
+class _FakeContents:
+    def __init__(self, operations):
+        self.operations = operations
+
+
+class _FakePage:
+    def __init__(self, names, table):
+        self._resources = _FakeObject({"/XObject": _FakeObject(table)})
+        self._contents = _FakeContents([([name], b"Do") for name in names])
+
+    def get(self, key):
+        return self._resources if key == "/Resources" else None
+
+    def get_contents(self):
+        return self._contents
+
+
+def test_thousands_of_draw_operators_are_scanned_without_a_list_search_and_keep_four_images_in_order():
+    count = 3000
+    names = [_CountedName(f"/Im{n}") for n in range(count)]
+    datas = {name: b"\xff\xd8\xff" + n.to_bytes(2, "big") for n, name in enumerate(names)}
+    table = {name: _FakeObject({"/Subtype": "/Image", "/Filter": "/DCTDecode"}, datas[name]) for name in names}
+    _CountedName.compares = 0
+    found = pdf_module._jpeg_images(_FakePage(names + names, table))
+    assert found == [(datas[name], "image/jpeg") for name in names[:MAX_PAGE_IMAGES]]
+    assert _CountedName.compares < count
+
+
 def test_an_image_that_is_not_a_jpeg_stream_is_not_sent():
     page, = load_pdf_pages(pdf_bytes([{"jpeg": b"not a jpeg at all"}]))
     assert page.images == [] and not page.needs_vision and page.skipped[0]["reason"] == PAGE_IMAGE_NOT_SUPPORTED
