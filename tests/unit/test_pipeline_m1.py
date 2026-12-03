@@ -407,6 +407,62 @@ def test_a_run_paused_in_extraction_holds_again_when_resumed(session_factory):
         assert s.get(Run, run_id).status == lifecycle.REVIEW_PENDING
 
 
+def _confirm(session):
+    """What the start route writes after the review, plus the edits made before it."""
+    run = session.query(Run).one()
+    run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+    session.commit()
+
+
+def test_answering_counts_the_reviewed_rows_and_answers_their_new_texts(session_factory):
+    run_id, srv = _review_run(session_factory)
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        edited, excluded, deleted, split = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal)
+        edited.text_original, edited.review_state = "Is the edited policy signed?", "edited"
+        excluded.excluded_by_user, excluded.text_original = True, "Is the excluded row asked?"
+        deleted.text_original = "Is the deleted row asked?"
+        split.text_original, split.review_state = "Is the first half kept?", "split"
+        s.delete(deleted)
+        s.add_all(RunQuestion(project_id=P, run_id=run_id, ordinal=ordinal, text_original=text, group=split.group,
+                              review_state=state, location=dict(split.location))
+                  for ordinal, text, state in [(5, "Is the second half answered?", "split"),
+                                               (6, "Ist die ergänzte Frage beantwortet?", "added"),
+                                               (7, "Is the sixth row answered?", "added")])
+        _confirm(s)
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert (run.progress["total"], run.progress["done"], run.progress["answered"]) == (5, 5, 5)
+        assert run.progress["review_questions"] is True and run.progress["extraction"]["files_done"]
+        asked = {a.run_question_id for a in s.query(RunAnswer).filter_by(run_id=run_id)}
+        rows = s.query(RunQuestion).filter_by(run_id=run_id)
+        assert asked == {q.id for q in rows if not q.excluded_by_user}
+    prompts = "\n".join(c[-1]["content"] for c in _answer_calls(srv))
+    for text in ("Is the edited policy signed?", "Is the first half kept?", "Is the second half answered?",
+                 "Ist die ergänzte Frage beantwortet?", "Is the sixth row answered?"):
+        assert text in prompts
+    assert "Is the excluded row asked?" not in prompts and "Is the deleted row asked?" not in prompts
+
+
+@pytest.mark.parametrize("excluded, error, status, total", [
+    (1, BudgetExceeded("limit", code="project_budget_exceeded"), lifecycle.PAUSED, 3),
+    (4, None, lifecycle.FINISHED, 0),
+], ids=["paused_before_any_answer", "every_row_excluded"])
+def test_answering_writes_the_total_before_the_first_answer(session_factory, excluded, error, status, total):
+    run_id, srv = _review_run(session_factory)
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        for row in s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).limit(excluded):
+            row.excluded_by_user = True
+        _confirm(s)
+    srv.platform.fail_with, srv.platform.fail_on = error, {"search_index"}
+    assert _drive(session_factory, run_id, srv) == status
+    with session_factory() as s:
+        progress = s.get(Run, run_id).progress
+        assert progress["total"] == total and progress.get("done", 0) == 0
+
+
 class _CancelsDuringExtraction(NoopStage):
     def execute(self, ctx):
         with ctx.session_factory() as s:

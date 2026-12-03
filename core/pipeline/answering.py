@@ -84,6 +84,9 @@ class AnsweringStage:
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
                                  RunQuestion.excluded_by_user.is_(False)).count()
+            # Extraction counted the rows before the review could add, delete or exclude some.
+            fenced_update(session, ctx.run_id, ctx.lease.worker_id, progress={**(run.progress or {}), "total": total})
+            session.commit()
         if not sources:
             raise AnsweringMisconfigured("the run has no synced sources")
         per_call = max(1, min(int(settings.get("run.questions_per_call", 3)), MAX_QUESTIONS_PER_CALL))

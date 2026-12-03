@@ -41,8 +41,9 @@ def _json_body():
     return payload
 
 
-def _error(status: int, message: str):
-    response = flask.jsonify({"ok": False, "error": message})
+def _error(status: int, message: str, **extra):
+    """The error body of every route; ``extra`` adds fields, such as the holder of a review lock on a 409."""
+    response = flask.jsonify({"ok": False, "error": message, **extra})
     response.status_code = status
     return response
 
@@ -93,7 +94,7 @@ class Route:
         try:
             data = validate_new_run(_json_body())
         except ValidationFailure as exc:
-            return _error(400, str(exc))
+            return _error(400, exc.message)
         with self.session_factory() as session:
             source_ids = data["source_ids"]
             if data["config_id"] is not None:
@@ -116,7 +117,9 @@ class Route:
             run = new_scoped(Run, actor.project_id, name=data["name"], extra_context=data["extra_context"],
                              source_ids=source_ids, status=lifecycle.DRAFT, started_by=actor.user_id,
                              config_id=data["config_id"],
-                             progress={REVIEW_FLAG: True} if data["review_questions"] else {})
+                             # Every new run waits for the question review. The body key stays a valid boolean
+                             # and is ignored, so an older caller that still sends it gets no 400.
+                             progress={REVIEW_FLAG: True})
             session.add(run)
             session.flush()
             session.add(new_scoped(RunEvent, actor.project_id, run_id=run.id, ts=run.created_at,

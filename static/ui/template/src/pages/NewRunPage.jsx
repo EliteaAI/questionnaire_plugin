@@ -30,7 +30,6 @@ export default function NewRunPage({ me, configId = null }) {
   const [name, setName] = useState('')
   const [sourceIds, setSourceIds] = useState([])
   const [extra, setExtra] = useState('')
-  const [review, setReview] = useState(false)
   const [files, setFiles] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -101,7 +100,7 @@ export default function NewRunPage({ me, configId = null }) {
     try {
       let current = draft
       if (current == null) {
-        const body = { ...runBody({ name, config: config.detail, picked: sourceIds, extra }), review_questions: review || undefined }
+        const body = runBody({ name, config: config.detail, picked: sourceIds, extra })
         creating = true
         const run = await apiPost('/runs', body)
         creating = false
@@ -212,11 +211,6 @@ export default function NewRunPage({ me, configId = null }) {
               sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
             />
           </Field>
-
-          <FormControlLabel
-            control={<Checkbox checked={review} disabled={locked} onChange={event => setReview(event.target.checked)} />}
-            label="Review questions before answering"
-          />
 
           <Box>
             <DropZone large title="Drop the questionnaire here or click to browse" accept={ACCEPTED_TYPES.join(',')} disabled={locked} onFiles={addFiles} />

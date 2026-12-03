@@ -90,7 +90,9 @@ def location_key(location: dict[str, Any]) -> str:
     return f"{location.get('file')}|{location.get('sheet')}|{location.get('row')}"
 
 
-def _normalise(text: str) -> str:
+def normalise_text(text: str) -> str:
+    """The text that decides whether two questions are equal: lower case, runs of non-word characters as one space.
+    Extraction and the review both use it, so the two never disagree on what a duplicate is."""
     return re.sub(r"\W+", " ", text.lower()).strip()
 
 
@@ -375,7 +377,7 @@ def assign_numbers(questions: list[ExtractedQuestion], start: int = 0) -> None:
 
 def duplicate_key(text: str) -> str:
     """The key two questions share when their text is the same after case and punctuation are ignored."""
-    return hashlib.sha256(_normalise(text).encode("utf-8")).hexdigest()
+    return hashlib.sha256(normalise_text(text).encode("utf-8")).hexdigest()
 
 
 def mark_exact_duplicates(questions: list[ExtractedQuestion], seen: dict[str, dict[str, Any]] | None = None) -> int:

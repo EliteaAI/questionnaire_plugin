@@ -1,4 +1,5 @@
-"""The pure helpers of the Sources page, run in node: token expiry, page clamp and the gateway-timeout rule.
+"""The pure helpers of the UI, run in node: token expiry, page clamp and the gateway-timeout rule of the Sources page,
+and the summary line, merge rule and edit lock of the question review.
 
 The UI has no JavaScript test runner, so a small driver runs the helper modules and prints their answers."""
 
@@ -70,3 +71,73 @@ def test_config_compare_marks_a_reorder_without_added_or_removed_items(answers):
 def test_a_gateway_error_with_a_json_body_is_a_real_failure(answers):
     # 502 with a body is false; 502 and 504 without a body are true; 504 with a body is false
     assert answers["stillRunningBody"] == [False, True, True, False]
+
+
+@pytest.mark.parametrize(("case", "line"), [
+    ("many", "312 questions in 3 groups, from 2 files. Language: Hungarian."),
+    ("one", "1 question in 1 group, from 1 file. Language: English."),
+    ("none", "0 questions in 0 groups, from 0 files. Language: –."),
+    ("large", "3,400 questions in 12 groups, from 1 file. Language: German."),
+])
+def test_the_review_summary_counts_questions_groups_and_files(answers, case, line):
+    assert answers["summaries"][case] == line
+
+
+def test_the_review_summary_is_empty_until_it_is_loaded(answers):
+    assert answers["summaries"]["notLoaded"] == ["", ""]
+
+
+@pytest.mark.parametrize(("case", "allowed"), [
+    ("excelAcrossGroups", True),
+    ("excelAcrossSheets", False),
+    ("wordAcrossParts", True),
+    ("wordAcrossGroups", False),
+    ("wordWithoutGroup", True),
+    ("wordOneWithoutGroup", False),
+    ("twoExcelFiles", False),
+    ("twoWordFiles", False),
+    ("lastRowDiffers", False),
+    ("upperCaseExcel", True),
+    ("upperCaseWord", True),
+    ("nonAscii", True),
+    ("lastSuffixDecides", True),
+    ("otherType", False),
+    ("noLocation", False),
+    ("laterRowWithoutLocation", False),
+])
+def test_excel_rows_merge_within_a_sheet_and_word_rows_within_a_group(answers, case, allowed):
+    assert answers["merge"][case] is allowed
+
+
+def test_a_merge_takes_from_two_to_two_hundred_rows(answers):
+    merge = answers["merge"]
+    assert merge["noRows"] == [False, False, False]
+    assert [merge["oneRow"], merge["twoRows"], merge["atCap"], merge["overCap"]] == [False, True, True, False]
+
+
+@pytest.mark.parametrize(("case", "text"), [
+    ("free", ""),
+    ("mine", ""),
+    ("other", "Zsófia Őri is editing the questions. You can only read them."),
+    ("noName", "User 7 is editing the questions. You can only read them."),
+    ("emptyName", "User 0 is editing the questions. You can only read them."),
+])
+def test_the_lock_text_names_only_another_editor(answers, case, text):
+    assert answers["lockTexts"][case] == text
+
+
+def test_there_is_no_lock_text_until_the_lock_is_loaded(answers):
+    assert answers["lockTexts"]["notLoaded"] == ["", ""]
+
+
+@pytest.mark.parametrize(("case", "read_only"), [
+    ("holder", False),
+    ("otherHolds", True),
+    ("notClaimed", True),
+    ("lockNotLoaded", True),
+    ("viewer", True),
+    ("viewerMarkedMine", True),
+    ("userNotLoaded", True),
+])
+def test_only_an_editor_who_holds_the_lock_can_change_the_questions(answers, case, read_only):
+    assert answers["readOnly"][case] is read_only

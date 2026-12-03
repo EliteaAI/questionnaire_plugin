@@ -81,6 +81,7 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
         "queue_position": queue_position,
         "stage": run.stage,
         "language": run.language,
+        "review_language": run.review_language,
         "config_id": run.config_id,
         "config_version_id": run.config_version_id,
         "config_name": config_name,
@@ -123,7 +124,11 @@ def clamp_page(limit: Any, offset: Any) -> tuple[int, int]:
 
 
 class ValidationFailure(ValueError):
-    pass
+    """A refused request body; a route answers with ``message``, never with the text of the exception object."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
 
 
 MAX_SOURCES_PER_RUN = 10

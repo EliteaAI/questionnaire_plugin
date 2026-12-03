@@ -5,6 +5,7 @@ import openpyxl
 import pytest
 
 from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunQuestion
+from plugins.questionnaire_plugin.core.export.service import build_workbook
 from plugins.questionnaire_plugin.core.export.xlsx import build_export, export_filename
 
 NOW = dt.datetime(2026, 11, 9, 14, 5, tzinfo=dt.timezone.utc)
@@ -77,6 +78,58 @@ def test_issues_summary_links(session_factory):
     assert links["E2"].hyperlink.target == "https://x.test/a"
     assert links["E3"].hyperlink is None and links["E3"].value is None
     assert wb["Answers"]["G2"].hyperlink is None
+
+
+def _build_reviewed(session_factory):
+    """A reviewed run built through the service: one row deleted, one excluded with an answer, one excluded without."""
+    with session_factory() as s:
+        run = Run(project_id=1, name="Reviewed", status="finished")
+        s.add(run)
+        s.flush()
+        notes = {1: "Merged numbers: 9", 2: "Frage geprüft: ä", 3: "=1+1", 4: None, 5: None, 6: "Deleted note"}
+        qs = [RunQuestion(project_id=1, run_id=run.id, ordinal=i, client_number=f"N{i}", text_original=f"Question {i}",
+                          excluded_by_user=i in (2, 5), note=note) for i, note in notes.items()]
+        s.add_all(qs)
+        s.flush()
+        mk = lambda q, **kw: RunAnswer(project_id=1, run_id=run.id, run_question_id=q.id, created_at=NOW, **kw)
+        ref = {"name": "Doc A", "page_number": 3, "url": "https://x.test/a"}
+        s.add_all([
+            mk(qs[0], status="not_found", not_found_reason="No evidence"),
+            mk(qs[1], status="error", answer_en="Old answer", answer_local="Alt", error="boom", flags=["long_answer"],
+               search_step="primary_all", references=[ref]),
+            mk(qs[2], status="answered", answer_en="Yes"),
+            mk(qs[3], status="error", error="timeout"),
+        ])
+        s.delete(qs[5])
+        s.flush()
+        run.language = "hu"
+        data = build_workbook(s, 1, run).data
+    return openpyxl.load_workbook(io.BytesIO(data))
+
+
+def test_excluded_row_is_listed_as_excluded_by_user_without_an_answer(session_factory):
+    wb = _build_reviewed(session_factory)
+    rows = {r[0]: r for r in _rows(wb["Answers"])[1:]}
+    assert list(rows) == ["N1", "N2", "N3", "N4", "N5"]
+    for number in ("N2", "N5"):
+        # Answer (English), Answer (Hungarian), References, Status, Flags, Search step
+        assert rows[number][4:10] == [None, None, None, "Excluded by user", None, None]
+    assert rows["N1"][7] == "not_found" and rows["N3"][4] == "Yes"
+    assert [r[0] for r in _rows(wb["Issues"])[1:]] == ["N1", "N4"]
+    assert _rows(wb["Links"])[1:] == []
+    summary = dict(_rows(wb["Summary"])[1:])
+    assert (summary["Questions total"], summary["Excluded"], summary["Errors"], summary["Pending"]) == (5, 2, 1, 0)
+    assert summary["References total"] == 0
+
+
+def test_note_cell_holds_the_row_note_before_the_answer_note(session_factory):
+    wb = _build_reviewed(session_factory)
+    notes = {r[0]: r[11] for r in _rows(wb["Answers"])[1:]}
+    assert notes == {"N1": "Merged numbers: 9\nNo evidence", "N2": "Frage geprüft: ä", "N3": "'=1+1",
+                     "N4": "timeout", "N5": None}
+    assert wb["Answers"]["L4"].data_type == "s"
+    # The reason of an issue is the reason of the answer, not the note of the row.
+    assert [r[5] for r in _rows(wb["Issues"])[1:]] == ["No evidence", "timeout"]
 
 
 def test_no_fills_and_filename(session_factory):

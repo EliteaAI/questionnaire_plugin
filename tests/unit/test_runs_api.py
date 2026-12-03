@@ -53,26 +53,113 @@ def test_run_create_requires_known_sources(env):
     assert created["status"] == "draft" and created["source_ids"] == [1]
 
 
-def test_run_create_stores_the_review_flag_and_refuses_a_bad_one(env):
+@pytest.mark.parametrize("extra", [{}, {"review_questions": False}, {"review_questions": True}],
+                         ids=["no_key", "false", "true"])
+def test_run_create_always_holds_the_run_for_review(env, extra):
     c, _fake, sf = env
-    plain = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()
-    assert "review_questions" not in plain["progress"]
-    held = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": True}, headers=hdr(EDITOR))
-    assert held.status_code == 201 and held.get_json()["progress"]["review_questions"] is True
+    held = c.post("/backend/runs", json={"name": "r", "source_ids": [1], **extra}, headers=hdr(EDITOR))
+    assert held.status_code == 201, held.get_json()
+    assert held.get_json()["progress"]["review_questions"] is True
     with sf() as s:
         assert s.get(Run, held.get_json()["id"]).progress == {"review_questions": True}
-    for bad in ("yes", 1, None):
-        refused = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": bad}, headers=hdr(EDITOR))
-        assert refused.status_code == 400 and "review_questions" in refused.get_json()["error"]
 
 
-def _review_pending_run(c, fake, sf):
+@pytest.mark.parametrize("bad", ["yes", 1, None, ["true"]], ids=["string", "number", "null", "list"])
+def test_run_create_refuses_a_review_flag_that_is_not_a_boolean(env, bad):
+    c, _fake, sf = env
+    refused = c.post("/backend/runs", json={"name": "r", "source_ids": [1], "review_questions": bad}, headers=hdr(EDITOR))
+    assert refused.status_code == 400 and "review_questions" in refused.get_json()["error"], refused.get_json()
+    with sf() as s:
+        assert s.query(Run).count() == 0
+
+
+def _review_pending_run(c, fake, sf, *, excluded=(False,), **fields):
+    """A started run that the worker parked in review, with one question row per entry of ``excluded``."""
     rid = _started_run(c, fake)
     with sf() as s:
         run = s.get(Run, rid)
         run.status, run.stage, run.worker_credential = lifecycle.REVIEW_PENDING, None, None
+        for key, value in fields.items():
+            setattr(run, key, value)
+        s.add_all([RunQuestion(project_id=P1, run_id=rid, ordinal=i, text_original=f"Q{i}?", location={},
+                               excluded_by_user=flag) for i, flag in enumerate(excluded, start=1)])
         s.commit()
     return rid
+
+
+def _lock(user, seconds, name="Holder"):
+    return {"review_editor_id": user, "review_editor_name": name,
+            "review_lock_until": utcnow() + dt.timedelta(seconds=seconds)}
+
+
+def test_confirm_is_refused_while_another_editor_holds_the_review(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf, **_lock(ADMIN, 60, "Ada"))
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    assert refused.status_code == 409, refused.get_json()
+    assert refused.get_json()["editor"] == {"id": ADMIN, "name": "Ada"}
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.status, run.review_editor_id, run.worker_credential) == (lifecycle.REVIEW_PENDING, ADMIN, None)
+
+
+@pytest.mark.parametrize("holder", [None, (EDITOR, 60), (ADMIN, -60), (ADMIN, 0)],
+                         ids=["free", "own_live", "other_expired", "other_ends_now"])
+def test_confirm_starts_answering_and_clears_the_review_lock(env, holder):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf, excluded=(True, False), review_revision=4, **(_lock(*holder) if holder else {}))
+    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 4})
+    assert started.status_code == 202, started.get_json()
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.status == lifecycle.CHECKING_CONFIG
+        assert (run.review_editor_id, run.review_editor_name, run.review_lock_until) == (None, None, None)
+        assert run.review_revision == 4     # Confirm adds nothing: the run leaves review
+
+
+@pytest.mark.parametrize("seen, status, error", [
+    (None, 400, "revision is required: reload the page"), ("²", 400, "revision is required: reload the page"),
+    (3, 409, None), (5, 409, None)], ids=["missing", "malformed", "older", "newer"])
+def test_confirm_with_a_missing_or_stale_revision_is_refused_and_changes_nothing(env, seen, status, error):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf, review_revision=4, **_lock(EDITOR, 60))
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={} if seen is None else {"revision": seen})
+    assert refused.status_code == status, refused.get_json()
+    if error:
+        assert refused.get_json()["error"] == error
+    else:
+        assert refused.get_json()["revision"] == 4
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.status, run.review_editor_id, run.review_revision) == (lifecycle.REVIEW_PENDING, EDITOR, 4)
+        assert run.worker_credential is None
+
+
+def test_confirm_of_a_run_that_never_changed_accepts_revision_zero_and_refuses_one(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf)
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 1}).status_code == 409
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 1})
+    assert refused.get_json()["revision"] == 0
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0}).status_code == 202
+
+
+def test_a_draft_start_needs_no_revision(env):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.QUEUED
+
+
+@pytest.mark.parametrize("excluded", [(), (True,), (True, True)], ids=["no_rows", "one_excluded", "all_excluded"])
+def test_confirm_is_refused_when_no_question_is_left_to_answer(env, excluded):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf, excluded=excluded, **_lock(EDITOR, 60))
+    refused = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0})
+    assert refused.status_code == 409 and refused.get_json()["error"] == "no question left to answer", refused.get_json()
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.status, run.review_editor_id) == (lifecycle.REVIEW_PENDING, EDITOR)
 
 
 def test_start_from_review_pending_sets_status_and_stage_and_a_new_credential(env):
@@ -80,9 +167,9 @@ def test_start_from_review_pending_sets_status_and_stage_and_a_new_credential(en
     rid = _review_pending_run(c, fake, sf)
     assert c.post(f"/backend/runs/{rid}/start", headers=hdr(VIEWER)).status_code == 403
     without_session(c)
-    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR)).status_code == 401
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0}).status_code == 401
     with_session(c)
-    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
+    started = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0})
     assert started.status_code == 202 and started.get_json()["status"] == "checking_config"
     with sf() as s:
         run = s.get(Run, rid)
@@ -194,7 +281,7 @@ def _language_events(sf, rid):
 
 def test_editor_changes_the_language_without_touching_progress(env):
     c, _fake, sf = env
-    rid = _extracted_run(sf)
+    rid = _extracted_run(sf, status=lifecycle.ANSWERING)
     with sf() as s:
         before = s.get(Run, rid).progress
     changed = c.post(f"/backend/runs/{rid}/language", json={"language": " FR "}, headers=hdr(EDITOR))
@@ -213,7 +300,7 @@ def test_editor_changes_the_language_without_touching_progress(env):
 def test_language_changed_at_helper_adds_the_key_only_after_a_language_event(env):
     from plugins.questionnaire_plugin.routes.api import add_language_changed_at
     c, _fake, sf = env
-    rid = _extracted_run(sf)
+    rid = _extracted_run(sf, status=lifecycle.ANSWERING)
     with sf() as s:
         before = {}
         add_language_changed_at(s, P1, rid, before)
@@ -227,21 +314,64 @@ def test_language_changed_at_helper_adds_the_key_only_after_a_language_event(env
 
 def test_same_language_again_writes_no_event(env):
     c, _fake, sf = env
-    rid = _extracted_run(sf, language="de")
+    rid = _extracted_run(sf, status=lifecycle.ANSWERING, language="de")
     same = c.post(f"/backend/runs/{rid}/language", json={"language": "de"}, headers=hdr(EDITOR))
     assert same.status_code == 200 and same.get_json()["language"] == "de"
     assert "language_changed_at" not in same.get_json()
     assert _language_events(sf, rid) == []
 
 
-@pytest.mark.parametrize("status", [lifecycle.REVIEW_PENDING, lifecycle.ANSWERING, lifecycle.PAUSED, lifecycle.FAILED,
+@pytest.mark.parametrize("status", [lifecycle.ANSWERING, lifecycle.PAUSED, lifecycle.FAILED,
                                     lifecycle.WAITING_USER, lifecycle.FINISHED, lifecycle.CANCELLED])
 def test_language_can_change_after_extraction_in_every_later_status(env, status):
     c, _fake, sf = env
     rid = _extracted_run(sf, status=status)
     changed = c.post(f"/backend/runs/{rid}/language", json={"language": "nl"}, headers=hdr(EDITOR))
     assert changed.status_code == 200, changed.get_data(as_text=True)
-    assert changed.get_json()["language"] == "nl"
+    assert changed.get_json()["language"] == "nl" and changed.get_json()["review_language"] is None
+
+
+def _post_review_language(c, rid, code, user=EDITOR):
+    """The language write of a run in review, with the revision of a read that the page makes just before."""
+    revision = c.get(f"/backend/runs/{rid}/review", headers=hdr(user)).get_json()["revision"]
+    return c.post(f"/backend/runs/{rid}/language?revision={revision}", json={"language": code}, headers=hdr(user))
+
+
+def test_language_in_review_changes_only_the_label_of_the_review(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf, language="de")
+    changed = _post_review_language(c, rid, " FR ")
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    body = changed.get_json()
+    assert body["language"] == "de" and body["review_language"] == "fr"
+    assert "language_changed_at" not in body
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.language, run.review_language) == ("de", "fr")
+        events = s.query(RunEvent).filter_by(run_id=rid, stage="review_language").all()
+        assert len(events) == 1 and events[0].data["old"] == "de" and events[0].data["new"] == "fr"
+    assert _language_events(sf, rid) == []
+    summary = c.get(f"/backend/runs/{rid}/review", headers=hdr(VIEWER)).get_json()
+    assert summary["summary"]["language"] == "fr"
+    same = _post_review_language(c, rid, "fr")
+    assert same.status_code == 200
+    with sf() as s:
+        assert s.query(RunEvent).filter_by(run_id=rid, stage="review_language").count() == 1
+
+
+def test_a_language_chosen_in_review_leaves_the_excel_header_and_the_answering_language_alone(env):
+    import openpyxl
+    from plugins.questionnaire_plugin.core.export.service import build_workbook
+    c, _fake, sf = env
+    rid = _extracted_run(sf, language="de")
+    assert _post_review_language(c, rid, "fr").status_code == 200
+    with sf() as s:
+        run = s.get(Run, rid)
+        # The answering reads `run.language` as it is, and the Excel names its language from the same field.
+        assert (run.language or "en") == "de"
+        sheet = openpyxl.load_workbook(io.BytesIO(build_workbook(s, P1, run).data))["Answers"]
+        assert [cell.value for cell in sheet[1]][4:6] == ["Answer (English)", "Answer (German)"]
+    assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["language"] == "de"
 
 
 def test_language_route_refuses_a_viewer_a_stranger_and_another_project(env):
@@ -461,7 +591,7 @@ def test_answers_paging_filters_and_exports(env):
     _seed_answers(sf, rid)
     page = c.get(f"/backend/runs/{rid}/answers?limit=2", headers=hdr(VIEWER)).get_json()
     assert page["total"] == 3 and len(page["items"]) == 2 and page["groups"] == ["Site", "Vendor"]
-    assert page["counts"] == {"answered": 1, "suggested": 0, "not_found": 1, "error": 0, "pending": 1}
+    assert page["counts"] == {"answered": 1, "suggested": 0, "not_found": 1, "error": 0, "pending": 1, "excluded": 0}
     assert page["items"][0]["answer"]["references"] == [{"name": "A.pdf", "page_number": 3}]
     assert c.get(f"/backend/runs/{rid}/answers?status=pending", headers=hdr(VIEWER)).get_json()["items"][0]["question"]["client_number"] == "A01"
     assert c.get(f"/backend/runs/{rid}/answers?status=not_found", headers=hdr(VIEWER)).get_json()["total"] == 1
@@ -481,6 +611,23 @@ def test_answers_paging_filters_and_exports(env):
     assert download.status_code == 200 and download.data[:2] == b"PK" and "attachment" in download.headers["Content-Disposition"]
     assert c.get(f"/backend/runs/{rid}/exports/{eid}/download", headers=hdr(ADMIN, project=P2)).status_code == 404
     assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["exports"][0]["id"] == eid
+
+
+def test_answers_count_excluded_rows_apart_from_pending(env):
+    c, _fake, sf = env
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    _seed_answers(sf, rid)
+    with sf() as s:
+        s.add(RunQuestion(project_id=P1, run_id=rid, ordinal=4, client_number="X01", text_original="Skip me?",
+                          location={}, excluded_by_user=True, note="Not for us"))
+        s.commit()
+    page = c.get(f"/backend/runs/{rid}/answers", headers=hdr(VIEWER)).get_json()
+    assert page["counts"] == {"answered": 1, "suggested": 0, "not_found": 1, "error": 0, "pending": 1, "excluded": 1}
+    assert page["total"] == 4
+    row = next(i["question"] for i in page["items"] if i["question"]["client_number"] == "X01")
+    assert (row["excluded_by_user"], row["note"], row["review_state"]) == (True, "Not for us", "extracted")
+    pending = c.get(f"/backend/runs/{rid}/answers?status=pending", headers=hdr(VIEWER)).get_json()
+    assert [i["question"]["client_number"] for i in pending["items"]] == ["A01"]
 
 
 def test_resume_honours_a_pending_cancel(env):

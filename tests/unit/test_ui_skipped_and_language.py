@@ -46,21 +46,9 @@ def test_language_picker_codes_equal_the_export_language_names():
     assert re.findall(r"'([a-z]{2,3})'", declared.group(1)) == export_language_codes()
 
 
-def test_language_picker_posts_the_chosen_code_to_the_language_route():
-    source = ui_source("components/LanguagePicker.jsx")
-    assert "apiPost(`/runs/${runId}/language`, { language: next })" in source
-    assert "setError(err.message)" in source
-    assert "disabled={busy}" in source
-
-
-def test_run_page_shows_the_language_picker_to_editors_only():
-    source = ui_source("pages/RunPage.jsx")
-    shown = re.search(r"\{me\.can_edit && canChangeLanguage\(run\) && \(\s*<LanguagePicker.*?/>\s*\)\}", source, re.DOTALL)
-    assert shown, "the language picker is not behind can_edit and canChangeLanguage"
-    assert source.count("<LanguagePicker") == 1
-    assert "language={run.language}" in shown.group(0)
-    assert "onChanged={updated => setState(" in shown.group(0)
-    assert "`Language ${formatLanguage(run.language)}`" in source, "the language text stays for everyone"
+# The picker posts to the language route and shows to editors only. The node tests of the picker are in
+# tests/unit/test_ui_review.py (test_the_language_after_review_is_one_picker_and_is_sent_without_a_revision for the
+# editor, test_a_viewer_gets_no_language_picker_in_review and test_a_viewer_gets_no_language_picker_after_review).
 
 
 def test_language_change_is_offered_only_once_questions_are_extracted():
@@ -101,7 +89,7 @@ def test_ended_run_with_no_questions_still_shows_the_sources_card():
     page = ui_source("pages/RunPage.jsx")
     assert "{(live || !hasQuestions) && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} />}" in page
     assert page.count("<SourcesUsed") == 1
-    assert "{hasQuestions && <ResultsSection run={run} />}" in page
+    assert "{hasQuestions && run.status !== 'review_pending' && <ResultsSection run={run} />}" in page
     results = ui_source("components/ResultsSection.jsx")
     assert "{!live && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} inline />}" in results
 

@@ -314,6 +314,9 @@ def set_question_contexts(session: Session, project_id: int, run: Run, question:
                           context_ids: list[int], limit: int) -> list[int]:
     """Attach contexts to one question; returns the version ids written.
 
+    The size limit refuses only a list whose joined text passes the limit and is longer than the joined text of the
+    stored list, so removing or shrinking contexts is always allowed, also after the limit was lowered.
+
     The check and the write are one conditional update: Resume, Start or a second attach can
     change the run between a read and a write.
     """
@@ -323,7 +326,11 @@ def set_question_contexts(session: Session, project_id: int, run: Run, question:
     snapshot = {"limit": limit, "run": run.extra_context, "texts": texts, "questions": {str(question.id): {"ids": version_ids}}}
     joined: JoinedContext = join_question_context(snapshot, question)
     if len(joined.text) > limit:
-        raise ContextError("the question, run and file contexts of this question pass the size limit")
+        stored_ids = [int(i) for i in question.context_version_ids or []]
+        stored = {**snapshot, "texts": texts_of(session, project_id, set(stored_ids)),
+                  "questions": {str(question.id): {"ids": stored_ids}}}
+        if len(joined.text) > len(join_question_context(stored, question).text):
+            raise ContextError("the question, run and file contexts of this question pass the size limit")
     session.execute(select(Run.id).where(Run.id == run.id).with_for_update())
     open_run = select(Run.id).where(Run.id == run.id, Run.status.in_(sorted(lifecycle.USER_DRIVEN)),
                                     cast(Run.context_snapshot, String) == "{}")
