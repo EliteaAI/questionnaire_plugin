@@ -942,6 +942,15 @@ def test_clone_of_an_unconfirmed_list_is_held_for_review_again(env, status, held
     assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
 
 
+def test_clone_of_a_cancelled_original_copies_the_list_and_skips_review(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf, status=lifecycle.CANCELLED)
+    body = _clone(c, rid)
+    assert body["progress"].get("review_questions") is None
+    assert body["status"] == lifecycle.DRAFT and body["progress"]["extraction"]["copied_from"] == rid
+    assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
+
+
 def test_clone_leaves_the_original_run_and_its_rows_unchanged(env):
     c, fake, sf = env
     rid = _reviewed_run(c, fake, sf, status=lifecycle.REVIEW_PENDING)

@@ -676,6 +676,8 @@ def copy_question_list(session: Session, project_id: int, original: Run, clone: 
         if marks:
             session.execute(update(RunQuestion), marks)
     extraction = original.progress["extraction"]
+    # Only review_pending marks a list nobody confirmed yet. A cancelled or failed original keeps the default
+    # of a clone: it skips the review, even when the original stopped before its Confirm.
     unconfirmed = {REVIEW_FLAG: True} if original.status == lifecycle.REVIEW_PENDING else {}
     clone.progress = {**(clone.progress or {}), **unconfirmed, "extraction": {
         "files_done": list(extraction["files_done"]), "skipped": list(extraction.get("skipped") or []),
