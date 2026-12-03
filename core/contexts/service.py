@@ -152,7 +152,7 @@ def soft_delete_context(session: Session, context: Context) -> None:
 # ------------------------------------------------------------------ configs
 
 
-def _latest_config_versions(session: Session, project_id: int):
+def latest_config_versions(session: Session, project_id: int):
     """``(ConfigVersion, config name)`` of every live config, newest version only."""
     stmt = (scoped_select(ConfigVersion, project_id)
             .join(Config, (Config.id == ConfigVersion.config_id) & (ConfigVersion.version == Config.current_version))
@@ -172,7 +172,7 @@ def contexts_used_by(session: Session, project_id: int, context_id: int) -> list
     mine = {v.id for v in session.execute(
         scoped_select(ContextVersion, project_id, ContextVersion.context_id == context_id)).scalars()}
     return [{"config_id": version.config_id, "name": name}
-            for version, name in _latest_config_versions(session, project_id) if mine & set(_version_ids_of(version))]
+            for version, name in latest_config_versions(session, project_id) if mine & set(_version_ids_of(version))]
 
 
 def context_entries(session: Session, project_id: int, version_ids: list[int]) -> list[dict[str, Any]]:
