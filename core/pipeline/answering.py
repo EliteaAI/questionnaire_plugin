@@ -36,6 +36,23 @@ from .stages import RunCancelled, RunContext, RunPaused
 MAX_PARALLEL_CALLS = 16
 MAX_QUESTIONS_PER_CALL = 10
 BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0)
+# The two answer settings a config version can hold, as keys of run.settings_snapshot.
+CONFIG_SETTING_KEYS = ("run.max_references", "run.show_suggestions")
+
+
+def config_answer_settings(answer_settings: Any) -> dict[str, Any]:
+    """The snapshot keys a config version sets: only a key the version holds with a value of the right type.
+
+    A version made by the context screen holds ``{}``, so a missing key must stay missing (None would break the engine)."""
+    if not isinstance(answer_settings, dict):
+        return {}
+    out: dict[str, Any] = {}
+    refs = answer_settings.get("max_references")
+    if isinstance(refs, int) and not isinstance(refs, bool):
+        out["run.max_references"] = refs
+    if isinstance(answer_settings.get("show_suggestions"), bool):
+        out["run.show_suggestions"] = answer_settings["show_suggestions"]
+    return out
 
 
 class AnsweringMisconfigured(RuntimeError):
@@ -62,6 +79,7 @@ class AnsweringStage:
                                      CatalogItem.kind == ITEM_KINDS[SOURCE_TYPE_JIRA],
                                      CatalogItem.removed_at.is_(None)):
                 issue_names.setdefault(str(item.source_id), {})[item.item_key] = item.name
+            gone = self._gone_values(session, ctx.project_id, [int(source_id) for source_id in sources])
             language = run.language or "en"
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
@@ -82,7 +100,7 @@ class AnsweringStage:
                 raise AnsweringMisconfigured("no answering model is configured and the project has no default model")
             toolkits = self._toolkit_configs(clients.platform, ctx.project_id, sources)
             engine = R0Engine(
-                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings),
+                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings, gone),
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
                 issue_names=issue_names,
@@ -95,6 +113,9 @@ class AnsweringStage:
                             "run.questions_per_call": per_call, "run.parallel_calls": parallel,
                             "prompt.answering_version": settings.get("prompt.answering_version", 0),
                             "retrieval": "R0 dense top-k"}
+                if run.config_version_id is not None:
+                    # Freeze what this run uses, so a later admin change does not move a resumed run.
+                    snapshot.update({key: settings.get(key) for key in CONFIG_SETTING_KEYS})
                 fenced_update(session, ctx.run_id, ctx.lease.worker_id, settings_snapshot=snapshot)
                 session.commit()
             ctx.event(f"answering {len(pending_ids)} of {total} questions with {model}, {per_call} per call, {parallel} in parallel")
@@ -106,12 +127,15 @@ class AnsweringStage:
 
     @staticmethod
     def _settings_of(run: Run, live: dict[str, Any]) -> dict[str, Any]:
-        """The live settings; a clone lays the model settings of its original over them (a resume of any other run reads live)."""
-        if run.relation != lifecycle.CLONE_RELATION:
+        """The live settings. A clone lays the model settings of its original over them, and a run with a pinned
+        config version lays its two answer settings over them. A key the snapshot does not hold keeps the live value."""
+        keys = lifecycle.CLONED_SETTING_KEYS if run.relation == lifecycle.CLONE_RELATION else ()
+        if run.config_version_id is not None:
+            keys = (*keys, *CONFIG_SETTING_KEYS)
+        if not keys:
             return live
-        copied = {key: value for key, value in (run.settings_snapshot or {}).items()
-                  if key in lifecycle.CLONED_SETTING_KEYS and value is not None}
-        return {**live, **copied}
+        recorded = run.settings_snapshot or {}
+        return {**live, **{key: recorded[key] for key in keys if recorded.get(key) is not None}}
 
     @staticmethod
     def _context_snapshot(ctx: RunContext, limit: int) -> dict[str, Any]:
@@ -167,16 +191,46 @@ class AnsweringStage:
         return out
 
     @staticmethod
-    def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict):
+    def _gone_values(session, project_id: int, source_ids: list[int]) -> dict[str, frozenset[str]]:
+        """Per source id: the keys and names of items that left the source and are not listed again under the same
+        key or name. The index can still hold their chunks (an add-only sync keeps it), so a hit that names one of
+        them is dropped instead of cited.
+
+        lean: reads the key and name columns of the source's whole catalog once per run; filter by the removed
+        values in SQL when a catalog passes about 100000 items.
+        """
+        columns = (CatalogItem.source_id, CatalogItem.item_key, CatalogItem.name)
+        removed: dict[str, set[str]] = {}
+        for source_id, key, name in scoped_query(session, CatalogItem, project_id, CatalogItem.source_id.in_(source_ids),
+                                                 CatalogItem.removed_at.is_not(None)).with_entities(*columns):
+            removed.setdefault(str(source_id), set()).update((key, name))
+        if not removed:
+            return {}
+        for source_id, key, name in scoped_query(session, CatalogItem, project_id,
+                                                 CatalogItem.source_id.in_([int(s) for s in removed]),
+                                                 CatalogItem.removed_at.is_(None)).with_entities(*columns):
+            removed[str(source_id)].difference_update((key, name))
+        return {source_id: frozenset(values) for source_id, values in removed.items() if values}
+
+    @staticmethod
+    def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict,
+                  gone: dict[str, frozenset[str]] | None = None):
         top = max(1, int(settings.get("search.results_per_query", 3)))
         cut_off = float(settings.get("search.cut_off", 0.1))
+
+        def names_a_removed_item(hit: SearchHit, source_id: str) -> bool:
+            removed = (gone or {}).get(source_id)
+            meta = hit.metadata or {}
+            return bool(removed) and any(isinstance(meta.get(field), (str, int)) and str(meta[field]) in removed
+                                         for field in ("issue_key", "id", "name"))
 
         def search(query: str) -> list[tuple[SearchHit, str | None, str]]:
             hits: list[tuple[SearchHit, str | None, str]] = []
             for name, config, index, source_id in toolkits:
                 for hit in platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
                                                  search_top=top, cut_off=cut_off):
-                    hits.append((hit, name, source_id))
+                    if not names_a_removed_item(hit, source_id):
+                        hits.append((hit, name, source_id))
             return hits
         return search
 

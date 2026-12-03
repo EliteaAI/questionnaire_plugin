@@ -10,7 +10,9 @@ from sqlalchemy import event
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import Config, ConfigVersion, Run, RunAnswer, RunEvent, RunQuestion, Source
+from plugins.questionnaire_plugin.core.db.models import (
+    Config, ConfigVersion, Run, RunAnswer, RunEvent, RunQuestion, Source, SourceSync, SourceSyncItem,
+)
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
@@ -858,3 +860,134 @@ def test_clone_start_keeps_the_copied_config_version(env, case):
     with sf() as s:
         run = s.get(Run, clone_id)
         assert run.status == lifecycle.QUEUED and run.worker_credential and run.config_version_id == version_id
+
+
+def _run_with_sources(sf, snapshot, *, source_ids=(1,), items=(), recorded=True, project=P1):
+    """A run whose snapshot names sync 1 of source 1; ``items`` are (key, name, version) rows of that sync."""
+    with sf() as s:
+        sync = SourceSync(project_id=project, source_id=1, trigger="run", decision="up_to_date", started_at=utcnow(),
+                          status="finished", report={"items_recorded": True} if recorded else {})
+        s.add(sync); s.flush()
+        s.add_all([SourceSyncItem(project_id=project, sync_id=sync.id, item_key=key, name=name, version=version,
+                                  url=f"https://x/{key}") for key, name, version in items])
+        run = Run(project_id=project, name="r", status=lifecycle.ANSWERING, source_ids=list(source_ids),
+                  sources_snapshot={k: {**v, "sync_id": sync.id} if v is not None else {} for k, v in snapshot.items()})
+        s.add(run); s.commit()
+        return run.id, sync.id
+
+
+def test_run_detail_has_a_summary_with_one_line_per_source(env):
+    c, _fake, sf = env
+    snapshot = {"1": {"name": "Jira OPS", "decision": "clean_reindex", "added": 12, "changed": 2, "removed": 0},
+                "2": {"name": "Wiki", "decision": "add_only", "added": 0, "changed": 0, "removed": 0}}
+    rid, _sync = _run_with_sources(sf, snapshot, source_ids=(1, 2))
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary == {"up_to_date": False, "title": "Sources synced",
+                       "lines": ["Jira OPS: 12 added, 2 changed", "Wiki: synced"], "warnings": []}
+    listed = next(r for r in c.get("/backend/runs", headers=hdr(VIEWER)).get_json()["items"] if r["id"] == rid)
+    assert listed["sources_summary"] == summary
+
+
+def test_summary_says_sources_up_to_date_only_when_every_source_is(env):
+    c, _fake, sf = env
+    quiet = {"name": "Jira OPS", "decision": "up_to_date"}
+    rid, _sync = _run_with_sources(sf, {"1": quiet, "2": {"name": "Other", "decision": "toolkit_index"}}, source_ids=(1, 2))
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary["up_to_date"] is True and summary["title"] == "Sources up to date"
+    assert summary["lines"] == ["Jira OPS: up to date", "Other: up to date"] and summary["warnings"] == []
+    mixed, _sync = _run_with_sources(sf, {"1": quiet, "2": {"name": "Wiki", "decision": "clean_reindex", "changed": 1}},
+                                     source_ids=(1, 2))
+    assert c.get(f"/backend/runs/{mixed}", headers=hdr(VIEWER)).get_json()["sources_summary"]["up_to_date"] is False
+
+
+def test_summary_does_not_say_up_to_date_while_a_later_source_is_still_syncing(env):
+    c, _fake, sf = env
+    rid, _sync = _run_with_sources(sf, {"1": {"name": "Jira OPS", "decision": "up_to_date"}}, source_ids=(1, 2))
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary["up_to_date"] is False and summary["title"] == "Sources synced"
+    assert summary["lines"] == ["Jira OPS: up to date"]
+    done, _sync = _run_with_sources(sf, {"1": {"name": "Jira OPS", "decision": "up_to_date"},
+                                         "2": {"name": "Wiki", "decision": "up_to_date"}}, source_ids=(1, 2))
+    assert c.get(f"/backend/runs/{done}", headers=hdr(VIEWER)).get_json()["sources_summary"]["up_to_date"] is True
+
+
+def test_summary_shows_a_visible_line_when_the_change_check_failed_or_the_source_was_in_use(env):
+    c, _fake, sf = env
+    snapshot = {"1": {"name": "Jira OPS", "decision": "check_failed"},
+                "2": {"name": "Wiki", "decision": "in_use"}}
+    rid, _sync = _run_with_sources(sf, snapshot, source_ids=(1, 2))
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary["lines"] == ["Jira OPS: change check failed, last index used",
+                                "Wiki: another run is using the source, last index used"]
+    assert summary["warnings"] == summary["lines"]      # the page shows these two without a click
+    assert summary["up_to_date"] is False
+    mixed, _sync = _run_with_sources(sf, {"1": snapshot["1"], "2": {"name": "Wiki", "decision": "clean_reindex"}},
+                                     source_ids=(1, 2))
+    kept = c.get(f"/backend/runs/{mixed}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert kept["warnings"] == ["Jira OPS: change check failed, last index used"]
+
+
+def test_summary_of_a_run_with_no_synced_source_has_no_lines(env):
+    c, _fake, sf = env
+    with sf() as s:
+        run = Run(project_id=P1, name="fresh", status=lifecycle.DRAFT, source_ids=[1])
+        s.add(run); s.commit()
+        rid = run.id
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary == {"up_to_date": False, "title": "Sources synced", "lines": [], "warnings": []}
+
+
+def test_items_route_pages_the_items_and_versions_the_run_used(env):
+    c, _fake, sf = env
+    items = [(f"K-{n:02d}", f"Item {n:02d}", f"v{n}") for n in range(5)]
+    rid, sync_id = _run_with_sources(sf, {"1": {"name": "Lib", "decision": "up_to_date"}}, items=items)
+    first = c.get(f"/backend/runs/{rid}/sources/1/items?limit=2", headers=hdr(VIEWER)).get_json()
+    assert first["listed"] is True and first["sync_id"] == sync_id and first["decision"] == "up_to_date"
+    assert (first["total"], first["limit"], first["offset"]) == (5, 2, 0)
+    assert first["items"][0] == {"key": "K-00", "name": "Item 00", "version": "v0", "url": "https://x/K-00"}
+    last = c.get(f"/backend/runs/{rid}/sources/1/items?limit=2&offset=4", headers=hdr(VIEWER)).get_json()
+    assert [i["key"] for i in last["items"]] == ["K-04"]
+    past = c.get(f"/backend/runs/{rid}/sources/1/items?limit=2&offset=5", headers=hdr(VIEWER)).get_json()
+    assert past["items"] == [] and past["total"] == 5 and past["listed"] is True
+    capped = c.get(f"/backend/runs/{rid}/sources/1/items?limit=100000&offset=-3", headers=hdr(VIEWER)).get_json()
+    assert capped["limit"] == 200 and capped["offset"] == 0 and len(capped["items"]) == 5
+
+
+def test_items_route_does_not_see_the_items_of_a_later_sync(env):
+    c, _fake, sf = env
+    rid, sync_id = _run_with_sources(sf, {"1": {"name": "Lib", "decision": "up_to_date"}}, items=[("A", "A", "1")])
+    with sf() as s:
+        later = SourceSync(project_id=P1, source_id=1, trigger="manual", started_at=utcnow(), status="finished",
+                           report={"items_recorded": True})
+        s.add(later); s.flush()
+        s.add(SourceSyncItem(project_id=P1, sync_id=later.id, item_key="B", name="B", version="2"))
+        s.commit()
+    body = c.get(f"/backend/runs/{rid}/sources/1/items", headers=hdr(VIEWER)).get_json()
+    assert body["sync_id"] == sync_id and [i["key"] for i in body["items"]] == ["A"]
+
+
+@pytest.mark.parametrize("case", ["no_entry_yet", "other_toolkit", "old_sync", "sync_of_another_source"])
+def test_items_route_says_not_listed_when_the_sync_has_no_list(env, case):
+    c, _fake, sf = env
+    snapshot = {"1": {"name": "Lib", "decision": "toolkit_index"}}
+    recorded = case not in ("other_toolkit", "old_sync")
+    rid, sync_id = _run_with_sources(sf, {} if case == "no_entry_yet" else snapshot, recorded=recorded,
+                                     items=[("A", "A", "1")] if recorded else [])
+    if case == "sync_of_another_source":
+        with sf() as s:
+            s.add(Source(project_id=P1, name="Second", type="uploaded_files", scope={}, status="ok"))
+            s.flush()
+            s.get(SourceSync, sync_id).source_id = 2
+            s.commit()
+    body = c.get(f"/backend/runs/{rid}/sources/1/items", headers=hdr(VIEWER))
+    assert body.status_code == 200
+    assert body.get_json()["listed"] is False and body.get_json()["items"] == [] and body.get_json()["total"] == 0
+
+
+def test_items_route_refuses_a_source_the_run_does_not_use_and_another_project(env):
+    c, _fake, sf = env
+    rid, _sync = _run_with_sources(sf, {"1": {"name": "Lib", "decision": "up_to_date"}}, items=[("A", "A", "1")])
+    assert c.get(f"/backend/runs/{rid}/sources/1/items", headers=hdr(VIEWER)).get_json()["total"] == 1
+    assert c.get(f"/backend/runs/{rid}/sources/7/items", headers=hdr(VIEWER)).status_code == 404
+    assert c.get(f"/backend/runs/{rid}/sources/1/items", headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.get("/backend/runs/9999/sources/1/items", headers=hdr(VIEWER)).status_code == 404

@@ -157,6 +157,18 @@ def test_config_attach_writes_a_new_config_version(env):
         assert len(s.execute(select(ConfigVersion)).scalars().all()) == 2
 
 
+def test_config_attach_keeps_a_group_with_no_contexts(env):
+    c, _, sf = env
+    config_id, _ = new_config(sf)
+    response = c.put(f"/backend/configs/{config_id}/contexts", headers=hdr(EDITOR),
+                     json={"group_contexts": [{"group": "Vendor", "context_ids": []}]})
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["groups"] == [{"group": "Vendor", "contexts": []}]
+    with sf() as s:
+        latest = s.execute(select(ConfigVersion).where(ConfigVersion.config_id == config_id, ConfigVersion.version == 2)).scalar_one()
+        assert latest.group_contexts == [{"group": "Vendor", "context_version_ids": []}]
+
+
 def test_config_attach_is_refused_when_a_competing_config_version_exists(env):
     c, _, sf = env
     created = new_context(c)

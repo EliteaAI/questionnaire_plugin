@@ -13,6 +13,7 @@ import SourcesUsed from '../components/SourcesUsed.jsx'
 import SkippedRows from '../components/SkippedRows.jsx'
 import LanguagePicker from '../components/LanguagePicker.jsx'
 import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
+import { configLabel } from '../lib/configs.js'
 import { formatDate, formatDuration, formatLanguage } from '../lib/format.js'
 import { isReadOnly, lockText, summaryText } from '../lib/review.js'
 import {
@@ -294,6 +295,7 @@ export default function RunPage({ id, me }) {
     `Language ${formatLanguage(shownLanguage)}`,
   ].join(' · ')
 
+  const configLine = configLabel(run)
   const live = LIVE_STATUSES.includes(run.status)
   const hasQuestions = run.progress?.total > 0
   // A viewer cannot store an export (the platform refuses file writes for that role). The
@@ -326,6 +328,9 @@ export default function RunPage({ id, me }) {
       <Stepper active={runStep(run)} />
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
         {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)}>{actionError}</Alert>}
+        <Typography color="text.secondary">
+          {configLine.href ? <Link href={configLine.href}>{configLine.text}</Link> : configLine.text}
+        </Typography>
         {run.relation === 'clone' && run.parent_run_id && (
           <Typography color="text.secondary">
             <Link href={`#runs/${run.parent_run_id}`}>Cloned from #{run.parent_run_id}</Link>
@@ -360,7 +365,8 @@ export default function RunPage({ id, me }) {
         {(run.status === 'paused' || run.status === 'failed') && (
           <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} onCancel={() => act('cancel')} />
         )}
-        {live && <SourcesUsed sources={run.sources} />}
+        {/* ResultsSection shows the items of an ended run with questions; with none, this card keeps them reachable. */}
+        {(live || !hasQuestions) && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} />}
         {run.status !== 'review_pending' && me.can_edit && canChangeLanguage(run) && (
           <LanguagePicker runId={id} language={shownLanguage} onChanged={mergeRun} />
         )}

@@ -22,10 +22,12 @@ from ..core.contexts.service import (
 )
 from ..core.crypto import CredentialError
 from ..core.db.base import as_utc, utcnow
-from ..core.db.models import ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
+from ..core.db.models import ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync, SourceSyncItem
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.extraction.questions import LANG_CODE_RE
+from ..core.configs.service import config_labels
+from ..core.pipeline.answering import CONFIG_SETTING_KEYS, config_answer_settings
 from ..core.pipeline.runtime import runs_bucket, settings_map
 from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
@@ -107,7 +109,8 @@ def _body(session, actor, run):
     exports = session.execute(scoped_select(RunExport, actor.project_id, RunExport.run_id == run.id)
                               .order_by(RunExport.id.desc())).scalars().all()
     body = run_to_dict(run, exports=[export_to_dict(e) for e in exports],
-                       queue_position=queue_position(session, run, utcnow()), with_skipped=True)
+                       queue_position=queue_position(session, run, utcnow()), with_skipped=True,
+                       **config_labels(session, actor.project_id, [run]).get(run.id, {}))
     add_language_changed_at(session, actor.project_id, run.id, body)
     return body
 
@@ -177,14 +180,10 @@ class Route:
                     return review_refusal(exc)
             if not after_review and not run.files:
                 return _error(400, "add at least one file first")
-            if not run.source_ids:
-                return _error(400, "pick at least one source")
-            sources = session.execute(scoped_select(Source, actor.project_id, Source.id.in_(run.source_ids),
-                                                    Source.is_deleted.is_(False))).scalars().all()
-            if len(sources) != len(run.source_ids):
-                return _error(400, "one of the sources no longer exists")
+            config_version = None
             if not after_review:
                 # The first start pins the config version; a later config edit does not move the run.
+                # The pin comes first because the sources of the version decide the source checks below.
                 if run.config_id is not None:
                     config = get_live_config(session, actor.project_id, run.config_id)
                     if config is None:
@@ -193,10 +192,21 @@ class Route:
                         # A clone keeps the version of its original; version 0 has no row and stays empty.
                         pinned = latest_config_version(session, actor.project_id, config)
                         run.config_version_id = pinned.id if pinned else None
+                        if pinned is not None and pinned.sources:
+                            run.source_ids = [int(source_id) for source_id in pinned.sources]
                 if run.config_version_id is not None:
                     config_version = scoped_get(session, ConfigVersion, actor.project_id, run.config_version_id)
                     if config_deleted_contexts(session, actor.project_id, config_version):
                         return _error(409, "a context of the config was deleted; fix the config first")
+            if not run.source_ids:
+                return _error(400, "pick at least one source")
+            sources = session.execute(scoped_select(Source, actor.project_id, Source.id.in_(run.source_ids),
+                                                    Source.is_deleted.is_(False))).scalars().all()
+            if len(sources) != len(run.source_ids):
+                return _error(400, "one of the sources no longer exists")
+            if config_version is not None:
+                # A value the version holds wins; a clone keeps the value its original froze for a key the version lacks.
+                run.settings_snapshot = {**(run.settings_snapshot or {}), **config_answer_settings(config_version.answer_settings)}
             _capture_credential(self, actor, run)
             if after_review:
                 # Both fields: the stage runner resumes at the stage named in run.stage, not at the status alone.
@@ -216,8 +226,8 @@ class Route:
 
     @web.route("/backend/runs/<int:run_id>/clone", methods=["POST"])
     def api_run_clone(self, run_id):
-        """A new draft run with the files, sources, extra context, config version and model settings of a settled
-        run: ``{"review_questions"?: bool}``, no body allowed. The original is only read. The new run points to the
+        """A new draft run with the files, sources, extra context, config version, model settings and answer settings
+        of a settled run: ``{"review_questions"?: bool}``, no body allowed. The original is only read. The new run points to the
         stored input objects of the original, so no platform call runs here."""
         actor = current_actor()
         payload = _json_body() if flask.request.content_length else {}
@@ -241,7 +251,10 @@ class Route:
                 files=[dict(item) for item in original.files or []], source_ids=list(original.source_ids or []),
                 extra_context=original.extra_context, config_id=original.config_id,
                 config_version_id=original.config_version_id,
-                settings_snapshot={key: recorded[key] for key in lifecycle.CLONED_SETTING_KEYS if key in recorded},
+                # The two answer settings too: a version that holds none was answered with the live values of that
+                # time, and a later admin change must not move the clone.
+                settings_snapshot={key: recorded[key] for key in (*lifecycle.CLONED_SETTING_KEYS, *CONFIG_SETTING_KEYS)
+                                   if key in recorded},
                 progress={REVIEW_FLAG: True} if payload.get("review_questions") else {})
             session.add(clone)
             session.flush()
@@ -366,6 +379,34 @@ class Route:
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)
             return dict(run.context_snapshot or {})
+
+    @web.route("/backend/runs/<int:run_id>/sources/<int:source_id>/items", methods=["GET"])
+    def api_run_source_items(self, run_id, source_id):
+        """The items and versions one source had in the sync the run used, one page at a time.
+
+        ``listed`` is false when no list exists for that sync: the source is not synced into the run yet, it is an
+        Other toolkit source (no catalog), or its sync is older than the item lists. The page is then empty.
+        """
+        actor = current_actor()
+        limit, offset = clamp_page(flask.request.args.get("limit"), flask.request.args.get("offset"))
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if source_id not in {int(s) for s in run.source_ids or []}:
+                return _error(404, "the run does not use this source")
+            entry = (run.sources_snapshot or {}).get(str(source_id)) or {}
+            sync_id = entry.get("sync_id")
+            body = {"sync_id": sync_id, "decision": entry.get("decision"), "listed": False, "total": 0,
+                    "limit": limit, "offset": offset, "items": []}
+            sync = scoped_get(session, SourceSync, actor.project_id, sync_id) if isinstance(sync_id, int) else None
+            if sync is None or sync.source_id != source_id or not (sync.report or {}).get("items_recorded"):
+                return body
+            stmt = scoped_select(SourceSyncItem, actor.project_id, SourceSyncItem.sync_id == sync.id)
+            total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+            rows = session.execute(stmt.order_by(SourceSyncItem.name, SourceSyncItem.id).limit(limit).offset(offset)
+                                   ).scalars().all()
+            body.update(listed=True, total=int(total),
+                        items=[{"key": r.item_key, "name": r.name, "version": r.version, "url": r.url} for r in rows])
+        return body
 
     @web.route("/backend/runs/<int:run_id>/language", methods=["POST"])
     def api_run_language(self, run_id):

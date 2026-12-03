@@ -82,6 +82,21 @@ class SourceSync(ProjectScoped, Base):
     claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class SourceSyncItem(ProjectScoped, Base):
+    """One item of a source as one sync saw it: the list of items and versions a run used.
+
+    Copied from the live catalog rows when the sync finishes, so a later sync never changes it."""
+
+    __tablename__ = "source_sync_item"
+
+    id: Mapped[int] = _pk()
+    sync_id: Mapped[int] = mapped_column(ForeignKey("source_sync.id", ondelete="CASCADE"), nullable=False, index=True)
+    item_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    name: Mapped[str] = mapped_column(String(1024), nullable=False)
+    version: Mapped[str | None] = mapped_column(String(255))
+    url: Mapped[str | None] = mapped_column(Text)
+
+
 class CatalogItem(ProjectScoped, Base):
     __tablename__ = "catalog_item"
     __table_args__ = (UniqueConstraint("source_id", "item_key", name="uq_catalog_item_source_key"),)

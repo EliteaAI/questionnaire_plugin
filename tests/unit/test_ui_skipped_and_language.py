@@ -85,6 +85,15 @@ def test_run_page_renders_the_skipped_rows_card_from_the_extraction_progress():
             "total={run.progress?.extraction?.skipped_total} />") in source
 
 
+def test_ended_run_with_no_questions_still_shows_the_sources_card():
+    page = ui_source("pages/RunPage.jsx")
+    assert "{(live || !hasQuestions) && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} />}" in page
+    assert page.count("<SourcesUsed") == 1
+    assert "{hasQuestions && <ResultsSection run={run} />}" in page
+    results = ui_source("components/ResultsSection.jsx")
+    assert "{!live && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} inline />}" in results
+
+
 def test_skipped_rows_card_lists_place_text_and_reason_and_hides_when_empty():
     source = ui_source("components/SkippedRows.jsx")
     assert "if (count === 0) return null" in source
