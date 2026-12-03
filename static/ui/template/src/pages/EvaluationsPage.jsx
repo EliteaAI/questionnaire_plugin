@@ -209,7 +209,7 @@ function StartCard({ goldSets, runs, onFinished }) {
       }
       const appeared = evaluationAppeared(items, Number(goldId), Number(runId), known)
       if (appeared) { setWaiting(false); onFinished(newestId(items, Number(goldId), Number(runId))); return }
-      if (keepWaiting(false, Date.now() - startedAt)) { wait(known, startedAt); return }
+      if (keepWaiting(Date.now() - startedAt)) { wait(known, startedAt); return }
       setWaiting(false)
       setError('The evaluation is taking longer than ten minutes. Look at the list later: it appears there when it ends.')
     }, POLL_MS)

@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from plugins.questionnaire_plugin.core.evaluation.gold import DEFAULT_MAPPING
+
 DRIVER = Path(__file__).with_name("ui_logic_driver.mjs")
 HELPERS = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src" / "lib" / "evaluations.js"
 RANGE = "The header row is a whole number from 1 to 50."
@@ -44,6 +46,10 @@ def test_the_mapping_carries_upper_case_letters_and_trimmed_unique_cell_texts(ev
         "sheets": "all", "header_row": 1, "separator": ";;", "not_found_values": ["Not Found", "not found"], "gap_values": ["n/a"],
         "number": "D", "question": "E", "answer": "G", "documents": "H", "locations": "I",
     }
+
+
+def test_the_empty_form_maps_like_the_server_default_mapping(evaluations):
+    assert evaluations["mappingDefault"] == DEFAULT_MAPPING
 
 
 def test_a_picked_sheet_list_and_a_blank_optional_column_reach_the_mapping(evaluations):
@@ -123,7 +129,6 @@ def test_only_two_different_evaluations_of_one_gold_set_can_be_compared(evaluati
     ok, other_set, same, none_a, none_b = evaluations["compareProblems"]
     assert ok is None and other_set.startswith("Pick two evaluations of the same gold set")
     assert same == "Pick two different evaluations." and none_a == none_b == "Pick two evaluations."
-    assert evaluations["canCompare"] == [True, False, False, False]
 
 
 def test_compare_rows_show_each_change_and_its_direction(evaluations):
@@ -136,11 +141,13 @@ def test_compare_rows_show_each_change_and_its_direction(evaluations):
     assert evaluations["compareRowsNone"] == [[], []]
 
 
-def test_changed_questions_show_the_grade_or_a_readable_outcome(evaluations):
+def test_changed_questions_show_the_outcome_and_the_grade_when_there_is_one(evaluations):
     questions = evaluations["questions"]
-    assert [row["id"] for row in questions["rows"]] == ["Legal/1.1", "/2", "X/3"]
-    assert (questions["rows"][0]["a"], questions["rows"][0]["b"]) == ("Wrong", "Correct")
+    assert [row["id"] for row in questions["rows"]] == ["Legal/1.1", "/2", "X/3", "Y/4"]
+    assert (questions["rows"][0]["a"], questions["rows"][0]["b"]) == ("Wrong (Wrong)", "Fine (Correct)")
     assert (questions["rows"][1]["a"], questions["rows"][1]["b"]) == ("Fine", "Not found, gold has an answer")
+    # the same grade on both sides still reads as two different outcomes
+    assert (questions["rows"][3]["a"], questions["rows"][3]["b"]) == ("Fine (Correct)", "Reference missed (Correct)")
     # an outcome the page does not know shows as it came, and a missing one as n/a
     assert (questions["rows"][2]["a"], questions["rows"][2]["b"]) == ("strange", "n/a")
     assert questions["summary"] == "Better 2, worse 1, same 5; only in the first 0, only in the second 3"
@@ -152,8 +159,8 @@ def test_the_wait_ends_on_a_new_id_of_the_same_gold_set_and_run_or_after_ten_min
     assert wait["newest"] == [7, 0, 0]
     # a higher id appears; the same id, another gold set or another run does not count; an empty list before Start is id 0
     assert wait["appeared"] == [True, False, False, False, True]
-    # keep waiting until it appeared or the limit is reached (one millisecond before, at the limit, appeared)
-    assert wait["keepWaiting"] == [True, True, False, False]
+    # keep waiting until the limit is reached (the start, one millisecond before the limit, at the limit)
+    assert wait["keepWaiting"] == [True, True, False]
     assert wait["limits"] == [5000, 600000]
 
 

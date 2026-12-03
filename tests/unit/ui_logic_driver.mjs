@@ -168,7 +168,7 @@ function configsAnswers() {
 }
 
 const goldForm = {
-  ...evaluations.emptyMappingForm(), name: ' Brind ', number: 'd', question: 'E', answer: 'g', documents: 'H', locations: 'I',
+  ...evaluations.emptyMappingForm(), sheetMode: 'all', name: ' Brind ', number: 'd', question: 'E', answer: 'g', documents: 'H', locations: 'I',
   notFoundText: ' Not Found \n\nnot found\n', gapText: 'n/a',
 }
 
@@ -183,11 +183,12 @@ const listItem = (id, goldSetId, runId) => ({ id, gold_set_id: goldSetId, run_id
 function evaluationsAnswers() {
   return {
     mapping: evaluations.mappingFromForm(goldForm),
+    mappingDefault: evaluations.mappingFromForm(evaluations.emptyMappingForm()),
     mappingPicked: evaluations.mappingFromForm({ ...goldForm, sheetMode: 'pick', pickedSheets: ['Legal', 'Tech'], headerRow: '3', documents: '', group: 'b' }),
     mappingNoText: evaluations.mappingFromForm({ ...goldForm, notFoundText: '', gapText: '' }),
     problems: {
       clean: evaluations.mappingProblems(goldForm),
-      empty: evaluations.mappingProblems(evaluations.emptyMappingForm()),
+      empty: evaluations.mappingProblems({ ...evaluations.emptyMappingForm(), number: '', question: '', answer: '' }),
       noName: evaluations.mappingProblems({ ...goldForm, name: '   ' }),
       longName: [evaluations.mappingProblems({ ...goldForm, name: 'n'.repeat(255) }), evaluations.mappingProblems({ ...goldForm, name: 'n'.repeat(256) })],
       headerRows: ['0', '1', '50', '51', '', '2.5', 'x', '-1'].map(headerRow => evaluations.mappingProblems({ ...goldForm, headerRow })),
@@ -224,10 +225,6 @@ function evaluationsAnswers() {
       evaluations.compareProblem(listItem(1, 5, 9), listItem(1, 5, 9)), evaluations.compareProblem(null, listItem(1, 5, 9)),
       evaluations.compareProblem(listItem(1, 5, 9), undefined),
     ],
-    canCompare: [
-      evaluations.canCompare(listItem(1, 5, 9), listItem(2, 5, 9)), evaluations.canCompare(listItem(1, 5, 9), listItem(2, 6, 9)),
-      evaluations.canCompare(listItem(1, 5, 9), listItem(1, 5, 9)), evaluations.canCompare(null, null),
-    ],
     compareRows: evaluations.compareRows({ metrics: [
       { key: 'coverage', label: 'Coverage', kind: 'rate', a: 0.5, b: 0.75, change: 0.25 },
       { key: 'flag_rate', label: 'Flag rate', kind: 'rate', a: 0.2, b: 0.1, change: -0.1 },
@@ -241,6 +238,7 @@ function evaluationsAnswers() {
         { group: 'Legal', client_number: '1.1', a: 'wrong', b: 'ok', a_grade: 'Wrong', b_grade: 'Correct', change: 'better' },
         { group: '', client_number: '2', a: 'ok', b: 'false_not_found', a_grade: null, b_grade: null, change: 'worse' },
         { group: 'X', client_number: '3', a: 'strange', b: null, change: 'worse' },
+        { group: 'Y', client_number: '4', a: 'ok', b: 'reference_miss', a_grade: 'Correct', b_grade: 'Correct', change: 'worse' },
       ],
     } }),
     questionsNone: [evaluations.questionRows(null), evaluations.questionRows({ questions: { better: 0, worse: 0, same: 0, only_a: 0, only_b: 0, rows: [] } })],
@@ -252,8 +250,7 @@ function evaluationsAnswers() {
         evaluations.evaluationAppeared([listItem(12, 6, 9), listItem(13, 5, 10)], 5, 9, 7), evaluations.evaluationAppeared([], 5, 9, 0),
         evaluations.evaluationAppeared([listItem(1, 5, 9)], 5, 9, 0),
       ],
-      keepWaiting: [[false, 0], [false, evaluations.POLL_LIMIT_MS - 1], [false, evaluations.POLL_LIMIT_MS], [true, 0]]
-        .map(([appeared, ms]) => evaluations.keepWaiting(appeared, ms)),
+      keepWaiting: [0, evaluations.POLL_LIMIT_MS - 1, evaluations.POLL_LIMIT_MS].map(ms => evaluations.keepWaiting(ms)),
       limits: [evaluations.POLL_MS, evaluations.POLL_LIMIT_MS],
     },
     sampleSize: ['0', 0, 50, '200', 201, -1, '', null, '2.5', 'x'].map(value => evaluations.sampleSizeProblem(value)),

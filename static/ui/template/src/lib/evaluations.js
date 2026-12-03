@@ -31,10 +31,11 @@ export const isColumn = value => COLUMN.test(String(value ?? '').trim()) && colu
 
 // ---------------------------------------------------------------- the mapping form
 
+// The values repeat DEFAULT_MAPPING of core/evaluation/gold.py (the layout of the first reviewed gold file); the two must match.
 export const emptyMappingForm = () => ({
-  name: '', description: '', sheetMode: 'all', pickedSheets: [], headerRow: '1',
-  number: '', question: '', answer: '', documents: '', locations: '', group: '',
-  separator: ';;', notFoundText: '', gapText: '',
+  name: '', description: '', sheetMode: 'all_but_first', pickedSheets: [], headerRow: '1',
+  number: 'D', question: 'E', answer: 'G', documents: 'H', locations: 'I', group: '',
+  separator: ';;', notFoundText: 'not found', gapText: 'no_info_found',
 })
 
 const lines = text => [...new Set(String(text ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean))]
@@ -152,11 +153,6 @@ export const gapCounts = scores => ({
 
 export const SAME_GOLD_SET_MESSAGE = 'Pick two evaluations of the same gold set. Their questions differ, so a side-by-side view would mislead.'
 
-// Two list items may be compared when both exist and share one gold set.
-export function canCompare(a, b) {
-  return Boolean(a && b && a.id !== b.id && a.gold_set_id === b.gold_set_id)
-}
-
 // The reason a pair cannot be compared, or null.
 export function compareProblem(a, b) {
   if (!a || !b) return 'Pick two evaluations.'
@@ -180,13 +176,16 @@ const OUTCOMES = {
 }
 export const outcomeLabel = outcome => OUTCOMES[outcome] ?? (outcome || 'n/a')
 
+// One side of a changed question: the outcome decides the change, so it is always shown; the grade follows when one exists.
+const sideLabel = (outcome, grade) => (grade ? `${outcomeLabel(outcome)} (${grade})` : outcomeLabel(outcome))
+
 // The questions that changed between two evaluations, with the line that counts the rest.
 export function questionRows(answer) {
   const questions = answer?.questions || {}
   return {
     rows: (questions.rows || []).map(row => ({
       id: `${row.group}/${row.client_number}`, group: row.group, number: row.client_number, change: row.change,
-      a: row.a_grade || outcomeLabel(row.a), b: row.b_grade || outcomeLabel(row.b),
+      a: sideLabel(row.a, row.a_grade), b: sideLabel(row.b, row.b_grade),
     })),
     summary: `Better ${questions.better ?? 0}, worse ${questions.worse ?? 0}, same ${questions.same ?? 0}`
       + `${questions.only_a || questions.only_b ? `; only in the first ${questions.only_a ?? 0}, only in the second ${questions.only_b ?? 0}` : ''}`,
@@ -203,8 +202,8 @@ export const newestId = (items, goldSetId, runId) => Math.max(0, ...(items || []
 // set and run with an id above the one seen before Start.
 export const evaluationAppeared = (items, goldSetId, runId, knownId) => newestId(items, goldSetId, runId) > knownId
 
-// True while the page should keep asking: not yet appeared and under the time limit.
-export const keepWaiting = (appeared, waitedMs) => !appeared && waitedMs < POLL_LIMIT_MS
+// True while the page should keep asking: under the time limit. The caller checks first that the evaluation has not appeared.
+export const keepWaiting = waitedMs => waitedMs < POLL_LIMIT_MS
 
 export const sampleSizeProblem = value => {
   const number = Number(value)
