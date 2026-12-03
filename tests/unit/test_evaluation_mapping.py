@@ -4,11 +4,15 @@ import io
 
 import openpyxl
 import pytest
-
 from plugins.questionnaire_plugin.core.db.models import GoldQuestion
 from plugins.questionnaire_plugin.core.evaluation import gold as gold_module
 from plugins.questionnaire_plugin.core.evaluation.gold import (
-    DEFAULT_MAPPING, GoldError, load_gold_set, parse_gold_workbook, parse_references, preview_workbook,
+    DEFAULT_MAPPING,
+    GoldError,
+    load_gold_set,
+    parse_gold_workbook,
+    parse_references,
+    preview_workbook,
     validate_mapping,
 )
 

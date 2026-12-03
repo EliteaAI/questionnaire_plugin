@@ -6,8 +6,13 @@ import json
 
 import openpyxl
 import pytest
-
-from plugins.questionnaire_plugin.core.db.models import Evaluation, GoldSet, Run, RunAnswer, RunQuestion
+from plugins.questionnaire_plugin.core.db.models import (
+    Evaluation,
+    GoldSet,
+    Run,
+    RunAnswer,
+    RunQuestion,
+)
 from plugins.questionnaire_plugin.core.evaluation import cli
 from plugins.questionnaire_plugin.core.platform.errors import PlatformError
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
@@ -21,7 +26,7 @@ SECRET = "proxy-secret-proxy-secret"
 ADMIN, OTHER_ADMIN, EDITOR = 10, 14, 11
 P1, P2 = 1, 2
 BUCKET = "questionnaire-1-runs"
-NOW = dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc)
+NOW = dt.datetime(2026, 11, 9, tzinfo=dt.UTC)
 # a row of the default layout: number in D, question in E, answer in G, documents in H, locations in I
 DEFAULT_ROWS = [
     [None, None, None, "K1", "Is the handbook reviewed?", "Completed", "Yes, annually.", "Doc_A.pdf", "page 4"],

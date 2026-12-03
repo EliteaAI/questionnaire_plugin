@@ -38,7 +38,7 @@ ANSWERED = ("answered", "suggested")
 PAGE_TOLERANCE = 1
 GRADES = {2: "Correct", 1: "Partly correct", 0: "Wrong"}
 
-_SECTION_WORD = re.compile(r"^sections?\s+", re.I)
+_SECTION_WORD = re.compile(r"^sections?\s+", re.IGNORECASE)
 
 
 def _basename(name: Any) -> str:
@@ -463,8 +463,8 @@ def _report_sections(scores: dict[str, Any], previous: dict[str, Any] | None) ->
         lines += ["## Comparison with the previous evaluation", "", "| Metric | Previous | This | Change |", "|---|---|---|---|",
                   *[f"| {r['label']} | {_cell(r['a'], r['kind'])} | {_cell(r['b'], r['kind'])} | {_signed(r)} |"
                     for r in rows["metrics"]],
-                  "", f"Questions better {rows['questions']['better']}, worse {rows['questions']['worse']}, "
-                  f"same {rows['questions']['same']}.", *[f"Note: {n}" for n in rows["notes"]], ""]
+                  "", (f"Questions better {rows['questions']['better']}, worse {rows['questions']['worse']}, "
+                       f"same {rows['questions']['same']}."), *[f"Note: {n}" for n in rows["notes"]], ""]
     return lines
 
 

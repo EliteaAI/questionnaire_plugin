@@ -6,12 +6,26 @@ import re
 from types import SimpleNamespace
 
 import pytest
-
-from plugins.questionnaire_plugin.core.db.models import Evaluation, GoldQuestion, GoldSet, Run, RunAnswer, RunQuestion
+from plugins.questionnaire_plugin.core.db.models import (
+    Evaluation,
+    GoldQuestion,
+    GoldSet,
+    Run,
+    RunAnswer,
+    RunQuestion,
+)
 from plugins.questionnaire_plugin.core.defaults import default_for
 from plugins.questionnaire_plugin.core.evaluation import scorer
-from plugins.questionnaire_plugin.core.evaluation.compare import CompareError, compare_evaluations
-from plugins.questionnaire_plugin.core.evaluation.scorer import evaluate, evaluate_run, render_report, score_references
+from plugins.questionnaire_plugin.core.evaluation.compare import (
+    CompareError,
+    compare_evaluations,
+)
+from plugins.questionnaire_plugin.core.evaluation.scorer import (
+    evaluate,
+    evaluate_run,
+    render_report,
+    score_references,
+)
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient
 
 P1 = 1
@@ -309,7 +323,7 @@ def _finished_run(session, number="K1"):
     session.add(question)
     session.flush()
     session.add(RunAnswer(project_id=P1, run_id=run.id, run_question_id=question.id, status="answered", answer_en="Yes.",
-                          is_final=True, created_at=dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc)))
+                          is_final=True, created_at=dt.datetime(2026, 11, 9, tzinfo=dt.UTC)))
     session.flush()
     return run
 

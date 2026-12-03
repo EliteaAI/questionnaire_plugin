@@ -21,7 +21,13 @@ from ..db.base import make_engine, make_session_factory
 from ..db.models import Evaluation, GoldSet, Run
 from ..db.scoped import scoped_get
 from .gold import GoldError, compare_gold_files, load_gold_set, parse_gold_workbook
-from .scorer import DEFAULT_SAMPLE_SIZE, MAX_SAMPLE_SIZE, evaluate_run, render_report, run_configuration
+from .scorer import (
+    DEFAULT_SAMPLE_SIZE,
+    MAX_SAMPLE_SIZE,
+    evaluate_run,
+    render_report,
+    run_configuration,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
