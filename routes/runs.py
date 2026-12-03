@@ -39,7 +39,8 @@ from .sources import _platform, _platform_error
 
 MAX_RUN_FILE_BYTES = 50 * 1024 * 1024
 MAX_RUN_FILES = 10
-RUN_FILE_EXTENSIONS = (".xlsx", ".docx")
+# the route checks the name only; the worker checks the bytes of a PDF or screenshot before it reads them
+RUN_FILE_EXTENSIONS = (".xlsx", ".docx", ".pdf", ".png", ".jpg", ".jpeg")
 # no detected language yet, or the detection may still overwrite the user's choice
 LANGUAGE_LOCKED_STATUSES = frozenset({lifecycle.DRAFT, lifecycle.QUEUED, lifecycle.SYNCING, lifecycle.EXTRACTING})
 ANSWER_STATUSES = frozenset({"answered", "suggested", "not_found", "error"})
@@ -126,7 +127,7 @@ class Route:
             name = item.get("name") if isinstance(item, dict) else None
             if (not isinstance(name, str) or not name.strip() or not name.lower().endswith(RUN_FILE_EXTENSIONS)
                     or "/" in name or "\\" in name or ".." in name or len(name) > 255):
-                return _error(400, f"{name!r}: only plain .xlsx and .docx file names are accepted")
+                return _error(400, f"{name!r}: only plain .xlsx, .docx, .pdf, .png, .jpg and .jpeg file names are accepted")
             names.append(name.strip())
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)

@@ -1,6 +1,12 @@
 import { Box, Paper, Typography } from '@mui/material'
 
-const REASONS = { heading: 'Heading', not_a_question: 'Not a question' }
+const REASONS = {
+  heading: 'Heading',
+  not_a_question: 'Not a question',
+  page_failed: 'Page could not be read',
+  page_image_not_supported: 'Page image format not supported',
+  image_too_large: 'Image larger than 5 MB',
+}
 
 const place = location => {
   const { file, sheet, row } = location || {}

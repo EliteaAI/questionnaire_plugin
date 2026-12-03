@@ -121,6 +121,21 @@ def extraction_messages(prompt: str, rendered: str, file_name: str, sheet: str,
         )
         user = f"File: {file_name}\nPart: {sheet}\n\n{rendered}"
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if kind == "page":
+        system = (
+            prompt.strip() + "\n\n"
+            "Input format: each line is one line of text of a PDF page or a screenshot as `[Page N!line] col=value | "
+            "col=value`. Column A holds the number the line starts with, when there is one; column B holds the text. "
+            "Output format: a JSON object {\"questions\": [...]} where every item has exactly these keys: row (the "
+            "integer line number), client_number (column A unchanged when the line has one, else null), text (the "
+            "question or requirement text, verbatim), "
+            "group (the section heading above it, or the page name), file_context (the heading or requirement "
+            "paragraph that frames the question, shortened to at most 300 characters, or null), is_question (false "
+            "for headings, instructions, page headers and footers or filler), confidence (0 to 1). Return lines that "
+            "are not questions only if you are unsure; leave out obvious headers."
+        )
+        user = f"File: {file_name}\nPage: {sheet}\n\n{rendered}"
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
     system = (
         prompt.strip() + "\n\n"
         "Input format: each line is one spreadsheet row as `[Sheet!row] col=value | col=value`, preceded by the "
@@ -168,6 +183,7 @@ def extract_sheet(
     out: list[ExtractedQuestion] = []
     blocks_by_row = {b.row: b for b in sheet.blocks}
     document = sheet.kind == "document"
+    page = getattr(sheet, "page", 0) if sheet.kind == "page" else 0
     for row in sorted(merged):
         record = merged[row]
         if not record.is_question or not record.text.strip():
@@ -176,16 +192,20 @@ def extract_sheet(
         block = blocks_by_row.get(row)
         group = (record.group or sheet.sheet).strip() or sheet.sheet
         number = (record.client_number or "").strip()[:64] or None
-        if document and block is not None:
-            group = (block.heading or sheet.sheet)[:MAX_GROUP_CHARS]
+        if (document or page) and block is not None:
+            # a page group is the section heading carried over from the pages before, never the page itself
+            group = (block.heading or (file_name if page else sheet.sheet))[:MAX_GROUP_CHARS]
             number = _word_number(block, sheet) or number
+        location = {"file": file_name, "sheet": sheet.sheet, "row": row}
+        if page:
+            location["page"] = page
         out.append(ExtractedQuestion(
             client_number=number,
             number_generated=False,
             text=record.text.strip()[:MAX_QUESTION_CHARS],
             group=group,
             file_context=(record.file_context or (block.heading if block else "") or "").strip()[:1000] or None,
-            location={"file": file_name, "sheet": sheet.sheet, "row": row},
+            location=location,
             confidence=float(record.confidence),
         ))
     asked = {q.location["row"] for q in out}
@@ -226,7 +246,7 @@ def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats)
         except LlmJsonError:
             if len(window) >= 2 * MIN_SPLIT_ROWS:
                 half = len(window) // 2
-                with _STATS_LOCK:
+                with STATS_LOCK:
                     stats.window_splits += 1
                 return [*_extract_window(llm, prompt, file_name, sheet, window[:half],
                                          {b.row: b for b in window[:half]}, model, stats),
@@ -237,7 +257,7 @@ def _extract_window(llm, prompt, file_name, sheet, window, by_row, model, stats)
             if not (exc.retryable or isinstance(exc, PlatformTimeout)) or failures >= WINDOW_RETRIES:
                 raise
             failures += 1
-            with _STATS_LOCK:
+            with STATS_LOCK:
                 stats.window_retries += 1
             _sleep(_RETRY_BACKOFF_SECONDS * failures)
 
@@ -247,11 +267,11 @@ def _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, s
     attempt = 0
     while True:
         payload, result = llm.complete_json(messages, model=model, max_tokens=MAX_EXTRACTION_OUTPUT_TOKENS)
-        _count(stats, result)
+        count_result(stats, result)
         try:
             return parse_extraction(payload, by_row)
         except ValidationError as exc:
-            with _STATS_LOCK:
+            with STATS_LOCK:
                 stats.schema_failures += 1
             if attempt >= _SCHEMA_RETRIES:
                 raise LlmJsonError(f"extraction answer failed validation: {str(exc)[:300]}") from exc
@@ -261,11 +281,12 @@ def _extract_window_once(llm, prompt, file_name, sheet, window, by_row, model, s
                          + "\nReturn the corrected JSON object only."}]
 
 
-_STATS_LOCK = threading.Lock()
+STATS_LOCK = threading.Lock()
 
 
-def _count(stats: ExtractionStats, result: LlmResult) -> None:
-    with _STATS_LOCK:
+def count_result(stats: ExtractionStats, result: LlmResult) -> None:
+    """Add one model call to the counters; windows run in threads, so the lock is shared with the vision calls."""
+    with STATS_LOCK:
         stats.model_calls += 1
         stats.tokens_in += result.tokens_in
         stats.tokens_out += result.tokens_out
@@ -341,9 +362,12 @@ def _unique_id_column(rows, candidates: set[str]) -> str | None:
     return best
 
 
-def assign_numbers(questions: list[ExtractedQuestion]) -> None:
-    """Generate ``gen-N`` numbers where the file has none and flag them (PLAN.md §5.2)."""
-    counter = 0
+def assign_numbers(questions: list[ExtractedQuestion], start: int = 0) -> None:
+    """Generate ``gen-N`` numbers where the file has none and flag them (PLAN.md §5.2).
+
+    ``start`` is how many generated numbers the file already has saved: a PDF is saved in page groups, and the
+    numbers of the next group go on from there instead of repeating ``gen-1``."""
+    counter = start
     for question in questions:
         if not question.client_number:
             counter += 1
@@ -351,17 +375,25 @@ def assign_numbers(questions: list[ExtractedQuestion]) -> None:
             question.number_generated = True
 
 
-def mark_exact_duplicates(questions: list[ExtractedQuestion]) -> int:
-    """Exact duplicates by normalised text (the embedding pass is M3). Returns the count."""
-    seen: dict[str, ExtractedQuestion] = {}
+def duplicate_key(text: str) -> str:
+    """The key two questions share when their text is the same after case and punctuation are ignored."""
+    return hashlib.sha256(normalise_text(text).encode("utf-8")).hexdigest()
+
+
+def mark_exact_duplicates(questions: list[ExtractedQuestion], seen: dict[str, dict[str, Any]] | None = None) -> int:
+    """Exact duplicates by normalised text (the embedding pass is M3). Returns the count.
+
+    ``seen`` maps ``duplicate_key`` to the location of the first question with that text among questions already
+    saved (an earlier page group of the same file); a question of ``questions`` that matches it points there."""
+    first_seen: dict[str, dict[str, Any]] = dict(seen or {})
     count = 0
     for question in questions:
-        key = hashlib.sha256(normalise_text(question.text).encode("utf-8")).hexdigest()
-        first = seen.get(key)
+        key = duplicate_key(question.text)
+        first = first_seen.get(key)
         if first is None:
-            seen[key] = question
+            first_seen[key] = question.location
         else:
-            question.duplicate_of_location = first.location
+            question.duplicate_of_location = first
             count += 1
     return count
 
@@ -383,7 +415,7 @@ def detect_language(llm, texts: Iterable[str], *, model: str | None = None,
     ]
     payload, result = llm.complete_json(messages, model=model, max_tokens=200)
     if stats is not None:
-        _count(stats, result)
+        count_result(stats, result)
     code = str((payload or {}).get("language", "")).lower().strip() if isinstance(payload, dict) else ""
     votes = (payload or {}).get("votes") if isinstance(payload, dict) else None
     if stats is not None and isinstance(votes, dict):

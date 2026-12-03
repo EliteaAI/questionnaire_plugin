@@ -13,6 +13,7 @@ leading prose and trailing text are tolerated); callers validate with pydantic.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -33,6 +34,31 @@ from .errors import (
 LLM_PATH = "/llm/v1"
 DEFAULT_MAX_OUTPUT_TOKENS = 4000
 MAX_PROMPT_CHARS = 400_000
+MAX_IMAGE_BYTES = 5 * 1024 * 1024      # decoded bytes of one image part; read at call time so a test can lower it
+
+
+def image_part(data: bytes, mime: str) -> dict[str, Any]:
+    """One chat content part that carries an image as a data URL (the OpenAI chat shape).
+
+    Raises a non-retryable ``image_too_large`` before any request when the image passes ``MAX_IMAGE_BYTES``."""
+    if len(data) > MAX_IMAGE_BYTES:
+        raise PlatformError(f"image is {len(data)} bytes, the limit is {MAX_IMAGE_BYTES}", kind="image_too_large")
+    encoded = base64.b64encode(data).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+
+
+def prompt_chars(messages: Sequence[Mapping[str, Any]]) -> int:
+    """Characters of the text a prompt carries. Content may be a string or a list of parts; only text
+    parts count, because the base64 text of an image part would trip the guard for a small image."""
+    total = 0
+    for message in messages:
+        content = message.get("content", "")
+        if isinstance(content, list):
+            total += sum(len(str(part.get("text", ""))) for part in content
+                         if isinstance(part, Mapping) and part.get("type") == "text")
+        else:
+            total += len(str(content))
+    return total
 
 
 @dataclass(frozen=True)
@@ -118,19 +144,20 @@ class LlmClient:
 
     def complete(
         self,
-        messages: Sequence[Mapping[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         *,
         model: str | None = None,
         max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         temperature: float | None = 0.0,
     ) -> LlmResult:
-        """One chat completion; raises typed platform errors."""
+        """One chat completion; raises typed platform errors. A message content is a string or a list of
+        text and image parts (``image_part``)."""
         import openai
 
         model_name = model or self.default_model
         if not model_name:
             raise ValueError("no model configured for this call")
-        total = sum(len(str(m.get("content", ""))) for m in messages)
+        total = prompt_chars(messages)
         if total > MAX_PROMPT_CHARS:
             raise PlatformError(f"prompt is {total} characters, the limit is {MAX_PROMPT_CHARS}", kind="prompt_too_large")
         kwargs: dict[str, Any] = {"model": model_name, "messages": list(messages), "max_tokens": max_tokens}
@@ -169,7 +196,7 @@ class LlmClient:
 
     def complete_json(
         self,
-        messages: Sequence[Mapping[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         *,
         model: str | None = None,
         max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,

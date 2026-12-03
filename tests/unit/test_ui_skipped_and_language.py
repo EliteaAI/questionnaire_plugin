@@ -25,12 +25,18 @@ def export_language_codes():
     return re.findall(r'"([a-z]{2,3})":', block.group(1))
 
 
-def test_drop_zone_accepts_word_and_excel_files_and_shows_both_chips():
+def test_drop_zone_accepts_every_file_type_of_the_route_and_shows_a_chip_for_each():
     source = ui_source("pages/NewRunPage.jsx")
-    assert "const ACCEPTED_TYPES = ['.xlsx', '.docx']" in source
-    assert 'accept=".xlsx,.docx"' in source
+    declared = re.search(r"const ACCEPTED_TYPES = \[(.*?)\]", source)
+    assert declared
+    types = re.findall(r"'(\.\w+)'", declared.group(1))
+    routes = (PLUGIN / "routes" / "runs.py").read_text(encoding="utf-8")
+    route_types = re.search(r"RUN_FILE_EXTENSIONS = \((.*?)\)", routes).group(1)
+    assert types == re.findall(r'"(\.\w+)"', route_types) == [".xlsx", ".docx", ".pdf", ".png", ".jpg", ".jpeg"]
+    assert "accept={ACCEPTED_TYPES.join(',')}" in source
     assert "ACCEPTED_TYPES.map(type => (" in source and "label={type}" in source
-    assert "Only .xlsx and .docx files are supported" in source
+    assert "Only ${ACCEPTED_TYPES.join(', ')} files are supported" in source
+    assert "later milestone" not in source.split("export default function")[1].split("Stepper")[0]
 
 
 def test_language_picker_codes_equal_the_export_language_names():
@@ -86,4 +92,9 @@ def test_skipped_rows_card_lists_place_text_and_reason_and_hides_when_empty():
     assert "{place(entry.location)}" in source and "{entry.text}" in source
     assert "REASONS[entry.reason] || entry.reason" in source
     assert "Showing the first ${items.length} of ${count}." in source
-    assert re.search(r"heading: 'Heading', not_a_question: 'Not a question'", source)
+    declared = re.search(r"const REASONS = \{(.*?)\n\}", source, re.DOTALL)
+    assert declared
+    assert re.findall(r"^\s*(\w+):", declared.group(1), re.MULTILINE) == [
+        "heading", "not_a_question", "page_failed", "page_image_not_supported", "image_too_large"]
+    assert "page_image_not_supported: 'Page image format not supported'," in source
+    assert "image_too_large: 'Image larger than 5 MB'," in source

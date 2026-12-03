@@ -8,6 +8,7 @@ answer call so a worker can be killed mid-batch.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
@@ -134,15 +135,98 @@ def sample_questionnaire_document() -> bytes:
     return buf.getvalue()
 
 
+def jpeg_bytes(lines: tuple[str, ...] = ()) -> bytes:
+    """Bytes with a JPEG signature. The text lines the fake vision model reads off the "page" travel inside them."""
+    return b"\xff\xd8\xff\xe0" + json.dumps(list(lines)).encode("ascii") + b"\xff\xd9"
+
+
+def png_bytes(lines: tuple[str, ...] = ()) -> bytes:
+    """Bytes with a PNG signature, carrying the lines of the "screenshot" like ``jpeg_bytes``."""
+    return b"\x89PNG\r\n\x1a\n" + json.dumps(list(lines)).encode("ascii")
+
+
+def _image_lines(data_url: str) -> list[str]:
+    raw = base64.b64decode(data_url.split(",", 1)[1])
+    return json.loads(raw[raw.find(b"["):raw.rfind(b"]") + 1] or b"[]")
+
+
+def _pdf_content(lines: list[str], images: int) -> bytes:
+    body = [b"q 100 0 0 100 50 600 cm /Im%d Do Q" % n for n in range(1, images + 1)]
+    for i, line in enumerate(lines):
+        escaped = line.encode("cp1252", "replace").replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+        body.append(b"BT /F1 11 Tf 50 %d Td (" % (560 - 16 * i) + escaped + b") Tj ET")
+    return b"\n".join(body)
+
+
+def pdf_bytes(pages, password: str | None = None) -> bytes:
+    """A PDF built with pypdf. Each page is a dict: ``lines`` (the text layer), ``jpeg`` (bytes of one JPEG image
+    drawn on the page, as a scan has; a list gives several). ``password`` encrypts the file."""
+    from pypdf import PdfWriter
+    from pypdf.generic import (
+        DecodedStreamObject,
+        DictionaryObject,
+        NameObject,
+        NumberObject,
+    )
+
+    writer = PdfWriter()
+    font = writer._add_object(DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"), NameObject("/Encoding"): NameObject("/WinAnsiEncoding")}))
+    for spec in pages:
+        page = writer.add_blank_page(612, 792)
+        resources = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+        jpegs = spec.get("jpeg") or []
+        jpegs = [jpegs] if isinstance(jpegs, bytes) else list(jpegs)
+        if jpegs:
+            objects = DictionaryObject()
+            for n, data in enumerate(jpegs, 1):
+                image = DecodedStreamObject()
+                image.set_data(data)
+                image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                              NameObject("/Width"): NumberObject(1), NameObject("/Height"): NumberObject(1),
+                              NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                              NameObject("/BitsPerComponent"): NumberObject(8), NameObject("/Filter"): NameObject("/DCTDecode")})
+                objects[NameObject(f"/Im{n}")] = writer._add_object(image)
+            resources[NameObject("/XObject")] = objects
+        content = DecodedStreamObject()
+        content.set_data(_pdf_content(list(spec.get("lines", ())), len(jpegs)))
+        page[NameObject("/Resources")] = resources
+        page[NameObject("/Contents")] = writer._add_object(content)
+    if password:
+        writer.encrypt(password, algorithm="RC4-40")
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0,
-                 word_number_reply: Callable[[str], str] | None = None) -> FakeLlmClient:
-    """``word_number_reply`` maps the number of a Word row (column A) to the ``client_number`` the model
-    answers; the default echoes it."""
+                 word_number_reply: Callable[[str], str] | None = None,
+                 vision_error: Callable[[list[str]], Exception | None] | None = None) -> FakeLlmClient:
+    """``word_number_reply`` maps the number of a Word or PDF row (column A, empty when the row has none) to the
+    ``client_number`` the model answers; the default echoes it. A vision call answers with the lines hidden in its
+    image (``jpeg_bytes``, ``png_bytes``); ``vision_error`` may return an error to raise for the lines of a page."""
     calls = {"answer": 0}
 
     def respond(messages):
         system = messages[0]["content"]
         user = messages[-1]["content"]
+        if isinstance(user, list):                           # vision: one page image
+            lines = [line for part in user if part["type"] == "image_url" for line in _image_lines(part["image_url"]["url"])]
+            error = vision_error(lines) if vision_error else None
+            if error is not None:
+                raise error
+            return json.dumps({"lines": lines})
+        if "PDF page" in system:                             # extraction window over one page
+            items = []
+            for m in _ROW_RE.finditer(user):
+                cells = dict(part.split("=", 1) for part in m.group("cells").split(" | ") if "=" in part)
+                if "B" in cells:
+                    number = word_number_reply(cells.get("A", "")) if word_number_reply else cells.get("A")
+                    items.append({"row": int(m.group("row")), "client_number": number or None, "text": cells["B"],
+                                  "group": m.group("sheet"), "file_context": None,
+                                  "is_question": "?" in cells["B"], "confidence": 0.9})
+            return json.dumps({"questions": items})
         if "Word document" in system:                        # extraction window over a Word document
             items = []
             for m in _ROW_RE.finditer(user):
@@ -189,23 +273,24 @@ def scripted_llm(answer_delay: float = 0.0, not_found_every: int = 0,
 
 
 def fake_platform(xlsx: bytes | None = None, run_id: int = 1, project_id: int = 1,
-                  docx: bytes | None = None) -> FakePlatformClient:
+                  docx: bytes | None = None, files: dict[str, bytes] | None = None) -> FakePlatformClient:
+    """``files`` maps an upload name (``scan.pdf``) to its bytes; each is stored under ``runs/<run_id>/input/``."""
     hits = [SearchHit("The staff handbook is reviewed annually by the operations lead.",
                       {"name": "Handbook.pdf", "page": 2, "chunk_id": "c1", "id": "h1"}, 0.81),
             SearchHit("Supplier reviews happen quarterly.", {"name": "Operations.pdf", "page": 6, "chunk_id": "c7"}, 0.55)]
     platform = FakePlatformClient(search_results=hits,
                                   index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=9)]})
-    for data, extension in ((xlsx, "xlsx"), (docx, "docx")):
-        if data is not None:
-            platform.ensure_bucket(project_id, f"questionnaire-{project_id}-runs")
-            platform.upload_artifact(project_id, f"questionnaire-{project_id}-runs",
-                                     f"runs/{run_id}/input/questionnaire.{extension}", data)
+    uploads = {f"questionnaire.{extension}": data for data, extension in ((xlsx, "xlsx"), (docx, "docx")) if data is not None}
+    for name, data in {**uploads, **(files or {})}.items():
+        platform.ensure_bucket(project_id, f"questionnaire-{project_id}-runs")
+        platform.upload_artifact(project_id, f"questionnaire-{project_id}-runs", f"runs/{run_id}/input/{name}", data)
     return platform
 
 
 def services(answer_delay: float = 0.0, xlsx: bytes | None = None,
-             word_number_reply: Callable[[str], str] | None = None, **kw) -> FakeRunServices:
-    return FakeRunServices(platform=fake_platform(xlsx, **kw), llm=scripted_llm(answer_delay, word_number_reply=word_number_reply))
+             word_number_reply: Callable[[str], str] | None = None, vision_error=None, **kw) -> FakeRunServices:
+    return FakeRunServices(platform=fake_platform(xlsx, **kw),
+                           llm=scripted_llm(answer_delay, word_number_reply=word_number_reply, vision_error=vision_error))
 
 
 def services_from_env() -> FakeRunServices:
