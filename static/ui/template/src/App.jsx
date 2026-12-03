@@ -10,10 +10,11 @@ import SourcesPage from './pages/SourcesPage.jsx'
 import ContextsPage from './pages/ContextsPage.jsx'
 import ConfigsPage from './pages/ConfigsPage.jsx'
 import ConfigVersionPage from './pages/ConfigVersionPage.jsx'
+import EvaluationsPage from './pages/EvaluationsPage.jsx'
 import PlaceholderPage, { PAGES } from './pages/PlaceholderPage.jsx'
 import { parseHashRoute } from './lib/configs.js'
 
-const ROUTES = ['runs', 'sources', 'contexts', 'configs', ...Object.keys(PAGES)]
+const ROUTES = ['runs', 'sources', 'contexts', 'configs', 'evaluations', ...Object.keys(PAGES)]
 
 const parseRoute = () => parseHashRoute(window.location.hash, ROUTES)
 
@@ -39,6 +40,7 @@ function Page({ route, me }) {
     if (route.view === 'version') return <ConfigVersionPage key={`${route.id}-${route.version}`} id={route.id} version={route.version} />
     return <ConfigsPage me={me} view={route.view} id={route.id} />
   }
+  if (route.name === 'evaluations') return <EvaluationsPage me={me} view={route.view} id={route.id} a={route.a} b={route.b} />
   const restricted = (route.name === 'settings' && !me.is_admin) || (route.name === 'chat' && !me.can_edit)
   return <PlaceholderPage page={route.name} restricted={restricted} />
 }
