@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pytest
 from plugins.questionnaire_plugin.tests.unit.test_ui_review import build_bundle
-from plugins.questionnaire_plugin.tests.unit.test_ui_sources_page import PAGES_ENTRIES, PAGES_WORLD
+from plugins.questionnaire_plugin.tests.unit.test_ui_sources_page import (
+    PAGES_ENTRIES,
+    PAGES_WORLD,
+)
 
 SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
 
