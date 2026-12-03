@@ -242,6 +242,18 @@ function evaluationsAnswers() {
       ],
     } }),
     questionsNone: [evaluations.questionRows(null), evaluations.questionRows({ questions: { better: 0, worse: 0, same: 0, only_a: 0, only_b: 0, rows: [] } })],
+    worst: [
+      evaluations.worstRows({ worst: [
+        { group: 'Legal', client_number: '1.1', outcome: 'wrong', grade: 'Wrong' },
+        { group: '', client_number: '2', outcome: 'reference_miss', grade: null },
+        { group: 'X', client_number: '3', outcome: 'strange' },
+      ] }),
+      evaluations.worstRows({ worst: [] }), evaluations.worstRows({ version: 1 }), evaluations.worstRows(null), evaluations.worstRows({ worst: 'x' }),
+    ],
+    unscored: [
+      evaluations.unscoredRows({ unscored_groups: [{ group: 'Site', questions: 3 }, { group: '', questions: 1 }, { group: 'Z' }] }),
+      evaluations.unscoredRows({ unscored_groups: [] }), evaluations.unscoredRows({ version: 1 }), evaluations.unscoredRows(null),
+    ],
     wait: {
       newest: [evaluations.newestId([listItem(4, 5, 9), listItem(7, 5, 9), listItem(9, 6, 9), listItem(8, 5, 10)], 5, 9),
         evaluations.newestId([], 5, 9), evaluations.newestId(null, 5, 9)],

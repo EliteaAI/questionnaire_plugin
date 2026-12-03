@@ -10,6 +10,7 @@ import { isSyncStillRunning } from '../lib/syncState.js'
 import {
   COLUMN_ROLES, DEFAULT_SAMPLE_SIZE, MAX_HEADER_ROW, POLL_MS, compareProblem, compareRows, emptyMappingForm, evaluationAppeared,
   gapCounts, gradeRows, keepWaiting, mappingFromForm, mappingProblems, newestId, previewColumns, questionRows, sampleSizeProblem, scoreRows,
+  unscoredRows, worstRows,
 } from '../lib/evaluations.js'
 
 const DESCRIPTION = 'Load a gold set of reviewed answers, score a run against it and compare two evaluations of the same gold set.'
@@ -358,6 +359,8 @@ function ScoreTables({ scores }) {
   const grades = gradeRows(scores)
   const counts = gapCounts(scores)
   const sample = scores?.sample || []
+  const worst = worstRows(scores)
+  const unscored = unscoredRows(scores)
   return (
     <>
       <ValueTable caption="Scores" head={['Metric', 'Value', 'Basis']} rows={scoreRows(scores).map(row => [row.label, row.value, row.note])} />
@@ -371,6 +374,24 @@ function ScoreTables({ scores }) {
           <ValueTable caption="Judge grades" head={['Grade', 'Answers', 'Share']} rows={grades.map(row => [row.grade, String(row.count), row.rate])} />
         </Box>
       ) : <Typography sx={{ mt: 2 }} color="text.secondary">This evaluation has no judge grades.</Typography>}
+      <Box sx={{ mt: 2 }}>
+        <Typography variant="subtitle2">Worst questions</Typography>
+        {worst.length === 0 ? <Typography color="text.secondary">None.</Typography> : (
+          <ValueTable
+            caption="Worst questions" head={['Question', 'Outcome', 'Grade']}
+            rows={worst.map(row => [row.id, row.outcome, row.grade])}
+          />
+        )}
+      </Box>
+      <Box sx={{ mt: 2 }}>
+        <Typography variant="subtitle2">Unscored groups</Typography>
+        {unscored.length === 0 ? <Typography color="text.secondary">None.</Typography> : (
+          <ValueTable
+            caption="Unscored groups" head={['Group', 'Questions']}
+            rows={unscored.map(row => [row.group, String(row.questions)])}
+          />
+        )}
+      </Box>
       {sample.length > 0 && (
         <Box sx={{ mt: 2 }}>
           <Typography variant="subtitle2">Answers for a person to check</Typography>

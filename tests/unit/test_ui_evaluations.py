@@ -154,6 +154,20 @@ def test_changed_questions_show_the_outcome_and_the_grade_when_there_is_one(eval
     assert evaluations["questionsNone"][0] == evaluations["questionsNone"][1] == {"rows": [], "summary": "Better 0, worse 0, same 0"}
 
 
+def test_worst_questions_show_the_outcome_label_and_the_grade_or_n_a(evaluations):
+    rows, empty, old_version, none, wrong_type = evaluations["worst"]
+    assert [(row["id"], row["outcome"], row["grade"]) for row in rows] == [
+        ("Legal/1.1", "Wrong", "Wrong"), ("/2", "Reference missed", "n/a"), ("X/3", "strange", "n/a")]
+    # a list that is empty, missing (version 1 scores), null or not a list shows no row
+    assert empty == old_version == none == wrong_type == []
+
+
+def test_unscored_groups_show_each_name_with_its_question_count(evaluations):
+    rows, empty, old_version, none = evaluations["unscored"]
+    assert rows == [{"group": "Site", "questions": 3}, {"group": "(no group)", "questions": 1}, {"group": "Z", "questions": 0}]
+    assert empty == old_version == none == []
+
+
 def test_the_wait_ends_on_a_new_id_of_the_same_gold_set_and_run_or_after_ten_minutes(evaluations):
     wait = evaluations["wait"]
     assert wait["newest"] == [7, 0, 0]

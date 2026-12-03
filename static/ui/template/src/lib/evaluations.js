@@ -149,6 +149,23 @@ export const gapCounts = scores => ({
   gaps: scores?.gold_gaps ?? 0, gapsAnswered: scores?.gaps_answered ?? 0, intendedNotFound: scores?.gold_no_info ?? 0,
 })
 
+const OUTCOMES = {
+  ok: 'Fine', gap: 'Gap', no_result: 'No result', wrong: 'Wrong', false_positive: 'Answered, gold says not found',
+  false_not_found: 'Not found, gold has an answer', partly_correct: 'Partly correct', reference_miss: 'Reference missed',
+}
+export const outcomeLabel = outcome => OUTCOMES[outcome] ?? (outcome || 'n/a')
+
+// The worst questions of one evaluation, in the order the server sorted them. An evaluation of an older score version has no list.
+export const worstRows = scores => (Array.isArray(scores?.worst) ? scores.worst : []).map(item => ({
+  id: `${item.group}/${item.client_number}`, group: item.group, number: item.client_number,
+  outcome: outcomeLabel(item.outcome), grade: item.grade || 'n/a',
+}))
+
+// The groups of the gold file that have no scored question (every row is a gap), each with its question count.
+export const unscoredRows = scores => (Array.isArray(scores?.unscored_groups) ? scores.unscored_groups : []).map(item => ({
+  group: item.group || '(no group)', questions: item.questions ?? 0,
+}))
+
 // ---------------------------------------------------------------- compare
 
 export const SAME_GOLD_SET_MESSAGE = 'Pick two evaluations of the same gold set. Their questions differ, so a side-by-side view would mislead.'
@@ -169,12 +186,6 @@ export function compareRows(answer) {
     direction: typeof row.change !== 'number' || row.change === 0 ? 'same' : row.change > 0 ? 'up' : 'down',
   }))
 }
-
-const OUTCOMES = {
-  ok: 'Fine', gap: 'Gap', no_result: 'No result', wrong: 'Wrong', false_positive: 'Answered, gold says not found',
-  false_not_found: 'Not found, gold has an answer', partly_correct: 'Partly correct', reference_miss: 'Reference missed',
-}
-export const outcomeLabel = outcome => OUTCOMES[outcome] ?? (outcome || 'n/a')
 
 // One side of a changed question: the outcome decides the change, so it is always shown; the grade follows when one exists.
 const sideLabel = (outcome, grade) => (grade ? `${outcomeLabel(outcome)} (${grade})` : outcomeLabel(outcome))
