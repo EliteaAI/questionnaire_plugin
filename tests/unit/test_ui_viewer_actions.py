@@ -64,13 +64,23 @@ def test_clone_button_is_for_editors_on_settled_runs_and_shows_the_source_run():
     source = ui_source("pages/RunPage.jsx")
     runs = ui_source("lib/runs.js")
     assert "export const CLONABLE_STATUSES = ['finished', 'failed', 'cancelled', 'review_pending']" in runs
-    button = re.search(r"\{me\.can_edit && CLONABLE_STATUSES\.includes\(run\.status\) && \((.*?)\)\}", source, re.DOTALL)
+    button = re.search(r"\{me\.can_edit && CLONABLE_STATUSES\.includes\(run\.status\) && \((.*?)\n        \)\}", source, re.DOTALL)
     assert button, "the clone button is not behind can_edit and the settled statuses"
-    assert "onClick={cloneRun}" in button.group(1) and ">Clone run<" in button.group(1)
-    assert source.count("Clone run") == 1
-    assert "apiPost(`/runs/${id}/clone`)" in source and "window.location.hash = `runs/${copy.id}`" in source
+    assert "onClick={() => cloneRun(false)}" in button.group(1) and ">Clone run<" in button.group(1)
+    assert source.count(">Clone run<") == 1
+    assert "apiPost(`/runs/${id}/clone`, review ? { review_questions: true } : undefined)" in source
+    assert "window.location.hash = `runs/${copy.id}`" in source
     link = re.search(r"\{run\.relation === 'clone' && run\.parent_run_id && \((.*?)\)\}", source, re.DOTALL)
     assert link and "href={`#runs/${run.parent_run_id}`}" in link.group(1) and "Cloned from #{run.parent_run_id}" in link.group(1)
+
+
+def test_clone_and_review_button_posts_the_review_flag_for_editors_on_settled_runs():
+    source = ui_source("pages/RunPage.jsx")
+    button = re.search(r"\{me\.can_edit && CLONABLE_STATUSES\.includes\(run\.status\) && \((.*?)\n        \)\}", source, re.DOTALL)
+    assert button, "the clone buttons are not behind can_edit and the settled statuses"
+    review = re.search(r"<Button [^\n]*onClick=\{\(\) => cloneRun\(true\)\}>Clone and review questions</Button>", button.group(1))
+    assert review and "disabled={busy}" in review.group(0)
+    assert source.count("Clone and review questions") == 1 and "async function cloneRun(review)" in source
 
 
 def test_a_draft_with_files_has_a_start_run_button_for_editors_only():

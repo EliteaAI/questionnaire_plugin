@@ -252,11 +252,11 @@ export default function RunPage({ id, me }) {
 
   const mergeRun = updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))
 
-  async function cloneRun() {
+  async function cloneRun(review) {
     setBusy(true)
     setActionError(null)
     try {
-      const copy = await apiPost(`/runs/${id}/clone`)
+      const copy = await apiPost(`/runs/${id}/clone`, review ? { review_questions: true } : undefined)
       window.location.hash = `runs/${copy.id}`
     } catch (error) {
       setActionError(error.message)
@@ -337,8 +337,9 @@ export default function RunPage({ id, me }) {
           </Typography>
         )}
         {me.can_edit && CLONABLE_STATUSES.includes(run.status) && (
-          <Box>
-            <Button variant="outlined" size="small" startIcon={<ContentCopyOutlined />} disabled={busy} onClick={cloneRun}>Clone run</Button>
+          <Box sx={{ display: 'flex', gap: 1 }}>
+            <Button variant="outlined" size="small" startIcon={<ContentCopyOutlined />} disabled={busy} onClick={() => cloneRun(false)}>Clone run</Button>
+            <Button variant="outlined" size="small" startIcon={<ContentCopyOutlined />} disabled={busy} onClick={() => cloneRun(true)}>Clone and review questions</Button>
           </Box>
         )}
         {run.status === 'draft' && (

@@ -16,8 +16,8 @@ from pathlib import PurePath
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import case, delete, distinct, func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import case, delete, distinct, func, insert, literal, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
 from ..contexts.join import clamp_limit, join_question_context, texts_of
 from ..contexts.service import (
@@ -32,6 +32,7 @@ from ..db.models import Run, RunQuestion
 from ..db.scoped import new_scoped, scoped_select
 from ..extraction.questions import MAX_QUESTION_CHARS, normalise_text
 from ..pipeline.runtime import settings_map
+from ..pipeline.stages import REVIEW_FLAG
 from ..sources.service import MAX_ID, like_pattern
 from . import lifecycle
 from .serialize import MAX_PAGE_SIZE
@@ -46,6 +47,9 @@ HELD = "another editor is reviewing the questions"
 NOT_FOUND = "question not found"
 _GENERATED = re.compile(r"^gen-(\d{1,9})$")
 _TEXT_CONTROLS = frozenset("\t\n\r")
+# Every column of a question row that a copy carries over as it is. ``duplicate_of_id`` is mapped to the new rows
+# afterwards, and ``run_id`` is the new run.
+_COPIED_COLUMNS = tuple(c.name for c in RunQuestion.__table__.columns if c.name not in ("id", "run_id", "duplicate_of_id"))
 
 
 class ReviewRefused(Exception):
@@ -602,3 +606,63 @@ def set_group_contexts(session: Session, project_id: int, run: Run, payload: Any
     run.review_group_contexts = groups      # a new dict: a change inside the stored one is not saved
     session.flush()
     return {"group": group, "context_version_ids": version_ids}
+
+
+# ------------------------------------------------------------------ copy to a clone
+
+
+def _reusable_list(session: Session, project_id: int, original: Run) -> bool:
+    """The list of ``original`` can be reused when the extraction ran to its end, at least one row is still
+    answered, and the list went through the review (the run was held for it, or it is itself a copy)."""
+    progress = original.progress or {}
+    extraction = progress.get("extraction") or {}
+    if not (progress.get(REVIEW_FLAG) or extraction.get("copied_from")):
+        return False
+    done = set(extraction.get("files_done") or [])
+    if not all(f.get("name") in done for f in original.files or []):
+        return False
+    return session.execute(scoped_select(RunQuestion, project_id, RunQuestion.run_id == original.id,
+                                         RunQuestion.excluded_by_user.is_(False)).limit(1)
+                           .with_only_columns(RunQuestion.id)).first() is not None
+
+
+def copy_question_list(session: Session, project_id: int, original: Run, clone: Run) -> int:
+    """Give ``clone`` the question rows of ``original`` as they stand, so its extraction has nothing left to do.
+
+    Returns how many rows it copied; 0 means the clone extracts again, which is the case when the extraction of the
+    original stopped early, no row is left to answer, or the list was never held for review. ``original`` is only
+    read. Each row keeps every column but its id, so edits, merges, splits, exclusions, notes and attached
+    contexts stay, and a duplicate mark points at the copy of its target. The clone also takes the answer language
+    and the group contexts of the review; the lock and the revision start free, at 0. A list that nobody confirmed
+    yet (the original still waits in review) is held for review again in the clone, so the clone stops before it
+    answers. The caller flushed ``clone`` and commits.
+
+    lean: two statements in the request (one INSERT from SELECT, one bulk UPDATE of the duplicate marks); move to
+    the worker when a list passes 20,000 rows.
+    """
+    if not _reusable_list(session, project_id, original):
+        return 0
+    table = RunQuestion.__table__
+    wanted = [literal(clone.id), *(table.c[name] for name in _COPIED_COLUMNS)]
+    rows = (RunQuestion.project_id == project_id, RunQuestion.run_id == original.id)
+    copied = int(session.execute(insert(RunQuestion).from_select(
+        ["run_id", *_COPIED_COLUMNS], select(*wanted).where(*rows).order_by(RunQuestion.ordinal))).rowcount or 0)
+    if not copied:
+        return 0
+    target = aliased(RunQuestion)
+    links = session.execute(select(RunQuestion.ordinal, target.ordinal).join(
+        target, RunQuestion.duplicate_of_id == target.id).where(*rows, target.run_id == original.id)).all()
+    if links:
+        clone_ids = dict(session.execute(select(RunQuestion.ordinal, RunQuestion.id).where(
+            RunQuestion.project_id == project_id, RunQuestion.run_id == clone.id)).all())
+        session.execute(update(RunQuestion), [{"id": clone_ids[ordinal], "duplicate_of_id": clone_ids[of]}
+                                              for ordinal, of in links])
+    extraction = original.progress["extraction"]
+    unconfirmed = {REVIEW_FLAG: True} if original.status == lifecycle.REVIEW_PENDING else {}
+    clone.progress = {**(clone.progress or {}), **unconfirmed, "total": copied, "extraction": {
+        "files_done": list(extraction["files_done"]), "skipped": list(extraction.get("skipped") or []),
+        "skipped_total": int(extraction.get("skipped_total", 0)), "questions": copied, "copied_from": original.id}}
+    clone.language, clone.review_language = original.language, original.review_language
+    clone.review_group_contexts = dict(original.review_group_contexts or {})
+    session.flush()
+    return copied
