@@ -258,6 +258,24 @@ def test_a_multipart_mapping_that_is_not_json_or_too_large_answers_400(api):
     assert multipart(client, workbook(), json.dumps(["list"])).status_code == 400
 
 
+def test_a_multipart_mapping_the_parser_cannot_nest_deep_enough_for_answers_400_not_500(api, monkeypatch):
+    client, _module = api
+
+    # Python builds with a low recursion limit raise RecursionError for a few thousand nested brackets, which fit in the
+    # size cap; the interpreter of the test run parses them, so the parser is made to fail the same way.
+    nested = "[" * 4000 + "]" * 4000
+    real_loads = json.loads
+
+    def too_deep(text, *args, **kwargs):
+        if text == nested:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(evaluation_routes.json, "loads", too_deep)
+    response = multipart(client, workbook(), nested)
+    assert response.status_code == 400 and response.get_json()["error"] == "mapping is not valid JSON"
+
+
 # ------------------------------------------------------------------------------ preview
 
 

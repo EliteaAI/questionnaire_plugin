@@ -139,7 +139,8 @@ def _mapping_from_text(text):
         flask.abort(_error(400, f"mapping is larger than {MAX_MAPPING_BYTES // 1024} KB"))
     try:
         mapping = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # The parser raises RecursionError, not ValueError, for deeply nested brackets, which fit in the size cap.
         flask.abort(_error(400, "mapping is not valid JSON"))
     return mapping
 
