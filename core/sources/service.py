@@ -160,6 +160,9 @@ INDEX_UNUSABLE_STATUSES = ("new", "error")
 DECISION_CLEAN, DECISION_ADD_ONLY, DECISION_UP_TO_DATE = "clean_reindex", "add_only", "up_to_date"
 # ``in_use`` and ``check_failed`` are decisions of a run snapshot only: no sync row holds them.
 DECISION_IN_USE, DECISION_CHECK_FAILED, DECISION_TOOLKIT_INDEX = "in_use", "check_failed", "toolkit_index"
+# Run snapshot decisions of a source that failed to sync: ``sync_failed`` waits for the user's choice, then becomes
+# ``last_index`` (the run answers from the old index) or ``left_out`` (the run never searches the source).
+DECISION_SYNC_FAILED, DECISION_LAST_INDEX, DECISION_LEFT_OUT = "sync_failed", "last_index", "left_out"
 TRIGGER_RUN, TRIGGER_MANUAL = "run", "manual"
 CHECK_TOOL = "check_for_changes"
 CHECK_SCHEMA_VERSION = 1
@@ -299,6 +302,14 @@ def is_syncing(source: Source) -> bool:
     """A sync runs only while its lock is alive; an expired lock (a dead worker) does not count."""
     return (source.sync_state == SYNC_STATE_INDEXING and source.sync_lock_until is not None
             and as_utc(source.sync_lock_until) > utcnow())
+
+
+def _is_searched(entry: dict[str, Any]) -> bool:
+    """False for a snapshot entry whose index the run never searches."""
+    decision = entry.get("decision")
+    if decision == DECISION_LEFT_OUT:
+        return False
+    return not (decision == DECISION_SYNC_FAILED and not entry.get("reusable"))
 
 
 def status_line(source: Source) -> str:
@@ -509,7 +520,9 @@ class SourceService:
                    mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
         """Start ``index_data`` and record a running ``source_sync``. Caller commits.
 
-        Refuses when a sync is already running (PLAN.md §4: one sync per source).
+        Refuses with ``SyncRunning`` when a sync is already running (PLAN.md §4: one sync per source). Every source
+        type takes its slot with the same conditional UPDATE (``_claim_listing``); a failed start frees it, and the
+        old index and its status stay when the index was fine.
         ``mcp_tokens`` are the signed-in user's Microsoft tokens for a SharePoint source; they go to the
         platform with each toolkit call of this sync and are never stored. Other source types ignore them.
 
@@ -524,15 +537,26 @@ class SourceService:
             return self._sync_listed(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
                                      lister=listers[source.type],
                                      mcp_tokens=mcp_tokens if source.type == SOURCE_TYPE_SHAREPOINT else None)
-        if is_syncing(source):
-            raise SyncRunning("a sync is already running for this source")
-        self._close_stopped_syncs(session, project_id, source.id)
-        if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
-            return self._sync_other_toolkit(session, project_id, source, trigger=trigger, run_id=run_id)
-        if source.type != SOURCE_TYPE_UPLOADED_FILES:
+        if source.type not in (SOURCE_TYPE_OTHER_TOOLKIT, SOURCE_TYPE_UPLOADED_FILES):
             raise SourceError(UNSUPPORTED_TYPE)
+        # One conditional UPDATE decides who starts, so a run start and "Sync now" cannot both pass a read of the state.
+        owner = self._claim_listing(session, project_id, source)
+        source_id = source.id
+        try:
+            if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
+                return self._sync_other_toolkit(session, project_id, source, trigger=trigger, run_id=run_id, owner=owner)
+            return self._sync_uploaded(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean)
+        except Exception as exc:
+            # Every exit that sets no index lock frees the claim; the callers roll the session back.
+            self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True, owner=owner)
+            raise
+
+    def _sync_uploaded(self, session: Session, project_id: int, source: Source, *, trigger: str, run_id: int | None,
+                       clean: bool | None) -> SyncOutcome:
+        """The start of an uploaded files sync, after the claim of ``start_sync``. Caller commits."""
         try:
             toolkit = self.ensure_toolkit(project_id, source)
+            session.commit()   # a toolkit made here must not be lost to the rollback that frees the claim
             files = self.list_files(project_id, source)
             if not files:
                 raise SourceError("the source has no files to index")
@@ -610,10 +634,14 @@ class SourceService:
 
         A run searches the index until it ends, and a resume skips its sync. A run start gets ``SourceInUse``,
         so it can reuse the index; "Sync now" gets ``SyncRunning``, which the API answers with 409.
+
+        An entry that the run never searches does not count: ``left_out``, and a ``sync_failed`` entry that is not
+        reusable.
         """
         open_runs = scoped_select(Run, project_id, Run.status.not_in(lifecycle.TERMINAL)).order_by(Run.id)
         for run in session.execute(open_runs.with_only_columns(Run.id, Run.sources_snapshot)):
-            if str(source.id) in (run.sources_snapshot or {}):
+            entry = (run.sources_snapshot or {}).get(str(source.id))
+            if entry is not None and _is_searched(entry):
                 refusal = SourceInUse if trigger == TRIGGER_RUN else SyncRunning
                 raise refusal(f"run #{run.id} is using this source; sync it again when that run has "
                               "finished or is cancelled")
@@ -933,8 +961,11 @@ class SourceService:
         session.commit()
 
     def _sync_other_toolkit(self, session: Session, project_id: int, source: Source, *, trigger: str,
-                            run_id: int | None) -> SyncOutcome:
-        """Read the index of the user's own toolkit; nothing is indexed here. Caller commits."""
+                            run_id: int | None, owner: str) -> SyncOutcome:
+        """Read the index of the user's own toolkit; nothing is indexed here. Caller commits.
+
+        ``owner`` is the claim of ``start_sync``; a refusal frees it and stores the error.
+        """
         source_id = source.id
         try:
             self.ensure_toolkit(project_id, source)
@@ -945,7 +976,7 @@ class SourceService:
             if meta.state in ("failed", "cancelled"):
                 raise SourceError(f"the index of the toolkit is {meta.state}")
         except SourceError as exc:
-            self._release_failed(session, project_id, source_id, str(exc))
+            self._release_failed(session, project_id, source_id, str(exc), owner=owner)
             raise
         sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
                           decision=DECISION_TOOLKIT_INDEX, started_at=utcnow(), status="running",
