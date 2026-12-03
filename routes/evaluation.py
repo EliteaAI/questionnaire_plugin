@@ -79,9 +79,13 @@ def _positive_int(value) -> bool:
 
 
 def _id_arg(name: str):
-    """The query value as a positive whole number, or ``None`` when it is missing or not one."""
+    """The query value as a positive whole number below 2**31, or ``None`` when it is missing or not one.
+    The length is checked before ``int()``: Python refuses to convert a string of over 4300 digits."""
     value = flask.request.args.get(name)
-    return int(value) if value is not None and value.isascii() and value.isdigit() and 0 < int(value) < 2 ** 31 else None
+    if value is None or not value.isascii() or not value.isdigit() or len(value) > 10:
+        return None
+    number = int(value)
+    return number if 0 < number < 2 ** 31 else None
 
 
 def _gold_key(actor, name) -> str:
@@ -134,9 +138,10 @@ def _mapping_from_text(text):
     if len(text.encode("utf-8")) > MAX_MAPPING_BYTES:
         flask.abort(_error(400, f"mapping is larger than {MAX_MAPPING_BYTES // 1024} KB"))
     try:
-        return json.loads(text)
+        mapping = json.loads(text)
     except ValueError:
         flask.abort(_error(400, "mapping is not valid JSON"))
+    return mapping
 
 
 class Route:
@@ -297,11 +302,11 @@ class Route:
         actor = current_actor()
         criteria = []
         for arg, column in (("run_id", Evaluation.run_id), ("gold_set_id", Evaluation.gold_set_id)):
-            value = flask.request.args.get(arg)
-            if value is not None:
-                if not value.isascii() or not value.isdigit():
+            if flask.request.args.get(arg) is not None:
+                number = _id_arg(arg)
+                if number is None:
                     return _error(400, f"{arg} must be a number")
-                criteria.append(column == int(value))
+                criteria.append(column == number)
         with self.session_factory() as session:
             rows = session.execute(scoped_select(Evaluation, actor.project_id, *criteria)
                                    .order_by(Evaluation.id.desc()).limit(LIST_LIMIT)).scalars().all()

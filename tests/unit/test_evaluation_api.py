@@ -329,6 +329,22 @@ def test_the_list_filters_by_gold_set_and_run_and_refuses_a_text_id(api, platfor
     assert client.get("/backend/evaluations?gold_set_id=-1", headers=hdr()).status_code == 400
 
 
+@pytest.mark.parametrize("arg", ["run_id", "gold_set_id"])
+@pytest.mark.parametrize("value", ["0", "2147483648", "99999999999", "1" * 20, "1" * 5000, ""])
+def test_the_list_refuses_an_id_filter_that_is_zero_or_out_of_range(api, arg, value):
+    client, _module = api
+    response = client.get(f"/backend/evaluations?{arg}={value}", headers=hdr())
+    assert response.status_code == 400, response.get_data(as_text=True)
+    assert response.get_json()["error"] == f"{arg} must be a number"
+
+
+def test_the_list_accepts_the_largest_id_filter(api):
+    client, _module = api
+    response = client.get("/backend/evaluations?run_id=2147483647&gold_set_id=1", headers=hdr())
+    assert response.status_code == 200, response.get_data(as_text=True)
+    assert response.get_json() == {"items": []}
+
+
 def test_the_list_leaves_out_the_parts_that_grow_with_the_questions_and_the_detail_keeps_them(
         api, platform, session_factory):
     client, module = api
