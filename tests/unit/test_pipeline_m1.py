@@ -1,6 +1,8 @@
 """The M1 stage set end to end on SQLite over the fake platform and the scripted model:
 sync → extract → answer (R0) → export, plus pause and resume behaviour."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from sqlalchemy import event
 
@@ -1034,6 +1036,97 @@ def test_a_hit_without_a_usable_name_is_kept(session_factory, meta):
 
 def test_no_removed_item_leaves_the_hits_alone(session_factory):
     assert len(_search(session_factory, [_hit(name="A.docx")], [_item(1, "/a/A.docx", "A.docx")])) == 1
+
+
+class _ByIndex:
+    """A platform whose index answers by name: a hit list, or the error to raise."""
+
+    def __init__(self, replies):
+        self.replies = replies
+        self.calls = []
+
+    def search_index(self, project_id, *, index_name, **kwargs):
+        self.calls.append(index_name)
+        reply = self.replies[index_name]
+        if isinstance(reply, Exception):
+            raise reply
+        return list(reply)
+
+
+def _two_sources_searcher(first, second, events):
+    toolkits = [("Docs", {}, "idx1", "1"), ("Wiki", {}, "idx2", "2")]
+    platform = _ByIndex({"idx1": first, "idx2": second})
+    search = AnsweringStage._searcher(platform, P, toolkits, {}, None,
+                                      lambda message, level="info", **data: events.append((level, message)))
+    return platform, search
+
+
+def test_a_source_that_needs_a_sign_in_is_left_out_and_the_other_source_answers():
+    events = []
+    needs_sign_in = PlatformError("needs authorization", kind="requires_authorization")
+    platform, search = _two_sources_searcher(needs_sign_in, [_hit(name="Plan.pdf")], events)
+    assert [(hit.metadata, name) for hit, name, _ in search("q")] == [({"name": "Plan.pdf"}, "Wiki")]
+    assert [(hit.metadata, name) for hit, name, _ in search("q again")] == [({"name": "Plan.pdf"}, "Wiki")]
+    assert platform.calls == ["idx1", "idx2", "idx2"]            # the left-out source is not asked again
+    assert events == [("warning", "Docs: needs a new sign-in, left out of the search")]
+
+
+def test_parallel_searches_report_a_left_out_source_once():
+    events = []
+    needs_sign_in = PlatformError("needs authorization", kind="requires_authorization")
+    _, search = _two_sources_searcher(needs_sign_in, [_hit(name="Plan.pdf")], events)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(search, [f"q{n}" for n in range(8)]))
+    assert all(len(hits) == 1 for hits in results) and len(events) == 1
+
+
+@pytest.mark.parametrize("error", [CredentialExpired("expired", status=401), BudgetExceeded("limit"),
+                                   PlatformError("boom", kind="bad_request")])
+def test_any_other_search_error_still_reaches_the_caller(error):
+    events = []
+    _, search = _two_sources_searcher(error, [_hit(name="Plan.pdf")], events)
+    with pytest.raises(type(error)):
+        search("q")
+    assert events == []
+
+
+def test_a_run_answers_from_the_source_that_still_works_when_the_other_needs_a_sign_in(session_factory):
+    srv = services()
+    srv.platform.create_toolkit(P, toolkit_type="jira", name="questionnaire-src-1", settings={})
+    srv.platform.search_results = [_hit(name="New.docx")]
+    real_search = srv.platform.search_index
+
+    def search_index(project_id, *, index_name, **kwargs):
+        if index_name == "qsrc-dead":
+            raise PlatformError("needs authorization", kind="requires_authorization")
+        return real_search(project_id, index_name=index_name, **kwargs)
+
+    srv.platform.search_index = search_index
+    with session_factory() as s:
+        live = Source(project_id=P, name="Docs", type="uploaded_files", scope={}, status="ok", toolkit_id=1)
+        dead = Source(project_id=P, name="Wiki", type="uploaded_files", scope={}, status="ok", toolkit_id=1)
+        s.add_all([live, dead])
+        s.flush()
+        live.index_name = f"qsrc{live.id}"
+        dead.index_name = "qsrc-dead"
+        run = Run(project_id=P, name="docs", status=lifecycle.QUEUED, source_ids=[live.id, dead.id],
+                  worker_credential=b"fake", language="en",
+                  sources_snapshot={str(live.id): {"name": "Docs", "toolkit_id": 1, "index_name": live.index_name},
+                                    str(dead.id): {"name": "Wiki", "toolkit_id": 1, "index_name": "qsrc-dead"}})
+        s.add(run)
+        s.flush()
+        s.add_all([RunQuestion(project_id=P, run_id=run.id, ordinal=n, client_number=str(n), text_original=f"q {n}?",
+                               location={}) for n in range(1, 4)])
+        s.commit()
+        run_id = run.id
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
+    AnsweringStage().execute(ctx)
+    with session_factory() as s:
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 3
+        warnings = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id, level="warning")]
+    assert warnings == ["Wiki: needs a new sign-in, left out of the search"]
 
 
 def _catalog_reads_of_an_answering_stage(session_factory, question_count):
