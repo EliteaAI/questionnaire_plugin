@@ -133,7 +133,7 @@ export const uploadToPlatform = async () => {}
 """
 
 BUILD = """
-const [esbuild, src, mui] = process.argv.slice(2)
+const [esbuild, src, mui, entries] = process.argv.slice(2)
 const { default: bundler } = await import(esbuild)
 const { readFileSync } = await import('node:fs')
 const shims = {
@@ -142,8 +142,7 @@ const shims = {
   mui: mui.split(' ').map(name => `export const ${name} = '${name}'`).join('\\n'),
 }
 const names = { react: 'react', 'react/jsx-runtime': 'react', '@mui/material': 'mui' }
-const entry = [['RunPage', 'pages/RunPage'], ['NewRunPage', 'pages/NewRunPage'], ['StatusChip', 'components/StatusChip'],
-  ['RunsPage', 'pages/RunsPage']]
+const entry = JSON.parse(entries)
   .map(([name, file]) => `export { default as ${name} } from '${src}/${file}.jsx'`)
   .concat("export * from 'react'", `export { calls, serve } from '${src}/lib/api.js'`).join('\\n')
 await bundler.build({
@@ -218,8 +217,15 @@ const out = value => console.log(JSON.stringify(value))
 """
 
 
-@pytest.fixture(scope="module")
-def bundle(tmp_path_factory):
+# The modules the bundle exports, as [export name, file under src without .jsx].
+ENTRIES = [["RunPage", "pages/RunPage"], ["NewRunPage", "pages/NewRunPage"], ["StatusChip", "components/StatusChip"],
+           ["RunsPage", "pages/RunsPage"]]
+
+
+def build_bundle(tmp_path_factory, entries=ENTRIES, world=WORLD):
+    """Bundle ``entries`` with the stand-ins and return ``scenario(script)``, which runs ``world + script`` in node.
+
+    Another page test passes its own entries and its own world (the scripted server and the page helpers)."""
     node = shutil.which("node")
     esbuild = TEMPLATE / "node_modules" / "esbuild" / "lib" / "main.js"
     if not node or not esbuild.exists():
@@ -227,18 +233,23 @@ def bundle(tmp_path_factory):
     work = tmp_path_factory.mktemp("review_ui")
     for name, text in (("react.shim", REACT), ("api.shim", API), ("build.mjs", BUILD)):
         (work / name).write_text(text, encoding="utf-8")
-    done = subprocess.run([node, "build.mjs", esbuild.as_uri(), str(TEMPLATE / "src"), " ".join(MUI)],
+    done = subprocess.run([node, "build.mjs", esbuild.as_uri(), str(TEMPLATE / "src"), " ".join(MUI), json.dumps(entries)],
                           cwd=work, capture_output=True, text=True, timeout=120, check=False)
     assert done.returncode == 0, done.stderr
 
     def scenario(script):
-        (work / "scenario.mjs").write_text(WORLD + script, encoding="utf-8")
+        (work / "scenario.mjs").write_text(world + script, encoding="utf-8")
         result = subprocess.run([node, "scenario.mjs"], cwd=work, capture_output=True, text=True, timeout=60,
                                 check=False)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout.splitlines()[-1])
 
     return scenario
+
+
+@pytest.fixture(scope="module")
+def bundle(tmp_path_factory):
+    return build_bundle(tmp_path_factory)
 
 
 def test_editor_claims_the_lock_on_open_renews_it_and_releases_it_on_close(bundle):

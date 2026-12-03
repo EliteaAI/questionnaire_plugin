@@ -2,11 +2,15 @@
 
 The UI has no JavaScript test runner, so this reads the source of the components."""
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 from plugins.questionnaire_plugin.core.sources import service
+from plugins.questionnaire_plugin.tests.unit import test_ui_review
 
 SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
 
@@ -148,6 +152,176 @@ def test_detail_shows_the_toolkit_index_time():
 
 def test_api_delete_keeps_the_main_format():
     assert "export const apiDelete = (path, options) => request(path, { ...options, method: 'DELETE' })" in ui_source("lib/api.js")
+
+
+# The Sources and Contexts pages rendered in node with the stand-ins of test_ui_review. Two sources: Docs is idle and
+# Wiki syncs. A DELETE is answered by ``world.answer``; a scenario queues the answers it needs.
+PAGES_ENTRIES = [["SourcesPage", "pages/SourcesPage"], ["ContextsPage", "pages/ContextsPage"]]
+PAGES_WORLD = """
+import * as ui from './bundle.mjs'
+const { SourcesPage, ContextsPage, mount, settle, all, textOf, calls, serve } = ui
+globalThis.setInterval = () => 0
+globalThis.clearInterval = () => {}
+const SOURCES = [
+  { id: 1, name: 'Docs', type: 'uploaded_files', role: 'primary', status_line: 'ok', syncing: false, item_count: 3 },
+  { id: 2, name: 'Wiki', type: 'confluence', role: 'additional', status_line: 'ok', syncing: true, item_count: 0 },
+]
+const CONTEXTS = [{ id: 5, name: 'Bank rules', tags: [], owner_user_id: 1, version: 1, updated_at: null }]
+const BANK = { config_id: 7, name: 'Bank' }
+const RETAIL = { config_id: 12, name: 'Retail' }
+const LATE = { config_id: 20, name: 'Late' }
+const refuse = configs => ({ refused: 409, body: { ok: false, error: 'a config uses this; confirm to delete it', configs } })
+const queue = []
+serve((method, path) => {
+  const route = path.split('?')[0]
+  if (method === 'DELETE') return queue.shift() ?? { ok: true, configs: [] }
+  if (route === '/sources') return { items: SOURCES }
+  if (route === '/contexts') return { items: CONTEXTS }
+  return {}
+})
+const admin = { can_edit: true, is_admin: true }
+const editor = { can_edit: true, is_admin: false }
+const viewer = { can_edit: false, is_admin: false }
+const deletes = () => calls.filter(c => c.method === 'DELETE').map(c => c.path)
+const nameOf = node => textOf(node.children)
+const buttons = name => all('Button').filter(b => nameOf(b) === name)
+const dialog = () => {
+  if (!all('Dialog').length) return null
+  return { title: nameOf(all('DialogTitle')[0]), text: nameOf(all('DialogContentText')[0]),
+    focused: all('Button').filter(b => b.props.autoFocus).map(nameOf) }
+}
+const alerts = () => all('Alert').map(nameOf)
+const contains = (node, target) => node === target || (typeof node === 'object' && node.children.some(child => contains(child, target)))
+// A click on a row button reaches the row unless the handler stops it, as the browser does.
+async function press(button) {
+  let stopped = false
+  button.props.onClick({ stopPropagation: () => { stopped = true } })
+  if (!stopped) all('TableRow').find(row => contains(row, button)).props.onClick()
+  await settle()
+  return stopped
+}
+const out = value => console.log(JSON.stringify(value))
+"""
+
+
+@pytest.fixture(scope="module")
+def pages(tmp_path_factory):
+    return test_ui_review.build_bundle(tmp_path_factory, PAGES_ENTRIES, PAGES_WORLD)
+
+
+def test_sources_delete_button_is_for_admins_and_stops_the_row_toggle(pages):
+    seen = pages("""
+const counts = {}
+for (const [name, me] of [['editor', editor], ['viewer', viewer]]) {
+  await mount(SourcesPage, { me })
+  counts[name] = buttons('Delete').length
+}
+await mount(SourcesPage, { me: admin })
+const found = buttons('Delete')
+const [idle, syncing] = found
+const stopped = await press(idle)
+out({ counts, admin: found.length, disabled: [idle.props.disabled, syncing.props.disabled], stopped,
+  expanded: all('Link').map(link => link.props['aria-expanded']), deletes: deletes() })
+""")
+    assert seen["counts"] == {"editor": 0, "viewer": 0} and seen["admin"] == 2
+    assert seen["disabled"] == [False, True]
+    assert seen["stopped"] is True and seen["expanded"] == [False, False]
+    assert seen["deletes"] == ["/sources/1"]
+
+
+def test_sources_delete_opens_the_warning_on_a_refusal_with_configs_and_confirms_the_shown_list(pages):
+    seen = pages("""
+queue.push(refuse([BANK, RETAIL]), refuse([BANK, LATE]))
+await mount(SourcesPage, { me: admin })
+await press(buttons('Delete')[0])
+const first = dialog()
+await buttons('Delete anyway')[0].props.onClick()
+await settle()
+const second = dialog()
+await buttons('Delete anyway')[0].props.onClick()
+await settle()
+out({ first, second, done: dialog(), alerts: alerts(), deletes: deletes() })
+""")
+    assert seen["first"]["title"] == "Delete source?" and seen["first"]["focused"] == ["Keep"]
+    assert seen["first"]["text"].startswith("Docs is used by the current version of Bank, Retail.")
+    assert seen["second"]["text"].startswith("Docs is used by the current version of Bank, Late.")
+    assert seen["done"] is None and seen["alerts"] == []
+    assert seen["deletes"] == ["/sources/1", "/sources/1?confirm=true&configs=7,12",
+                               "/sources/1?confirm=true&configs=7,20"]
+
+
+def test_keep_closes_the_delete_warning_and_sends_nothing(pages):
+    seen = pages("""
+queue.push(refuse([BANK]))
+await mount(SourcesPage, { me: admin })
+await press(buttons('Delete')[0])
+const before = deletes().length
+await buttons('Keep')[0].props.onClick()
+await settle()
+out({ dialog: dialog(), requests: deletes().length - before })
+""")
+    assert seen == {"dialog": None, "requests": 0}
+
+
+def test_sources_warning_says_current_version_and_new_version(pages):
+    seen = pages("""
+queue.push(refuse([BANK, RETAIL]))
+await mount(SourcesPage, { me: admin })
+await press(buttons('Delete')[0])
+out(dialog())
+""")
+    assert seen["text"] == (
+        "Docs is used by the current version of Bank, Retail. Deleting it removes the source from those configs: "
+        "each one gets a new version. Earlier versions and finished runs keep it. The files and the index stay in "
+        "the project.")
+
+
+def test_a_refusal_without_configs_shows_the_page_alert_and_no_dialog(pages):
+    seen = pages("""
+queue.push({ refused: 409, body: { ok: false, error: 'a sync is running' } })
+await mount(SourcesPage, { me: admin })
+await press(buttons('Delete')[0])
+out({ dialog: dialog(), alerts: alerts() })
+""")
+    assert seen == {"dialog": None, "alerts": ["a sync is running"]}
+
+
+def run_delete_helpers(expression):
+    """Evaluate ``expression`` with the helpers of ``lib/sourceDelete.js`` in node and return its JSON."""
+    node = shutil.which("node")
+    if not node or not (SRC / "lib" / "sourceDelete.js").is_file():
+        pytest.skip("node or the UI source is missing")
+    script = (f"import {{ deleteSourcePath, deleteWarningText }} from '{(SRC / 'lib' / 'sourceDelete.js').as_uri()}';"
+              f"console.log(JSON.stringify({expression}))")
+    done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60,
+                          check=False)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+CONFIGS = "[{config_id: 7, name: 'Bank'}, {config_id: 12, name: 'Retail'}]"
+
+
+@pytest.mark.parametrize("arguments, expected", [
+    ("5, null", "/sources/5"),
+    ("5, []", "/sources/5"),
+    (f"5, {CONFIGS}", "/sources/5?confirm=true&configs=7,12"),
+    ("5, [{config_id: 9, name: 'One'}]", "/sources/5?confirm=true&configs=9"),
+], ids=["first_call", "empty_list", "confirm_with_the_shown_list", "one_config"])
+def test_delete_path_sends_the_confirm_only_with_the_list_the_warning_showed(arguments, expected):
+    assert run_delete_helpers(f"deleteSourcePath({arguments})") == expected
+
+
+def test_delete_warning_names_every_config_and_says_the_current_version_and_the_new_version():
+    text = run_delete_helpers(f"deleteWarningText({{name: 'Policies', configs: {CONFIGS}}})")
+    assert text.startswith("Policies is used by the current version of Bank, Retail.")
+    assert "each one gets a new version" in text and "Earlier versions and finished runs keep it" in text
+    assert "which source" not in text and "first source" not in text
+
+
+def test_delete_warning_keeps_markup_in_a_name_as_plain_text():
+    text = run_delete_helpers("deleteWarningText({name: '<b>S</b>', configs: [{config_id: 1, name: '<i>C</i>'}]})")
+    assert text.startswith("<b>S</b> is used by the current version of <i>C</i>.")
 
 
 def test_file_upload_is_only_for_uploaded_files_sources():

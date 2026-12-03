@@ -26,6 +26,7 @@ from ..contexts.service import (
     current_version_ids,
     flush_version,
     latest_config_version,
+    latest_config_versions,
     validate_config_contexts,
 )
 from ..db.base import utcnow
@@ -40,6 +41,7 @@ MAX_EXCLUSIONS = 200
 MAX_EXCLUSION_CHARS = 2000
 MAX_NOTE_CHARS = 500
 MAX_REFERENCES = 10
+MAX_CONFIG_IDS = 500
 ANSWER_SETTING_KEYS = ("max_references", "show_suggestions")
 VERSION_FIELDS = frozenset({"sources", "exclusions", "guidance", "overall_context_ids", "group_contexts",
                             "answer_settings", "change_note"})
@@ -210,6 +212,50 @@ def copy_config(session: Session, project_id: int, user_id: int | None, source: 
         values = {field: deepcopy(getattr(latest, field)) for field in COPIED_FIELDS}
         _write_version(session, project_id, user_id, copy, {**values, "change_note": f"copied from version {latest.version}"})
     return copy
+
+
+def version_source_ids(version: ConfigVersion) -> list[int]:
+    """The source ids a version lists, in its order. The one place that reads the ``sources`` column."""
+    return [int(i) for i in version.sources or []]
+
+
+def sources_used_by(session: Session, project_id: int, source_id: int) -> list[dict[str, Any]]:
+    """Live configs whose current version lists the source; older versions never count."""
+    return [{"config_id": version.config_id, "name": name}
+            for version, name in latest_config_versions(session, project_id) if source_id in version_source_ids(version)]
+
+
+def parse_config_ids(raw: str) -> list[int]:
+    """The ``configs`` query value of a source delete: a comma list of ids, digits only, at most ``MAX_CONFIG_IDS``.
+
+    The route reads a missing or empty value as an empty list and calls this only for a non-empty one. Anything else
+    is refused, never guessed, so a confirm always names the configs the admin saw. A part is cut at
+    the digits of ``MAX_ID`` before ``int`` runs, because a very long digit string makes ``int`` raise.
+    """
+    parts = raw.split(",")
+    if len(parts) > MAX_CONFIG_IDS or not all(
+            part.isascii() and part.isdigit() and len(part) <= len(str(MAX_ID)) for part in parts):
+        raise ConfigError(f"configs must be a comma list of at most {MAX_CONFIG_IDS} positive numbers up to {MAX_ID}")
+    return _int_list([int(part) for part in parts], "configs", MAX_CONFIG_IDS)
+
+
+def remove_source_from_configs(session: Session, project_id: int, user_id: int | None, source: Source,
+                               config_ids: list[int]) -> None:
+    """Give each named config a new version that is a copy of its current one without the source.
+
+    The other sources keep their order. Exclusions are copied as they are: they hold text only and name no source.
+    Raises ``VersionConflict`` when a save of the same config wins the race; the session is rolled back then.
+    """
+    configs = session.execute(scoped_select(Config, project_id, Config.id.in_(config_ids), Config.is_deleted.is_(False))
+                              .order_by(Config.id)).scalars().all()
+    for config in configs:
+        latest = latest_config_version(session, project_id, config)
+        if latest is None:
+            continue
+        values = {field: deepcopy(getattr(latest, field)) for field in COPIED_FIELDS}
+        values["sources"] = [i for i in version_source_ids(latest) if i != source.id]
+        values["change_note"] = f"source {source.name} deleted"[:MAX_NOTE_CHARS]
+        _write_version(session, project_id, user_id, config, values)
 
 
 def default_answer_settings(session: Session, project_id: int) -> dict[str, Any]:

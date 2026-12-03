@@ -22,7 +22,8 @@ POST /backend/sources/<id>/files           register files the browser uploaded t
 POST /backend/sources/<id>/sync            start index_data; returns at once ({clean?, mcp_tokens?}: the
                                            signed-in user's Microsoft tokens, passed on and never stored)
 GET  /backend/sources/<id>/syncs           sync history
-DELETE /backend/sources/<id>               admin: soft delete (toolkit and bucket kept)
+DELETE /backend/sources/<id>               admin: soft delete (toolkit and bucket kept); ?confirm=true&configs=<ids>
+                                           when a config uses it; the source leaves those configs
 """
 
 import flask
@@ -30,6 +31,8 @@ from sqlalchemy import func, select
 
 from pylon.core.tools import log, web
 
+from ..core.configs.service import ConfigError, parse_config_ids, remove_source_from_configs, sources_used_by
+from ..core.contexts.service import VersionConflict
 from ..core.db.base import utcnow
 from ..core.db.models import Source, SourceSync
 from ..core.db.scoped import scoped_get, scoped_select
@@ -43,6 +46,7 @@ from ..core.sources.service import (
 from ..web.auth import current_actor
 from ..web.platform import NoSession
 from .api import _error, _json_body
+from .contexts import CONFLICT_MESSAGE
 
 MAX_FILES_PER_UPLOAD = 100
 
@@ -281,15 +285,34 @@ class Route:
 
     @web.route("/backend/sources/<int:source_id>", methods=["DELETE"])
     def api_source_delete(self, source_id):
+        """Soft delete. A config whose current version lists the source refuses the first call (409 with the
+        configs); the confirm names the configs the admin saw and gives each a new version without the source."""
         actor = current_actor()   # admin-only (guard)
+        confirmed = flask.request.args.get("confirm") == "true"
+        raw_configs = flask.request.args.get("configs")
         with self.session_factory() as session:
             source = scoped_get(session, Source, actor.project_id, source_id)
             if source is None or source.is_deleted:
                 return _error(404, "not found")
             if is_syncing(source):
                 return _error(409, "a sync is running")
+            try:
+                seen = set(parse_config_ids(raw_configs)) if raw_configs else set()
+            except ConfigError as exc:
+                return _error(400, str(exc))
+            users = sources_used_by(session, actor.project_id, source.id)
+            if users and not (confirmed and {u["config_id"] for u in users} <= seen):
+                return _error(409, "a config uses this source; confirm to delete it", configs=users)
+            try:
+                remove_source_from_configs(session, actor.project_id, actor.user_id, source,
+                                           [u["config_id"] for u in users])
+            except VersionConflict:
+                session.rollback()
+                return _error(409, CONFLICT_MESSAGE)
             source.is_deleted = True
             source.enabled = False
             source.updated_at = utcnow()
             session.commit()
-        return {"ok": True}
+        log.info("project %s: source %s deleted by user %s, removed from %s config(s)", actor.project_id, source_id,
+                 actor.user_id, len(users))
+        return {"ok": True, "configs": users}

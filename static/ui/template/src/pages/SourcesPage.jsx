@@ -4,12 +4,14 @@ import {
 } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
 import AddSourceCard from '../components/AddSourceCard.jsx'
+import DeleteNotice from '../components/DeleteNotice.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import SourceDetail from '../components/SourceDetail.jsx'
 import { ToneChip } from '../components/StatusChip.jsx'
-import { ACCESS_DENIED_MESSAGE, apiGet, apiPost } from '../lib/api.js'
+import { ACCESS_DENIED_MESSAGE, apiDelete, apiGet, apiPost } from '../lib/api.js'
 import { formatDate, formatLabel } from '../lib/format.js'
 import { syncPayload } from '../lib/oauthTokens.js'
+import { deleteSourcePath, deleteWarningText } from '../lib/sourceDelete.js'
 import { isSyncStillRunning } from '../lib/syncState.js'
 
 const DESCRIPTION = 'Where answers come from. Shared by every config in this project.'
@@ -43,6 +45,7 @@ export default function SourcesPage({ me }) {
   const [selectedId, setSelectedId] = useState(null)
   const [adding, setAdding] = useState(false)
   const [actionError, setActionError] = useState(null)
+  const [refusal, setRefusal] = useState(null)
   // Sources whose sync request is still open: the row reads "Sync running" before the list shows the flag.
   const [posting, setPosting] = useState(() => new Set())
 
@@ -83,6 +86,24 @@ export default function SourcesPage({ me }) {
     load()
   }
 
+  // The first call asks; a 409 that lists configs opens the warning. The confirm sends the ids the warning showed,
+  // so a config added after that is refused again with the new list.
+  async function remove(source, confirmed) {
+    setActionError(null)
+    try {
+      await apiDelete(deleteSourcePath(source.id, confirmed ? source.configs : null))
+      setRefusal(null)
+      if (selectedId === source.id) setSelectedId(null)
+    } catch (error) {
+      if (error.status === 409 && error.body?.configs) setRefusal({ id: source.id, name: source.name, configs: error.body.configs })
+      else {
+        setRefusal(null)
+        setActionError(error.message)
+      }
+    }
+    load()
+  }
+
   function created(source) {
     setAdding(false)
     setSelectedId(source.id)
@@ -99,6 +120,13 @@ export default function SourcesPage({ me }) {
       />
       {adding && <AddSourceCard onCreated={created} onCancel={() => setAdding(false)} />}
       {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)} sx={{ mb: 2 }}>{actionError}</Alert>}
+      {refusal && (
+        <DeleteNotice
+          title="Delete source?"
+          text={deleteWarningText(refusal)}
+          onConfirm={() => remove(refusal, true)} onCancel={() => setRefusal(null)}
+        />
+      )}
       {state.status === 'loading' && (
         <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary' }}>
           <CircularProgress size={16} aria-hidden /> Loading sources
@@ -149,6 +177,11 @@ export default function SourcesPage({ me }) {
                           <Button size="small" variant="text" disabled={isSyncing(source) || posting.has(source.id)} onClick={event => { event.stopPropagation(); void sync(source.id) }}>
                             Sync now
                           </Button>
+                          {me.is_admin && (
+                            <Button size="small" variant="text" color="error" disabled={isSyncing(source) || posting.has(source.id)} onClick={event => { event.stopPropagation(); void remove(source, false) }}>
+                              Delete
+                            </Button>
+                          )}
                         </TableCell>
                       )}
                     </TableRow>

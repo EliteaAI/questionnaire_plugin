@@ -9,6 +9,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from plugins.questionnaire_plugin.tests.unit.test_ui_review import build_bundle
+from plugins.questionnaire_plugin.tests.unit.test_ui_sources_page import (
+    PAGES_ENTRIES,
+    PAGES_WORLD,
+)
 
 SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
 
@@ -111,13 +116,42 @@ def test_contexts_page_viewer_reads_the_text_in_a_form_without_save():
     assert "'Owner'" in source and "context.owner_user_id" in source
 
 
-def test_contexts_delete_warning_is_a_dialog_with_focus_on_keep():
-    source = ui_source("pages/ContextsPage.jsx")
-    notice = source[source.index("function DeleteNotice("):source.index("export default function ContextsPage")]
-    assert "<Dialog open" in notice and "Delete context?" in notice
-    assert re.search(r"<Button autoFocus onClick=\{onCancel\}>Keep</Button>", notice)
-    assert "autoFocus" not in notice.replace("<Button autoFocus onClick={onCancel}>Keep</Button>", "")
-    assert "onClick={onConfirm}>Delete anyway" in notice
+@pytest.fixture(scope="module")
+def pages(tmp_path_factory):
+    return build_bundle(tmp_path_factory, PAGES_ENTRIES, PAGES_WORLD)
+
+
+def test_delete_warning_is_one_shared_dialog_with_focus_on_keep(pages):
+    seen = pages("""
+queue.push(refuse([BANK, RETAIL]))
+await mount(ContextsPage, { me: admin })
+await buttons('Delete')[0].props.onClick()
+await settle()
+const contexts = dialog()
+await buttons('Delete anyway')[0].props.onClick()
+await settle()
+const closed = dialog()
+queue.push(refuse([BANK]))
+await buttons('Delete')[0].props.onClick()
+await settle()
+await buttons('Keep')[0].props.onClick()
+await settle()
+const kept = dialog()
+queue.push(refuse([BANK]))
+await mount(SourcesPage, { me: admin })
+await buttons('Delete')[0].props.onClick({ stopPropagation: () => {} })
+await settle()
+out({ contexts, closed, kept, sources: dialog(), deletes: deletes() })
+""")
+    assert seen["contexts"] == {
+        "title": "Delete context?",
+        "text": ("Bank rules is used by Bank, Retail. Those configs keep the name of the deleted context, and a run "
+                 "that starts with it is refused until the config is fixed."),
+        "focused": ["Keep"],
+    }
+    assert seen["closed"] is None and seen["kept"] is None
+    assert seen["sources"]["title"] == "Delete source?" and seen["sources"]["focused"] == ["Keep"]
+    assert seen["deletes"][:2] == ["/contexts/5", "/contexts/5?confirm=true"]
 
 
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])
