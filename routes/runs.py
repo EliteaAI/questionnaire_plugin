@@ -390,7 +390,7 @@ class Route:
         actor = current_actor()
         limit, offset = clamp_page(flask.request.args.get("limit"), flask.request.args.get("offset"))
         with self.session_factory() as session:
-            run = _run_or_404(session, actor, run_id)
+            run = run_or_404(session, actor, run_id)
             if source_id not in {int(s) for s in run.source_ids or []}:
                 return _error(404, "the run does not use this source")
             entry = (run.sources_snapshot or {}).get(str(source_id)) or {}
