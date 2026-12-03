@@ -6,7 +6,7 @@ import io
 
 import pytest
 from cryptography.fernet import Fernet
-from sqlalchemy import event
+from sqlalchemy import event, text
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
@@ -904,14 +904,15 @@ def test_clone_of_a_reviewed_run_copies_the_question_list(env):
     rid = _reviewed_run(c, fake, sf)
     body = _clone(c, rid)
     assert body["progress"].get("review_questions") is None
-    assert body["progress"]["total"] == 4 and body["progress"]["extraction"]["copied_from"] == rid
+    assert body["progress"].get("total", 0) == 0 and body["progress"]["extraction"]["copied_from"] == rid
+    assert body["progress"]["extraction"]["questions"] == 4
     assert (body["language"], body["review_language"]) == ("de", "fr")
     assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
     with sf() as s:
         clone = s.get(Run, body["id"])
         assert clone.progress["extraction"] == {"files_done": ["a.xlsx"], "skipped": [{"reason": "heading"}],
                                                 "skipped_total": 3, "questions": 4, "copied_from": rid}
-        assert clone.progress["total"] == 4 and "model_calls" not in clone.progress and "answered" not in clone.progress
+        assert "total" not in clone.progress and "model_calls" not in clone.progress and "answered" not in clone.progress
         assert clone.review_group_contexts == {"Vendor": [11]} and clone.language == "de"
         rows = {r.ordinal: r for r in s.query(RunQuestion).filter_by(run_id=clone.id)}
         assert rows[4].duplicate_of_id == rows[1].id and rows[3].excluded_by_user is True
@@ -924,7 +925,8 @@ def test_clone_with_review_questions_copies_the_list_and_keeps_the_flag(env):
     c, fake, sf = env
     rid = _reviewed_run(c, fake, sf)
     body = _clone(c, rid, {"review_questions": True})
-    assert body["progress"]["review_questions"] is True and body["progress"]["total"] == 4
+    assert body["progress"]["review_questions"] is True and body["progress"].get("total", 0) == 0
+    assert body["progress"]["extraction"]["questions"] == 4
     assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
 
 
@@ -935,7 +937,8 @@ def test_clone_of_an_unconfirmed_list_is_held_for_review_again(env, status, held
     rid = _reviewed_run(c, fake, sf, status=status)
     body = _clone(c, rid)
     assert (body["progress"].get("review_questions") is True) is held
-    assert body["progress"]["total"] == 4 and body["progress"]["extraction"]["copied_from"] == rid
+    assert body["progress"].get("total", 0) == 0 and body["progress"]["extraction"]["questions"] == 4
+    assert body["progress"]["extraction"]["copied_from"] == rid
     assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
 
 
@@ -1041,9 +1044,31 @@ def test_clone_copies_a_long_list_in_order_with_its_links(env):
         s.commit()
     body = _clone(c, rid)
     copied = _rows_of(sf, body["id"])
-    assert len(copied) == count and body["progress"]["total"] == count
+    assert len(copied) == count and body["progress"].get("total", 0) == 0
+    assert body["progress"]["extraction"]["questions"] == count
     assert copied == _rows_of(sf, rid)
     assert [row[-1] for row in copied[:4]] == [None, 1, None, 3]
+
+
+def test_clone_skips_a_duplicate_mark_whose_target_is_not_among_the_copied_rows(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    engine = sf().get_bind()
+
+    def lose_a_target(conn, cursor, statement, parameters, context, executemany):
+        # Another writer removes the copy of row 1 between the INSERT and the read of the duplicate marks.
+        if statement.lstrip().upper().startswith("INSERT INTO RUN_QUESTION"):
+            conn.execute(text("DELETE FROM run_question WHERE ordinal = 1 AND run_id <> :rid"), {"rid": rid})
+
+    event.listen(engine, "after_cursor_execute", lose_a_target)
+    try:
+        created = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR))
+    finally:
+        event.remove(engine, "after_cursor_execute", lose_a_target)
+    assert created.status_code == 201, created.get_json()
+    with sf() as s:
+        rows = {r.ordinal: r for r in s.query(RunQuestion).filter_by(run_id=created.get_json()["id"])}
+    assert 1 not in rows and rows[4].duplicate_of_id is None
 
 
 @pytest.mark.parametrize("case", ["edited", "version_zero", "deleted"])

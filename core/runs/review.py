@@ -641,8 +641,10 @@ def copy_question_list(session: Session, project_id: int, original: Run, clone: 
 
     Returns how many rows it copied; 0 means the clone extracts again, which is the case when the extraction of the
     original stopped early, no row is left to answer, or the list was never held for review. ``original`` is only
-    read. Each row keeps every column but its id, so edits, merges, splits, exclusions, notes and attached
-    contexts stay, and a duplicate mark points at the copy of its target. The clone also takes the answer language
+    read; its row is locked until the caller commits, so a review write waits and the copy sees one list. Each
+    row keeps every column but its id, so edits, merges, splits, exclusions, notes and attached contexts stay, and a
+    duplicate mark points at the copy of its target (a mark whose target is not among the copied rows stays empty).
+    The clone does not set ``total``: the worker sets it when the clone starts. The clone also takes the answer language
     and the group contexts of the review; the lock and the revision start free, at 0. A list that nobody confirmed
     yet (the original still waits in review) is held for review again in the clone, so the clone stops before it
     answers. The caller flushed ``clone`` and commits.
@@ -650,7 +652,11 @@ def copy_question_list(session: Session, project_id: int, original: Run, clone: 
     lean: two statements in the request (one INSERT from SELECT, one bulk UPDATE of the duplicate marks); move to
     the worker when a list passes 20,000 rows.
     """
-    if not _reusable_list(session, project_id, original):
+    # The lock is taken before any read of the list, so an editor of the original cannot change it between the
+    # statements below; populate_existing refreshes ``original`` to the state at the lock.
+    locked = session.execute(scoped_select(Run, project_id, Run.id == original.id).with_for_update()
+                             .execution_options(populate_existing=True)).scalar_one_or_none()
+    if locked is None or not _reusable_list(session, project_id, original):
         return 0
     table = RunQuestion.__table__
     wanted = [literal(clone.id), *(table.c[name] for name in _COPIED_COLUMNS)]
@@ -665,11 +671,13 @@ def copy_question_list(session: Session, project_id: int, original: Run, clone: 
     if links:
         clone_ids = dict(session.execute(select(RunQuestion.ordinal, RunQuestion.id).where(
             RunQuestion.project_id == project_id, RunQuestion.run_id == clone.id)).all())
-        session.execute(update(RunQuestion), [{"id": clone_ids[ordinal], "duplicate_of_id": clone_ids[of]}
-                                              for ordinal, of in links])
+        marks = [{"id": clone_ids[ordinal], "duplicate_of_id": clone_ids[of]}
+                 for ordinal, of in links if ordinal in clone_ids and of in clone_ids]
+        if marks:
+            session.execute(update(RunQuestion), marks)
     extraction = original.progress["extraction"]
     unconfirmed = {REVIEW_FLAG: True} if original.status == lifecycle.REVIEW_PENDING else {}
-    clone.progress = {**(clone.progress or {}), **unconfirmed, "total": copied, "extraction": {
+    clone.progress = {**(clone.progress or {}), **unconfirmed, "extraction": {
         "files_done": list(extraction["files_done"]), "skipped": list(extraction.get("skipped") or []),
         "skipped_total": int(extraction.get("skipped_total", 0)), "questions": copied, "copied_from": original.id}}
     clone.language, clone.review_language = original.language, original.review_language

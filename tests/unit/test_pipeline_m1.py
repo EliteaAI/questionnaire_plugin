@@ -665,7 +665,9 @@ def _messages(session_factory, run_id):
 def test_clone_of_a_reviewed_run_answers_the_copied_list_without_extraction_or_review(session_factory, sqlite_url):
     srv = services(xlsx=sample_questionnaire_workbook(rows_per_sheet=2))
     run_id, clone_id = _clone_of_reviewed_run(session_factory, sqlite_url, srv)
-    calls_before = len(srv.llm.calls)
+    downloads_before = len([c for c in srv.platform.calls if c[0] == "download_artifact"])
+    with session_factory() as s:
+        assert s.get(Run, clone_id).progress.get("total", 0) == 0
     assert _drive(session_factory, clone_id, srv) == lifecycle.FINISHED
     with session_factory() as s:
         clone = s.get(Run, clone_id)
@@ -676,9 +678,7 @@ def test_clone_of_a_reviewed_run_answers_the_copied_list_without_extraction_or_r
         assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 4
     messages = _messages(session_factory, clone_id)
     assert not [m for m in messages if "questions extracted" in m or "ready for review" in m] and messages[-1] == "run finished"
-    extraction_calls = [c for c in srv.llm.calls[calls_before:] if "Evidence:" not in c[-1]["content"]
-                        and "Is the edited policy signed?" not in c[-1]["content"]]
-    assert not [c for c in extraction_calls if "Is the excluded row asked?" in c[-1]["content"]]
+    assert len([c for c in srv.platform.calls if c[0] == "download_artifact"]) == downloads_before
     prompts = "\n".join(c[-1]["content"] for c in _answer_calls(srv)[-3:])
     assert "Is the edited policy signed?" in prompts and "Is the excluded row asked?" not in prompts
 
@@ -690,6 +690,7 @@ def test_clone_that_asks_for_review_holds_the_copied_list_then_answers_after_con
     with session_factory() as s:
         clone = s.get(Run, clone_id)
         assert clone.progress["total"] == 4 and clone.progress["review_questions"] is True
+        assert clone.progress["extraction"]["questions"] == 4
         assert s.query(RunAnswer).filter_by(run_id=clone_id).count() == 0
         clone.status, clone.stage, clone.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
         s.commit()
