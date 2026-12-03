@@ -1292,7 +1292,7 @@ out({{ again, fixed, starts: starts().length }})
     assert seen == {"again": True, "fixed": False, "starts": 1}
 
 
-# The release that a review sends when it is left waits for the claim and the write in flight, but never longer than
+# The release that a review sends when it is left waits for the claim and the writes in flight, but never longer than
 # the limit. The timer of the limit is held back here so that a test does not wait ten seconds.
 LIMIT = """
 const limits = []
@@ -1344,6 +1344,57 @@ out({ early, unlocks: posts('unlock').length, cleared: limits[0].cleared, order 
     assert seen["early"] == {"unlocks": 0, "timers": 1}
     assert seen["unlocks"] == 1 and seen["cleared"] is True
     assert seen["order"] == ["lock", "exclude", "unlock"]
+
+
+# The language picker and the table write on their own, so both can have a write in flight and either can end first.
+TWO_WRITES = """
+let endLanguage, endTable
+const startBoth = async () => {
+  world.refuse['POST /runs/7/language'] = new Promise(resolve => { endLanguage = () => resolve({}) })
+  await change(field('run-language'), 'fr')
+  world.refuse['POST /runs/7/review/exclude'] = new Promise(resolve => { endTable = () => resolve({}) })
+  await exclude()
+}
+"""
+END_ORDERS = pytest.mark.parametrize("order", ["[endTable, endLanguage]", "[endLanguage, endTable]"],
+                                     ids=["table-ends-first", "picker-ends-first"])
+
+
+@END_ORDERS
+def test_confirm_waits_until_every_write_in_flight_ends(bundle, order):
+    seen = bundle(LIMIT + TWO_WRITES + f"""
+await open()
+const confirm = () => button('{CONFIRM}').props.disabled
+await startBoth()
+const [first, second] = {order}
+first()
+await settle()
+const oneLeft = confirm()
+second()
+await settle()
+out({{ oneLeft, noneLeft: confirm() }})
+""")
+    assert seen == {"oneLeft": True, "noneLeft": False}
+
+
+@END_ORDERS
+def test_a_leaving_review_releases_only_after_every_write_in_flight_ends(bundle, order):
+    seen = bundle(LIMIT + TWO_WRITES + f"""
+await open()
+await exclude()
+await startBoth()
+const [first, second] = {order}
+first()
+await settle()
+await unmount()
+const early = posts('unlock').length
+second()
+await settle()
+const order = calls.filter(c => c.method === 'POST').map(c => c.path.split('?')[0].split('/').at(-1))
+out({{ early, unlocks: posts('unlock').length, cleared: limits[0].cleared, order }})
+""")
+    assert (seen["early"], seen["unlocks"], seen["cleared"]) == (0, 1, True)
+    assert seen["order"] == ["lock", "exclude", "language", "exclude", "unlock"]
 
 
 def test_a_write_that_never_answers_delays_the_release_only_until_the_limit(bundle):

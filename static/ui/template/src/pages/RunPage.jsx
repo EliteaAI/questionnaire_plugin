@@ -23,7 +23,7 @@ const POLL_MS = 3000
 const NOTICES = { pause: 'Pause requested. It takes effect between batches.', cancel: 'Cancel requested. Finished answers are kept.' }
 // Well inside the lifetime of the lock (REVIEW_LOCK_SECONDS in core/runs/review.py).
 const LOCK_MS = 45000
-// The longest a leaving review waits for its claim and its write before it releases the lock. A request that never
+// The longest a leaving review waits for its claim and its writes before it releases the lock. A request that never
 // answers must not hold back the claim of the next review.
 const RELEASE_WAIT_MS = 10000
 // The release by the review that was left last. It outlives the page, because the next claim must reach the server
@@ -31,21 +31,24 @@ const RELEASE_WAIT_MS = 10000
 let releasing = Promise.resolve()
 
 // The review of the extracted questions. An editor holds the edit lock while this is on screen. A viewer takes no
-// lock and reads the review again instead. Confirm waits while the table writes, so it never overtakes a change, and
-// while the summary or the rows are not read. It sends the revision of the summary read; the server refuses a
-// revision that is not the current one, so a list that changed after the read is never confirmed. The language of the
-// review is changed here and not above the section, because only this component holds the revision of the last read.
-// Cancel is the way out of the review without answering; it needs no lock and no revision, so it stays active while
-// another editor holds the lock.
+// lock and reads the review again instead. Confirm waits while the table or the language picker writes, so it never
+// overtakes a change, and while the summary or the rows are not read. It sends the revision of the summary read; the
+// server refuses a revision that is not the current one, so a list that changed after the read is never confirmed. The
+// language of the review is changed here and not above the section, because only this component holds the revision of
+// the last read. Cancel is the way out of the review without answering; it needs no lock and no revision, so it stays
+// active while another editor holds the lock.
 function ReviewSection({ runId, me, language, languageEditable, busy, onConfirm, onCancel, onClosed, onRunChanged }) {
   const [writing, setWriting] = useState(false)
-  // Ends when the write that is in flight ends, so a review that is left during a write releases the lock after it.
+  // The table and the picker write on their own, so the writes in flight are counted.
+  const writes = useRef(0)
+  // Ends when no write is in flight any more, so a review that is left during a write releases the lock after it.
   const writeEnd = useRef(Promise.resolve())
   const endWrite = useRef(null)
   const onBusy = useCallback(on => {
-    setWriting(on)
-    if (on) writeEnd.current = new Promise(resolve => { endWrite.current = resolve })
-    else endWrite.current?.()
+    writes.current += on ? 1 : -1
+    setWriting(writes.current > 0)
+    if (on && writes.current === 1) writeEnd.current = new Promise(resolve => { endWrite.current = resolve })
+    else if (writes.current === 0) endWrite.current?.()
   }, [])
   const [rowsUnread, setRowsUnread] = useState(true)
   const [review, setReview] = useState(null)
@@ -109,7 +112,7 @@ function ReviewSection({ runId, me, language, languageEditable, busy, onConfirm,
       clearInterval(timer)
       window.removeEventListener('pagehide', leave)
       window.removeEventListener('pageshow', restore)
-      // Released after the claim and the write in flight, which would otherwise take the lock again or change the
+      // Released after the claim and the writes in flight, which would otherwise take the lock again or change the
       // list without it. Past RELEASE_WAIT_MS the release goes out anyway.
       let limit
       const expired = new Promise(resolve => { limit = setTimeout(resolve, RELEASE_WAIT_MS) })
