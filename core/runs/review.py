@@ -661,8 +661,11 @@ def copy_question_list(session: Session, project_id: int, original: Run, clone: 
     table = RunQuestion.__table__
     wanted = [literal(clone.id), *(table.c[name] for name in _COPIED_COLUMNS)]
     rows = (RunQuestion.project_id == project_id, RunQuestion.run_id == original.id)
-    copied = int(session.execute(insert(RunQuestion).from_select(
-        ["run_id", *_COPIED_COLUMNS], select(*wanted).where(*rows).order_by(RunQuestion.ordinal))).rowcount or 0)
+    session.execute(insert(RunQuestion).from_select(
+        ["run_id", *_COPIED_COLUMNS], select(*wanted).where(*rows).order_by(RunQuestion.ordinal)))
+    # The rows are counted, not read from the INSERT: some drivers report -1 as the row count of an INSERT from SELECT.
+    copied = int(session.execute(select(func.count()).select_from(RunQuestion).where(
+        RunQuestion.project_id == project_id, RunQuestion.run_id == clone.id)).scalar_one())
     if not copied:
         return 0
     target = aliased(RunQuestion)

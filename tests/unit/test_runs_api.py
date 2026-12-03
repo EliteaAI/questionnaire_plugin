@@ -3,10 +3,13 @@ answers paging, exports; authorization for owner/editor, viewer, foreign project
 
 import datetime as dt
 import io
+from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import event, text
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import Insert
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
@@ -919,6 +922,26 @@ def test_clone_of_a_reviewed_run_copies_the_question_list(env):
         assert {r.run_id for r in rows.values()} == {clone.id} and {r.project_id for r in rows.values()} == {P1}
         assert [e.message for e in s.query(RunEvent).filter_by(run_id=clone.id).order_by(RunEvent.id)] == [
             f"run created as a clone of #{rid}", f"4 questions copied from #{rid}"]
+        stored = len(rows)
+    assert stored == 4 and body["progress"]["extraction"]["questions"] == stored
+
+
+def test_clone_counts_the_copied_rows_when_the_driver_reports_no_row_count_for_insert_from_select(env, monkeypatch):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    run_statement = Session.execute
+
+    def execute_without_insert_count(self, statement, *args, **kwargs):
+        result = run_statement(self, statement, *args, **kwargs)
+        return SimpleNamespace(rowcount=-1) if isinstance(statement, Insert) else result
+
+    monkeypatch.setattr(Session, "execute", execute_without_insert_count)
+    body = _clone(c, rid)
+    stored = len(_rows_of(sf, body["id"]))
+    assert stored == 4 and body["progress"]["extraction"]["questions"] == stored
+    with sf() as s:
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=body["id"]).order_by(RunEvent.id)]
+    assert messages[-1] == f"{stored} questions copied from #{rid}"
 
 
 def test_clone_with_review_questions_copies_the_list_and_keeps_the_flag(env):
