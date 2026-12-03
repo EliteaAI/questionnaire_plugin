@@ -34,6 +34,7 @@ from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle, review
 from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import MAX_NAME_LENGTH, clamp_page, run_to_dict
+from ..core.sources.service import DECISION_LAST_INDEX, DECISION_LEFT_OUT, DECISION_SYNC_FAILED
 from ..web.auth import current_actor
 from ..web.platform import NoSession, current_session_material
 from .api import _error, _json_body, add_language_changed_at
@@ -290,6 +291,44 @@ class Route:
             _event(session, actor, run, f"run resumed at {run.stage or 'start'}")
             session.commit()
             body = _body(session, actor, run)
+        return body, 202
+
+    @web.route("/backend/runs/<int:run_id>/continue", methods=["POST"])
+    def api_run_continue(self, run_id):
+        """Go on after a source failed to sync: each failed source keeps its last index (``last_index``) or, with no
+        usable index, is left out (``left_out``), and the run answers from the rest. The run is marked stale."""
+        actor = current_actor()
+        with self.session_factory() as session:
+            run = run_or_404(session, actor, run_id)
+            # The row lock orders Continue against a Cancel that arrives at the same moment.
+            session.refresh(run, with_for_update=True)
+            if run.status != lifecycle.WAITING_USER:
+                return _error(409, f"run is {run.status}, only a run that waits for you continues")
+            if run.cancel_requested:
+                return _error(409, "a cancel was requested for this run")
+            snapshot = {key: dict(entry) if isinstance(entry, dict) else entry
+                        for key, entry in (run.sources_snapshot or {}).items()}
+            for entry in snapshot.values():
+                if isinstance(entry, dict) and entry.get("decision") == DECISION_SYNC_FAILED:
+                    if entry.get("reusable"):
+                        entry["decision"] = DECISION_LAST_INDEX
+                    else:
+                        entry.update(decision=DECISION_LEFT_OUT, index_name=None)
+            if not any(isinstance(entry, dict) and entry.get("index_name")
+                       and entry.get("decision") not in (DECISION_SYNC_FAILED, DECISION_LEFT_OUT)
+                       for entry in snapshot.values()):
+                return _error(409, "no source of this run has an index to answer from")
+            _capture_credential(self, actor, run)
+            run.sources_snapshot = snapshot
+            run.stale_sources = True
+            run.status = lifecycle.EXTRACTING
+            run.stage = lifecycle.EXTRACTING
+            run.queued_at = utcnow()
+            run.error = None
+            _event(session, actor, run, "run continued with the sources that have an index")
+            session.commit()
+            body = _body(session, actor, run)
+        log.info("project %s: run %s continued by user %s", actor.project_id, run_id, actor.user_id)
         return body, 202
 
     @web.route("/backend/runs/<int:run_id>/pause", methods=["POST"])

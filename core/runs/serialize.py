@@ -10,6 +10,9 @@ from ..db.models import Run
 from ..sources.service import (
     DECISION_CHECK_FAILED,
     DECISION_IN_USE,
+    DECISION_LAST_INDEX,
+    DECISION_LEFT_OUT,
+    DECISION_SYNC_FAILED,
     DECISION_TOOLKIT_INDEX,
     DECISION_UP_TO_DATE,
 )
@@ -27,13 +30,18 @@ def _iso(value: dt.datetime | None) -> str | None:
 UNCHANGED_DECISIONS = (DECISION_UP_TO_DATE, DECISION_TOOLKIT_INDEX)
 
 _REUSE_LINES = {DECISION_IN_USE: "another run is using the source, last index used",
-                DECISION_CHECK_FAILED: "change check failed, last index used"}
+                DECISION_CHECK_FAILED: "change check failed, last index used",
+                DECISION_LAST_INDEX: "sync failed, last index used",
+                DECISION_LEFT_OUT: "sync failed, left out"}
 
 
 def _source_line(entry: dict[str, Any]) -> str:
     """One line per source of the run, built here so the runs list and the run page read the same words."""
     name = str(entry.get("name") or "Source")
     decision = entry.get("decision")
+    if decision == DECISION_SYNC_FAILED:
+        # The text is one of the fixed FAILURE_TEXTS the stage saved, never the platform's own words.
+        return f"{name}: {entry.get('error') or 'the sync failed'}"
     if decision in _REUSE_LINES:
         return f"{name}: {_REUSE_LINES[decision]}"
     if decision in UNCHANGED_DECISIONS:
@@ -56,7 +64,8 @@ def sources_summary(snapshot: dict[str, Any] | None, source_ids: list[int] | Non
     unchanged = bool(entries) and complete and all(entry.get("decision") in UNCHANGED_DECISIONS for entry in entries)
     return {"up_to_date": unchanged, "title": "Sources up to date" if unchanged else "Sources synced",
             "lines": [_source_line(entry) for entry in entries],
-            "warnings": [_source_line(entry) for entry in entries if entry.get("decision") in _REUSE_LINES]}
+            "warnings": [_source_line(entry) for entry in entries
+                         if entry.get("decision") in _REUSE_LINES or entry.get("decision") == DECISION_SYNC_FAILED]}
 
 
 def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int | None = None,
