@@ -145,6 +145,40 @@ def _mapping_from_text(text):
     return mapping
 
 
+# The two helpers below take the module as first argument, like _fetch_gold_file: Pylon binds only the routes to the
+# module, so a helper that is a method of the route class does not exist on the module at run time.
+def _create_gold_set(module, actor, name, data, description, mapping):
+    with module.session_factory() as session:
+        try:
+            gold = load_gold_set(session, actor.project_id, name, data, description, mapping)
+        except GoldError as exc:
+            session.rollback()
+            return _error(400, str(exc))
+        session.commit()
+        body = {"id": gold.id, "name": gold.name,
+                "question_count": _question_count(session, actor.project_id, gold.id)}
+    log.info("project %s: gold set %s loaded by user %s", actor.project_id, body["id"], actor.user_id)
+    return body, 201
+
+
+def _gold_set_from_multipart(module, actor):
+    if flask.request.content_length and flask.request.content_length > MAX_GOLD_BYTES + 64 * 1024:
+        return _error(413, "file too large")
+    upload = flask.request.files.get("file")
+    name = (flask.request.form.get("name") or "").strip()
+    if upload is None:
+        return _error(400, "multipart field 'file' is required")
+    if not name or len(name) > MAX_NAME_LENGTH:
+        return _error(400, f"name is required and at most {MAX_NAME_LENGTH} characters")
+    if not (upload.filename or "").lower().endswith(".xlsx"):
+        return _error(400, "only .xlsx files are accepted")
+    mapping = _mapping_from_text(flask.request.form.get("mapping"))
+    data = upload.read(MAX_GOLD_BYTES + 1)
+    if len(data) > MAX_GOLD_BYTES:
+        return _error(413, "file too large")
+    return _create_gold_set(module, actor, name, data, None, mapping)
+
+
 class Route:
     @web.route("/backend/gold-sets", methods=["GET"])
     def api_gold_sets_list(self):
@@ -192,7 +226,7 @@ class Route:
     def api_gold_sets_create(self):
         actor = current_actor()
         if flask.request.mimetype == "multipart/form-data":
-            return self._gold_set_from_multipart(actor)
+            return _gold_set_from_multipart(self, actor)
         payload = _json_body()
         if (not isinstance(payload, dict) or not set(payload) <= {"name", "file", "mapping", "description"}
                 or not isinstance(payload.get("name"), str) or "file" not in payload):
@@ -204,41 +238,11 @@ class Route:
             return _error(400, f"description is text of at most {MAX_DESCRIPTION_LENGTH} characters")
         data, bucket, key = _fetch_gold_file(self, actor, payload["file"])
         try:
-            body = self._create_gold_set(actor, name, data, description, payload.get("mapping"))
+            body = _create_gold_set(self, actor, name, data, description, payload.get("mapping"))
         finally:
             # a refused file is deleted too: the admin uploads the corrected file again
             _delete_gold_file(self, actor, bucket, key)
         return body
-
-    def _gold_set_from_multipart(self, actor):
-        if flask.request.content_length and flask.request.content_length > MAX_GOLD_BYTES + 64 * 1024:
-            return _error(413, "file too large")
-        upload = flask.request.files.get("file")
-        name = (flask.request.form.get("name") or "").strip()
-        if upload is None:
-            return _error(400, "multipart field 'file' is required")
-        if not name or len(name) > MAX_NAME_LENGTH:
-            return _error(400, f"name is required and at most {MAX_NAME_LENGTH} characters")
-        if not (upload.filename or "").lower().endswith(".xlsx"):
-            return _error(400, "only .xlsx files are accepted")
-        mapping = _mapping_from_text(flask.request.form.get("mapping"))
-        data = upload.read(MAX_GOLD_BYTES + 1)
-        if len(data) > MAX_GOLD_BYTES:
-            return _error(413, "file too large")
-        return self._create_gold_set(actor, name, data, None, mapping)
-
-    def _create_gold_set(self, actor, name, data, description, mapping):
-        with self.session_factory() as session:
-            try:
-                gold = load_gold_set(session, actor.project_id, name, data, description, mapping)
-            except GoldError as exc:
-                session.rollback()
-                return _error(400, str(exc))
-            session.commit()
-            body = {"id": gold.id, "name": gold.name,
-                    "question_count": _question_count(session, actor.project_id, gold.id)}
-        log.info("project %s: gold set %s loaded by user %s", actor.project_id, body["id"], actor.user_id)
-        return body, 201
 
     @web.route("/backend/gold-sets/<int:gold_set_id>", methods=["GET"])
     def api_gold_set_get(self, gold_set_id):
