@@ -735,7 +735,14 @@ def test_a_second_continue_is_refused(env):
 def test_a_waiting_run_is_cancelled_at_once(env):
     c, _fake, sf = env
     rid = _waiting_run(c, sf, **{"1": {"decision": "sync_failed", "reusable": False}})
+    with sf() as s:
+        s.get(Run, rid).worker_credential = b"credential"
+        s.commit()
     assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["status"] == "cancelled"
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.worker_credential is None and run.finished_at is not None
+        assert run.sources_snapshot["1"]["decision"] == "sync_failed"
 
 
 # What a user receives for a Word questionnaire: the run goes through sync and extraction on the fake platform and the

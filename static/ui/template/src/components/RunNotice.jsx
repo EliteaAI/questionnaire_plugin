@@ -25,7 +25,7 @@ function SyncFailedNotice({ run, canEdit, busy, onContinue, onCancel }) {
       <AlertTitle>{items.length === 1 ? 'A source failed to sync' : 'Some sources failed to sync'}</AlertTitle>
       <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
         {items.map(item => (
-          <li key={item.name}>{item.name}: {item.error} {item.keepsIndex ? 'Its last index can be used.' : 'It has no index to use and is left out.'}</li>
+          <li key={item.id}>{item.name}: {item.error} {item.keepsIndex ? 'Its last index can be used.' : 'It has no index to use and is left out.'}</li>
         ))}
       </Box>
       {canContinue

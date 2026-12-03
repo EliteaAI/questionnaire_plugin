@@ -562,7 +562,7 @@ class SourceService:
                 raise SourceError("the source has no files to index")
             decision, check, meta = self._decide_uploaded(session, project_id, source, files, clean=bool(clean))
         except PlatformError as exc:
-            if trigger == TRIGGER_RUN and _is_check_trouble(exc):
+            if trigger == TRIGGER_RUN and is_check_trouble(exc):
                 raise ChangeCheckFailed(_error_text(exc)) from exc
             raise
         if decision == DECISION_CLEAN and trigger == TRIGGER_RUN:
@@ -814,7 +814,7 @@ class SourceService:
         except Exception as exc:
             message = _error_text(exc)
             self._release_failed(session, project_id, source_id, message, keep_index_status=True, owner=owner)
-            if checking and trigger == TRIGGER_RUN and _is_check_trouble(exc):
+            if checking and trigger == TRIGGER_RUN and is_check_trouble(exc):
                 # The run cannot tell whether the source changed; it reuses a usable index instead of failing.
                 raise ChangeCheckFailed(message) from exc
             raise
@@ -1532,7 +1532,7 @@ def _check_listed(call: Callable, target: str, *, trigger: str, source_type: str
         return decision, {"status": "check_failed", "reason": _error_text(exc)[:MAX_CHECK_TEXT]}
 
 
-def _is_check_trouble(exc: Exception) -> bool:
+def is_check_trouble(exc: Exception) -> bool:
     """A platform or source problem while the run could not yet tell whether the source changed.
 
     An expired credential or a used-up budget is not one: it reaches the stage unchanged, so the run pauses.

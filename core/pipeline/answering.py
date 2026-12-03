@@ -237,6 +237,7 @@ class AnsweringStage:
 
         def search(query: str) -> list[tuple[SearchHit, str | None, str]]:
             hits: list[tuple[SearchHit, str | None, str]] = []
+            searched = 0
             for name, config, index, source_id in toolkits:
                 if source_id in left_out:
                     continue
@@ -250,9 +251,15 @@ class AnsweringStage:
                         raise
                     leave_out(name, source_id)
                     continue
+                searched += 1
                 for hit in found:
                     if not names_a_removed_item(hit, source_id):
                         hits.append((hit, name, source_id))
+            if toolkits and not searched:
+                # With no source left to search, empty hits would read as "not found" for every question and the run
+                # would finish with useless answers. The error gives the batch an error answer that Resume retries.
+                raise PlatformError("every source of the run needs a new sign-in", kind="requires_authorization",
+                                    retryable=False)
             return hits
         return search
 

@@ -1129,6 +1129,39 @@ def test_a_run_answers_from_the_source_that_still_works_when_the_other_needs_a_s
     assert warnings == ["Wiki: needs a new sign-in, left out of the search"]
 
 
+def test_a_run_whose_only_source_needs_a_sign_in_gets_error_answers_and_one_warning(session_factory):
+    srv = services()
+    srv.platform.create_toolkit(P, toolkit_type="jira", name="questionnaire-src-1", settings={})
+
+    def search_index(project_id, *, index_name, **kwargs):
+        raise PlatformError("needs authorization", kind="requires_authorization")
+
+    srv.platform.search_index = search_index
+    with session_factory() as s:
+        source = Source(project_id=P, name="Wiki", type="uploaded_files", scope={}, status="ok", toolkit_id=1)
+        s.add(source)
+        s.flush()
+        source.index_name = f"qsrc{source.id}"
+        run = Run(project_id=P, name="docs", status=lifecycle.QUEUED, source_ids=[source.id],
+                  worker_credential=b"fake", language="en",
+                  sources_snapshot={str(source.id): {"name": "Wiki", "toolkit_id": 1, "index_name": source.index_name}})
+        s.add(run)
+        s.flush()
+        s.add_all([RunQuestion(project_id=P, run_id=run.id, ordinal=n, client_number=str(n), text_original=f"q {n}?",
+                               location={}) for n in range(1, 4)])
+        s.commit()
+        run_id = run.id
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
+    AnsweringStage().execute(ctx)
+    with session_factory() as s:
+        statuses = [a.status for a in s.query(RunAnswer).filter_by(run_id=run_id)]
+        warnings = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id, level="warning")]
+    assert statuses == ["error"] * 3
+    assert warnings == ["Wiki: needs a new sign-in, left out of the search"]
+
+
 def _catalog_reads_of_an_answering_stage(session_factory, question_count):
     """Run the answering stage over ``question_count`` questions and a source with one removed item and one live
     item; return how many SELECT statements read ``catalog_item`` and the number of search calls the stage made."""

@@ -240,5 +240,6 @@ console.log(JSON.stringify({
     failedSources({ sources: { 1: { decision: 'sync_failed', reusable: true } } }),
     failedSources({ sources: {} }),
     failedSources(null),
+    failedSources({ sources: { 4: { name: 'Same', decision: 'sync_failed', reusable: true, index_name: 'i' }, 7: { name: 'Same', decision: 'sync_failed', reusable: false } } }),
   ],
 }))

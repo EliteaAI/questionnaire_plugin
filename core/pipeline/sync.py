@@ -31,7 +31,7 @@ from ..sources.service import (
     SourceService,
     SyncOutcome,
     SyncRunning,
-    _is_check_trouble,
+    is_check_trouble,
     is_syncing,
 )
 from .stages import RunContext, RunWaitsForUser
@@ -164,7 +164,7 @@ class SyncStage:
                 outcome = service.start_sync(session, ctx.project_id, source, trigger="run", run_id=ctx.run_id)
             except (SourceError, PlatformError) as exc:
                 # An expired credential or a used-up budget is no failure of the source: it pauses the run.
-                if not isinstance(exc, SourceError) and not _is_check_trouble(exc):
+                if not isinstance(exc, SourceError) and not is_check_trouble(exc):
                     raise
                 session.rollback()
                 return self._after_refusal(ctx, snapshot, source, name, exc, told)
