@@ -5,6 +5,7 @@ import LayersOutlined from '@mui/icons-material/LayersOutlined'
 import StorageOutlined from '@mui/icons-material/StorageOutlined'
 import ChatBubbleOutline from '@mui/icons-material/ChatBubbleOutline'
 import SettingsOutlined from '@mui/icons-material/SettingsOutlined'
+import FactCheckOutlined from '@mui/icons-material/FactCheckOutlined'
 import LockOutlined from '@mui/icons-material/LockOutlined'
 
 const MAIN_ITEMS = [
@@ -62,6 +63,7 @@ export default function Rail({ projectLabel, current, isAdmin, canEdit }) {
         {isAdmin && (
           <>
             <Box role="separator" sx={{ height: '1px', bgcolor: 'divider', mx: 0.5, my: 1.5 }} />
+            <NavItem id="evaluations" label="Evaluation" Icon={FactCheckOutlined} active={current === 'evaluations'} hint="admins" />
             <NavItem id="settings" label="Settings" Icon={SettingsOutlined} active={current === 'settings'} hint="admins" />
           </>
         )}

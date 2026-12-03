@@ -22,7 +22,8 @@ const RUN_ID = /^\d+$/
 // ---------------------------------------------------------------- routes
 
 // "#runs" -> {name}, "#runs/new?config=5" -> {name, view: 'new', configId: '5'}, "#runs/12" -> {name, view: 'run', id: '12'},
-// "#configs/3" -> {name, view: 'config', id: '3'}, "#configs/3/versions/2" -> {name, view: 'version', id: '3', version: '2'}.
+// "#configs/3" -> {name, view: 'config', id: '3'}, "#configs/3/versions/2" -> {name, view: 'version', id: '3', version: '2'},
+// "#evaluations/5" -> {name, view: 'evaluation', id: '5'}, "#evaluations/compare?a=5&b=6" -> {name, view: 'compare', a: '5', b: '6'}.
 // An unknown first part gives the runs list. A part that is not a number from 1 up falls back to the list of its page.
 export function parseHashRoute(hash, names) {
   const [path, query = ''] = String(hash ?? '').replace(/^#\/?/, '').split('?', 2)
@@ -41,6 +42,15 @@ export function parseHashRoute(hash, names) {
     if (!ID.test(arg ?? '')) return { name }
     if (third === 'versions' && ID.test(fourth ?? '')) return { name, view: 'version', id: arg, version: fourth }
     return { name, view: 'config', id: arg }
+  }
+  if (name === 'evaluations') {
+    // "#evaluations/compare?a=3&b=4": a bad id falls back to the list, so a mistyped link never asks the server for nothing.
+    if (arg === 'compare') {
+      const params = new URLSearchParams(query)
+      const [a, b] = [params.get('a'), params.get('b')]
+      return ID.test(a ?? '') && ID.test(b ?? '') ? { name, view: 'compare', a, b } : { name }
+    }
+    return ID.test(arg ?? '') ? { name, view: 'evaluation', id: arg } : { name }
   }
   return { name }
 }

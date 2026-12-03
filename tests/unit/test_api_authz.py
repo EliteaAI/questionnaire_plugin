@@ -195,7 +195,14 @@ M1_ADMIN_ONLY = [
     ("GET", "/backend/gold-sets/{gid}", None),
     ("GET", "/backend/evaluations/{evid}", None),
     ("POST", "/backend/evaluations", {"gold_set_id": "{gid}", "run_id": "{rid}"}),
+    ("GET", "/backend/evaluations/compare?a={evid}&b={evid}", None),
     ("DELETE", "/backend/sources/{sid}", None),
+]
+# routes that take no object of project 1: a foreign admin gets no 404, only the role checks apply
+M1_ADMIN_UPLOADS = [
+    ("POST", "/backend/gold-sets/uploads", None),
+    ("POST", "/backend/gold-sets/preview", {"file": "gold.xlsx"}),
+    ("POST", "/backend/gold-sets", {"name": "x", "file": "gold.xlsx"}),
 ]
 M1_CREATES = [
     ("POST", "/backend/sources", {"name": "x"}),
@@ -210,7 +217,8 @@ def _call(client, method, path, body, ids, headers):
     return client.open(path, method=method, json=body, headers=headers)
 
 
-@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_ADMIN_ONLY + M1_ADMIN_LISTS + M1_CREATES)
+@pytest.mark.parametrize("method,path,body", M1_OBJECT_READS + M1_OBJECT_WRITES + M1_ADMIN_ONLY + M1_ADMIN_LISTS
+                         + M1_ADMIN_UPLOADS + M1_CREATES)
 def test_m1_unauthenticated_and_non_members_are_refused(m1, method, path, body):
     client, ids = m1
     assert _call(client, method, path, body, ids, {}).status_code == 403                       # no proxy secret
@@ -238,7 +246,7 @@ def test_m1_viewer_can_read(m1, method, path, body):
     assert _call(client, method, path, body, ids, hdr(VIEWER)).status_code == 200
 
 
-@pytest.mark.parametrize("method,path,body", M1_ADMIN_ONLY + M1_ADMIN_LISTS)
+@pytest.mark.parametrize("method,path,body", M1_ADMIN_ONLY + M1_ADMIN_LISTS + M1_ADMIN_UPLOADS)
 def test_m1_admin_only_routes_refuse_editors_and_viewers(m1, method, path, body):
     client, ids = m1
     assert _call(client, method, path, body, ids, hdr(EDITOR)).status_code == 403

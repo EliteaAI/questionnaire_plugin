@@ -3,6 +3,7 @@ import { tokensForCredential } from '../../static/ui/template/src/lib/oauthToken
 import { canMerge, isReadOnly, lockText, summaryText } from '../../static/ui/template/src/lib/review.js'
 import { clampPage, failedSources, isSyncStillRunning, itemsNote } from '../../static/ui/template/src/lib/syncState.js'
 import * as configs from '../../static/ui/template/src/lib/configs.js'
+import * as evaluations from '../../static/ui/template/src/lib/evaluations.js'
 
 const NOW = 1_000_000
 const store = value => ({ getItem: () => JSON.stringify(value) })
@@ -22,7 +23,7 @@ const lock = (editorId, editorName, mine) => ({ editor_id: editorId, editor_name
 const editor = { can_edit: true }
 const viewer = { can_edit: false }
 
-const ROUTE_NAMES = ['runs', 'sources', 'contexts', 'configs', 'chat', 'settings']
+const ROUTE_NAMES = ['runs', 'sources', 'contexts', 'configs', 'chat', 'settings', 'evaluations']
 
 const fullForm = {
   name: ' Bank ', description: ' ', sources: [4, 2, 4], exclusionsText: ' no prices \r\n\n  ', guidance: 'Be formal',
@@ -213,7 +214,9 @@ function configsAnswers() {
     catalog: guarded(catalogAnswers),
     routes: ['#runs', '#runs/new', '#runs/new?config=5', '#runs/new?config=abc', '#runs/new?config=0', '#runs/12', '#runs/x', '#configs',
       '#configs/new', '#configs/7', '#configs/abc', '#configs/3/versions/2', '#configs/3/versions/0', '#configs/3/versions/x',
-      '#configs/3/other/2', '#sources', '#bogus', '', null].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
+      '#configs/3/other/2', '#sources', '#bogus', '', null,
+      '#evaluations', '#evaluations/5', '#evaluations/abc', '#evaluations/0', '#evaluations/compare?a=3&b=4',
+      '#evaluations/compare', '#evaluations/compare?a=3', '#evaluations/compare?a=x&b=4', '#evaluations/compare?a=3&b=0'].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
     actions: [{ can_edit: true }, { can_edit: false }, {}, null, undefined].map(me => configs.configActions(me)),
     exclusions: {
       split: configs.textToExclusions('  a \r\n\n b\n   \nÜnï — 日本語'),
@@ -306,7 +309,110 @@ function configsAnswers() {
   }
 }
 
+const goldForm = {
+  ...evaluations.emptyMappingForm(), sheetMode: 'all', name: ' Brind ', number: 'd', question: 'E', answer: 'g', documents: 'H', locations: 'I',
+  notFoundText: ' Not Found \n\nnot found\n', gapText: 'n/a',
+}
+
+const scoresOf = overrides => ({
+  coverage: 0.5, reference_accuracy: 0.25, flag_rate: 0, error_rate: 0.1, not_found_agreement: null, gold_with_answer: 8,
+  gold_gaps: 3, gaps_answered: 1, gold_no_info: 2, false_not_found: 1, false_not_found_rate: 0.125, false_positive: 0,
+  false_positive_rate: 0, references_cited: 4, ...overrides,
+})
+
+const listItem = (id, goldSetId, runId) => ({ id, gold_set_id: goldSetId, run_id: runId })
+
+function evaluationsAnswers() {
+  return {
+    mapping: evaluations.mappingFromForm(goldForm),
+    mappingDefault: evaluations.mappingFromForm(evaluations.emptyMappingForm()),
+    mappingPicked: evaluations.mappingFromForm({ ...goldForm, sheetMode: 'pick', pickedSheets: ['Legal', 'Tech'], headerRow: '3', documents: '', group: 'b' }),
+    mappingNoText: evaluations.mappingFromForm({ ...goldForm, notFoundText: '', gapText: '' }),
+    problems: {
+      clean: evaluations.mappingProblems(goldForm),
+      empty: evaluations.mappingProblems({ ...evaluations.emptyMappingForm(), number: '', question: '', answer: '' }),
+      noName: evaluations.mappingProblems({ ...goldForm, name: '   ' }),
+      longName: [evaluations.mappingProblems({ ...goldForm, name: 'n'.repeat(255) }), evaluations.mappingProblems({ ...goldForm, name: 'n'.repeat(256) })],
+      headerRows: ['0', '1', '50', '51', '', '2.5', 'x', '-1'].map(headerRow => evaluations.mappingProblems({ ...goldForm, headerRow })),
+      columns: ['A', 'XFD', 'XFE', 'AB1', '1', 'ÄB', ' c '].map(question => evaluations.mappingProblems({ ...goldForm, question })),
+      duplicateColumn: evaluations.mappingProblems({ ...goldForm, question: 'D' }),
+      sameLettersOtherCase: evaluations.mappingProblems({ ...goldForm, answer: 'e' }),
+      pickNothing: evaluations.mappingProblems({ ...goldForm, sheetMode: 'pick', pickedSheets: [] }),
+      separators: ['', ';', ';;;;;', ';;;;;;'].map(separator => evaluations.mappingProblems({ ...goldForm, separator })),
+      bothLists: evaluations.mappingProblems({ ...goldForm, notFoundText: 'None', gapText: ' none ' }),
+      manyValues: [20, 21].map(count => evaluations.mappingProblems({ ...goldForm, gapText: Array.from({ length: count }, (_, i) => `g${i}`).join('\n') })),
+      longValue: [100, 101].map(count => evaluations.mappingProblems({ ...goldForm, gapText: 'v'.repeat(count) })),
+    },
+    columnLetters: ['A', 'z', 'XFD', 'XFE', 'AAAA', '', null, 7, 'A1'].map(value => evaluations.isColumn(value)),
+    preview: evaluations.previewColumns({ rows: [{ row: 1, cells: { AA: 'x', B: 'y' } }, { row: 2, cells: { A: 'z', B: 'w' } }] }),
+    previewNone: [evaluations.previewColumns(null), evaluations.previewColumns({})],
+    metrics: [
+      evaluations.formatMetric(0.5, 'rate'), evaluations.formatMetric(0, 'rate'), evaluations.formatMetric(3, 'count'),
+      evaluations.formatMetric(null, 'rate'), evaluations.formatMetric(undefined, 'count'), evaluations.formatMetric('0.5', 'rate'),
+    ],
+    changes: [
+      evaluations.formatChange(0.05, 'rate'), evaluations.formatChange(-0.0123, 'rate'), evaluations.formatChange(0, 'rate'),
+      evaluations.formatChange(2, 'count'), evaluations.formatChange(-3, 'count'), evaluations.formatChange(null, 'count'),
+    ],
+    grades: [
+      evaluations.gradeRows(scoresOf({ correctness: { correct: 5, partly_correct: 2, wrong: 1, correct_rate: 0.625, partly_correct_rate: 0.25, wrong_rate: 0.125 } })),
+      evaluations.gradeRows(scoresOf({ correctness: { correct: 0 } })),
+      evaluations.gradeRows(scoresOf({})), evaluations.gradeRows(null),
+    ],
+    scoreRows: evaluations.scoreRows(scoresOf({})),
+    scoreRowsNone: [evaluations.scoreRows(null), evaluations.scoreRows(undefined)],
+    gapCounts: [evaluations.gapCounts(scoresOf({})), evaluations.gapCounts(null), evaluations.gapCounts({ gold_gaps: 0, gold_no_info: 4 })],
+    compareProblems: [
+      evaluations.compareProblem(listItem(1, 5, 9), listItem(2, 5, 10)), evaluations.compareProblem(listItem(1, 5, 9), listItem(2, 6, 9)),
+      evaluations.compareProblem(listItem(1, 5, 9), listItem(1, 5, 9)), evaluations.compareProblem(null, listItem(1, 5, 9)),
+      evaluations.compareProblem(listItem(1, 5, 9), undefined),
+    ],
+    compareRows: evaluations.compareRows({ metrics: [
+      { key: 'coverage', label: 'Coverage', kind: 'rate', a: 0.5, b: 0.75, change: 0.25 },
+      { key: 'flag_rate', label: 'Flag rate', kind: 'rate', a: 0.2, b: 0.1, change: -0.1 },
+      { key: 'gold_gaps', label: 'Gaps (not scored)', kind: 'count', a: 3, b: 3, change: 0 },
+      { key: 'error_rate', label: 'Error rate', kind: 'rate', a: null, b: 0.1, change: null },
+    ] }),
+    compareRowsNone: [evaluations.compareRows(null), evaluations.compareRows({})],
+    questions: evaluations.questionRows({ questions: {
+      better: 2, worse: 1, same: 5, only_a: 0, only_b: 3,
+      rows: [
+        { group: 'Legal', client_number: '1.1', a: 'wrong', b: 'ok', a_grade: 'Wrong', b_grade: 'Correct', change: 'better' },
+        { group: '', client_number: '2', a: 'ok', b: 'false_not_found', a_grade: null, b_grade: null, change: 'worse' },
+        { group: 'X', client_number: '3', a: 'strange', b: null, change: 'worse' },
+        { group: 'Y', client_number: '4', a: 'ok', b: 'reference_miss', a_grade: 'Correct', b_grade: 'Correct', change: 'worse' },
+      ],
+    } }),
+    questionsNone: [evaluations.questionRows(null), evaluations.questionRows({ questions: { better: 0, worse: 0, same: 0, only_a: 0, only_b: 0, rows: [] } })],
+    worst: [
+      evaluations.worstRows({ worst: [
+        { group: 'Legal', client_number: '1.1', outcome: 'wrong', grade: 'Wrong' },
+        { group: '', client_number: '2', outcome: 'reference_miss', grade: null },
+        { group: 'X', client_number: '3', outcome: 'strange' },
+      ] }),
+      evaluations.worstRows({ worst: [] }), evaluations.worstRows({ version: 1 }), evaluations.worstRows(null), evaluations.worstRows({ worst: 'x' }),
+    ],
+    unscored: [
+      evaluations.unscoredRows({ unscored_groups: [{ group: 'Site', questions: 3 }, { group: '', questions: 1 }, { group: 'Z' }] }),
+      evaluations.unscoredRows({ unscored_groups: [] }), evaluations.unscoredRows({ version: 1 }), evaluations.unscoredRows(null),
+    ],
+    wait: {
+      newest: [evaluations.newestId([listItem(4, 5, 9), listItem(7, 5, 9), listItem(9, 6, 9), listItem(8, 5, 10)], 5, 9),
+        evaluations.newestId([], 5, 9), evaluations.newestId(null, 5, 9)],
+      appeared: [
+        evaluations.evaluationAppeared([listItem(8, 5, 9)], 5, 9, 7), evaluations.evaluationAppeared([listItem(7, 5, 9)], 5, 9, 7),
+        evaluations.evaluationAppeared([listItem(12, 6, 9), listItem(13, 5, 10)], 5, 9, 7), evaluations.evaluationAppeared([], 5, 9, 0),
+        evaluations.evaluationAppeared([listItem(1, 5, 9)], 5, 9, 0),
+      ],
+      keepWaiting: [0, evaluations.POLL_LIMIT_MS - 1, evaluations.POLL_LIMIT_MS].map(ms => evaluations.keepWaiting(ms)),
+      limits: [evaluations.POLL_MS, evaluations.POLL_LIMIT_MS],
+    },
+    sampleSize: ['0', 0, 50, '200', 201, -1, '', null, '2.5', 'x'].map(value => evaluations.sampleSizeProblem(value)),
+  }
+}
+
 console.log(JSON.stringify({
+  evaluations: evaluationsAnswers(),
   summaries: {
     many: summaryText(summary(312, 3, 2, 'hu')),
     one: summaryText(summary(1, 1, 1, 'English')),

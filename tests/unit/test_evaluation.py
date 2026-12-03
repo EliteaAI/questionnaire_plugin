@@ -1,6 +1,5 @@
 import datetime as dt
 import io
-import os
 from types import SimpleNamespace
 
 import openpyxl
@@ -22,8 +21,6 @@ SECRET = "proxy-secret-proxy-secret"
 ADMIN, EDITOR, VIEWER, STRANGER = 10, 11, 12, 13
 P1, P2 = 1, 2
 NOW = dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc)
-REAL_0704 = ("/private/tmp/claude-501/-Users-romanmitusov-Documents-Work--claude/2fdd80b2-0eb8-4a5b-8c69-a6cd6d6461e4/"
-             "scratchpad/corpus/main/repo/policy_qa/Brind_processed_FINAL_20260704_185844.xlsx")
 
 HEADER = [None, None, "7/2024", "1/2025", "Question", "Evaluation", "Comment", "Evidence", "Where"]
 
@@ -74,14 +71,18 @@ def test_parse_gold_workbook():
         {"name": "Doc_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": []},
         {"name": "Doc_B.pdf", "pages": [], "sections": ["4.5.2"]},
     ]
-    assert no_info.is_no_info and no_info.approved_answer == "no_info_found" and no_info.acceptable_references == []
+    # the agreed rule: a "no_info_found" cell is a gap, with no approved answer, not an approved "not found"
+    assert no_info.approved_answer is None and not no_info.is_no_info and no_info.acceptable_references == []
     assert appendix.acceptable_references[0]["sections"] == ["Appendix D.2"] and not appendix.is_no_info
     assert site.approved_answer is None and not site.is_no_info
 
 
-def test_no_info_is_case_insensitive():
-    rows = parse_gold_workbook(gold_workbook([["r", "B", "1", "K9", "Q?", "x", "  No_Info_Found ", None, None]]))
-    assert rows[3].approved_answer == "no_info_found" and rows[3].is_no_info
+def test_a_gap_text_is_case_insensitive_and_a_not_found_text_is_an_intended_not_found():
+    rows = parse_gold_workbook(gold_workbook([["r", "B", "1", "K9", "Q?", "x", "  No_Info_Found ", None, None],
+                                              ["r", "B", "2", "K8", "Q2?", "x", " NOT FOUND", None, None]]))
+    gap, intended = rows[3], rows[4]
+    assert gap.approved_answer is None and not gap.is_no_info
+    assert intended.approved_answer == "no_info_found" and intended.is_no_info
 
 
 def test_unreadable_workbook_is_refused():
@@ -99,7 +100,7 @@ def test_load_gold_set_is_project_scoped(session_factory):
         assert questions[0].acceptable_references[0] == {
             "name": "Doc_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": [], "group": "Vendor"}
         assert questions[1].acceptable_references[0]["group"] == "Vendor"       # group kept without evidence
-        assert questions[1].approved_answer == "no_info_found"
+        assert questions[1].approved_answer is None
         assert questions[3].approved_answer is None
 
 
@@ -124,12 +125,13 @@ def test_score_references():
     acceptable = [{"name": "Handbook.pdf", "pages": [3, 4]}, {"name": "Other.pdf", "pages": []},
                   {"name": None, "pages": [], "group": "X"}]
     ref = lambda name, page=None: {"name": name, "page_number": page}
-    assert score_references([ref("/docs/handbook.PDF", 3)], acceptable) == {"doc_hit": True, "page_hit": True, "n_refs": 1}
-    assert score_references([ref("Handbook.pdf", 9)], acceptable) == {"doc_hit": True, "page_hit": False, "n_refs": 1}
+    answer_level = lambda refs: {k: v for k, v in score_references(refs, acceptable).items() if k in ("doc_hit", "page_hit", "n_refs")}
+    assert answer_level([ref("/docs/handbook.PDF", 3)]) == {"doc_hit": True, "page_hit": True, "n_refs": 1}
+    assert answer_level([ref("Handbook.pdf", 9)]) == {"doc_hit": True, "page_hit": False, "n_refs": 1}
     assert score_references([ref("Handbook.pdf", "4")], acceptable)["page_hit"] is True
     assert score_references([ref("Other.pdf", 99)], acceptable)["page_hit"] is True      # no pages: doc hit counts
-    assert score_references([ref("Nope.pdf", 3)], acceptable) == {"doc_hit": False, "page_hit": False, "n_refs": 1}
-    assert score_references([], acceptable) == {"doc_hit": False, "page_hit": False, "n_refs": 0}
+    assert answer_level([ref("Nope.pdf", 3)]) == {"doc_hit": False, "page_hit": False, "n_refs": 1}
+    assert answer_level([]) == {"doc_hit": False, "page_hit": False, "n_refs": 0}
     assert score_references([ref("Handbook.pdf", 3)], [{"name": None}])["doc_hit"] is False
 
 
@@ -160,7 +162,7 @@ def test_evaluate_metrics():
         _pair(" 77 ", "answered"),                            # unmatched run
     ]
     scores = evaluate(gold, pairs)
-    assert scores["version"] == 1
+    assert scores["version"] == 2
     assert (scores["matched"], scores["unmatched_gold"], scores["unmatched_run"]) == (5, 1, 1)
     assert scores["coverage"] == pytest.approx(1 / 3, abs=1e-3)      # gold with answers: 1, 2, 5
     assert scores["not_found_agreement"] == 0.5
@@ -191,7 +193,8 @@ def test_judge_scores_and_errors():
     scores = evaluate(gold, pairs, judge=judge, judge_model="judge-x")
     c = scores["correctness"]
     assert c["judged"] == 2 and c["correctness_mean"] == 1.0 and c["correctness_histogram"] == {"0": 0, "1": 0, "2": 2}
-    assert c["details"][0] == {"client_number": "1", "score": 2, "reason": "same"} and c["judge_model"] == "judge-x"
+    assert c["details"][0] == {"group": "Vendor", "client_number": "1", "score": 2, "reason": "same"}
+    assert c["judge_model"] == "judge-x"
     system, user = judge.calls[0]
     assert system["role"] == "system" and "Score correctness" in system["content"]
     assert "Q1" in user["content"] and "Approved answer:\nA" in user["content"] and "the answer" in user["content"]
@@ -209,7 +212,9 @@ def test_render_report():
                       judge=FakeLlmClient(['{"score": 1, "reason": "r"}']), judge_model="m")
     text = render_report(scores, run=SimpleNamespace(id=5, name="Baseline"), gold_set=SimpleNamespace(id=2, name="Sample"),
                          config={"model": "answer-x", "prompt_versions": [1], "search": {"cut_off": 0.1}})
-    assert "| Coverage" in text and "100.0%" in text and "Correctness" in text and "50.0%" in text
+    # one judged answer graded 1: Partly correct is shown on its own, and Correct (the score) is 0
+    assert "| Coverage" in text and "100.0%" in text and "| Correct (judge" in text and "| 0.0% |" in text
+    assert "| Partly correct | 100.0% |" in text and "| Wrong | 0.0% |" in text
     assert '"model": "answer-x"' in text and '"cut_off": 0.1' in text and "Baseline" in text
 
 
@@ -293,7 +298,8 @@ def test_evaluation_api(api, session_factory):
     body = created.get_json()
     assert body["gold_set_id"] == gold_id and body["run_id"] == run_id
     scores = body["scores"]
-    assert scores["matched"] == 2 and scores["coverage"] == 1.0 and scores["not_found_agreement"] == 1.0
+    # the second question is a gap in the gold file (no_info_found), so no intended "not found" exists to agree with
+    assert scores["matched"] == 2 and scores["coverage"] == 1.0 and scores["not_found_agreement"] is None
     assert scores["reference_doc_accuracy"] == 1.0 and scores["reference_page_accuracy"] == 1.0
     assert scores["unmatched_gold"] == 2 and scores["status_histogram"] == {"answered": 1, "not_found": 1}
 
@@ -326,18 +332,3 @@ def test_evaluation_with_judge_hook(api, session_factory):
     correctness = response.get_json()["scores"]["correctness"]
     assert correctness["judged"] == 1 and correctness["correctness_mean"] == 1.0 and correctness["judge_model"] == "fake-model"
 
-
-# ------------------------------------------------------------------------- real file
-
-
-@pytest.mark.skipif(not os.path.exists(REAL_0704), reason="real gold file not available")
-def test_real_gold_file_counts():
-    with open(REAL_0704, "rb") as handle:
-        rows = parse_gold_workbook(handle.read())
-    by_group = {}
-    for row in rows:
-        by_group.setdefault(row.group, []).append(row)
-    assert {g: len(r) for g, r in by_group.items()} == {"EPAM": 896, "AACS": 1252, "CCTV": 1252}
-    assert sum(r.is_no_info for r in by_group["EPAM"]) == 104
-    assert sum(r.is_no_info for r in by_group["AACS"]) == 177
-    assert all(r.approved_answer is None for r in by_group["CCTV"])

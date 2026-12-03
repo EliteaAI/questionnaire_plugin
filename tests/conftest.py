@@ -92,16 +92,15 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
     """
     import flask
     import importlib
-    import inspect
     from pylon.core.tools import web as web_stub
     from plugins.questionnaire_plugin.core.crypto import CredentialBox
     from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
     from plugins.questionnaire_plugin.methods.descriptor import Method as DescriptorMethod
     from plugins.questionnaire_plugin.web.auth import install_guard
 
-    route_modules = [importlib.import_module(f"plugins.questionnaire_plugin.routes.{name}")
-                     for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation", "contexts", "configs",
-                                  "review")]
+    # Importing a route module registers its routes in the stub registry; the app binds each one to the module below.
+    for name in ("api", "health", "ui", "descriptor", "sources", "runs", "evaluation", "contexts", "configs", "review"):
+        importlib.import_module(f"plugins.questionnaire_plugin.routes.{name}")
 
     class FakeModule(DescriptorMethod):
         pass
@@ -119,9 +118,6 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
         del module.llm_client
     module.credential_box = lambda: CredentialBox(settings.credential_key) if settings.credential_key else None
     module.user_name_of = user_name_of if user_name_of is not None else (lambda _user_id: None)
-    for mod in route_modules:
-        for name, fn in inspect.getmembers(mod.Route, inspect.isfunction):
-            setattr(module, name, functools.partial(fn, module))
     app = flask.Flask("questionnaire-test")
     app.config["TESTING"] = True
     for rule, endpoint, obj, options in web_stub.routes_registry.get("plugins.questionnaire_plugin", []):
