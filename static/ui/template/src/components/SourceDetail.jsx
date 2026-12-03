@@ -8,6 +8,7 @@ import Field from './Field.jsx'
 import FileTypesField from './FileTypesField.jsx'
 import ToolkitIndexFields from './ToolkitIndexFields.jsx'
 import { apiGet, apiPatch, apiPost, uploadToPlatform } from '../lib/api.js'
+import { exclusionKey } from '../lib/configs.js'
 import { formatDate, formatLabel, formatSize } from '../lib/format.js'
 import { sameTypes } from '../lib/sourceFileTypes.js'
 import { clampPage } from '../lib/syncState.js'
@@ -133,8 +134,9 @@ function SourceSettings({ source, onSaved }) {
 }
 
 // Items a source listed (uploaded files, SharePoint, Confluence and Jira). The category filter shows only when the
-// items carry categories.
-function CatalogSearch({ source }) {
+// items carry categories. With `onPick` (the config form) each row can be excluded, and so can the chosen category;
+// `picked` holds the exclusions of the form, so a picked one shows "Excluded" instead of a button.
+export function CatalogSearch({ source, onPick, picked }) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [page, setPage] = useState(0)
@@ -164,17 +166,29 @@ function CatalogSearch({ source }) {
   // A re-sync can shrink the catalog under the page the user is on; the effect then loads the last page.
   useEffect(() => { if (page !== shown) setPage(shown) }, [page, shown])
 
+  const pickedKeys = new Set((picked || []).map(exclusionKey))
+  const isPicked = entry => pickedKeys.has(exclusionKey(entry))
+  const documentEntry = item => ({ kind: 'document', source_id: source.id, key: item.key, name: item.name })
+  const categoryEntry = { kind: 'category', source_id: source.id, category }
+
   return (
     <>
       <Typography component="h3" variant="h3" sx={{ mt: 3, mb: 1 }}>Items</Typography>
       <Box sx={{ display: 'flex', gap: 1.5, mb: 1.5, flexWrap: 'wrap' }}>
-        <TextField size="small" label="Search by name" value={query} onChange={event => { setQuery(event.target.value); setPage(0) }} />
+        <TextField
+          size="small" label="Search by name" value={query} onChange={event => { setQuery(event.target.value); setPage(0) }}
+          // In the config form the search sits inside the form, where Enter would save the config.
+          onKeyDown={onPick ? event => { if (event.key === 'Enter') event.preventDefault() } : undefined}
+        />
         {result.categories.length > 0 && (
           <TextField size="small" select label="Category" value={category} sx={{ minWidth: 180 }} onChange={event => { setCategory(event.target.value); setPage(0) }}>
             <MenuItem value="">All categories</MenuItem>
             {result.categories.map(item => <MenuItem key={item} value={item}>{item}</MenuItem>)}
           </TextField>
         )}
+        {onPick && category && (isPicked(categoryEntry)
+          ? <Typography color="text.secondary" sx={{ alignSelf: 'center' }}>Category excluded</Typography>
+          : <Button size="small" variant="outlined" onClick={() => onPick(categoryEntry)}>Exclude category</Button>)}
       </Box>
       {error && <Alert severity="error" variant="outlined" sx={{ mb: 1 }}>{error}</Alert>}
       {result.items.length === 0 ? (
@@ -187,6 +201,7 @@ function CatalogSearch({ source }) {
               <TableRow>
                 <TableCell component="th" scope="col">Name</TableCell>
                 <TableCell component="th" scope="col">Category</TableCell>
+                {onPick && <TableCell component="th" scope="col">Exclusion</TableCell>}
               </TableRow>
             </TableHead>
             <TableBody>
@@ -194,6 +209,13 @@ function CatalogSearch({ source }) {
                 <TableRow key={item.id}>
                   <TableCell>{item.name}</TableCell>
                   <TableCell>{item.category || ''}</TableCell>
+                  {onPick && (
+                    <TableCell>
+                      {isPicked(documentEntry(item))
+                        ? <Typography color="text.secondary">Excluded</Typography>
+                        : <Button size="small" aria-label={`Exclude ${item.name}`} onClick={() => onPick(documentEntry(item))}>Exclude</Button>}
+                    </TableCell>
+                  )}
                 </TableRow>
               ))}
             </TableBody>

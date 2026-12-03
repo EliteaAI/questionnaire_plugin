@@ -1,7 +1,9 @@
 """Config routes: create with every field, save as a new version, read versions, compare, copy, defaults, run labels."""
 
 import pytest
+from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem,
     Config,
     ConfigVersion,
     Run,
@@ -24,12 +26,29 @@ EXCLUSION = {"kind": "text", "text": "skip the HR section"}
 SETTINGS = {"max_references": 4, "show_suggestions": False}
 
 
-def add_source(sf, project=P1, deleted=False):
+def add_source(sf, project=P1, deleted=False, role="primary"):
     with sf() as s:
-        row = Source(project_id=project, name="More", type="uploaded_files", scope={}, status="ok", is_deleted=deleted)
+        row = Source(project_id=project, name="More", type="uploaded_files", scope={}, status="ok", is_deleted=deleted,
+                     role=role)
         s.add(row)
         s.commit()
         return row.id
+
+
+def add_catalog(sf, source_id, key="a.docx", name="A.docx", category=None, removed=False, project=P1):
+    with sf() as s:
+        s.add(CatalogItem(project_id=project, source_id=source_id, item_key=key, kind="file", name=name,
+                          metadata_={"category": category} if category else {},
+                          removed_at=utcnow() if removed else None))
+        s.commit()
+
+
+def document(source_id=1, key="a.docx", **extra):
+    return {"kind": "document", "source_id": source_id, "key": key, **extra}
+
+
+def category(source_id=1, value="Policy"):
+    return {"kind": "category", "source_id": source_id, "category": value}
 
 
 def full_body(**over):
@@ -629,3 +648,263 @@ def test_compare_of_context_fields_matches_entries_by_context_id():
     # with no map nothing is matched by context, so the answer is the old added and removed
     plain = compare_versions(old, new)[0]
     assert plain["added"] == [11, 21, 50] and plain["removed"] == [10, 20] and plain["updated"] == []
+
+
+# ------------------------------------------------------------------ catalog picks and the order of the sources
+
+
+def config_of(c, config_id):
+    return c.get(f"/backend/configs/{config_id}", headers=hdr(VIEWER)).get_json()
+
+
+def refused(response, message):
+    assert response.status_code == 400, response.get_json()
+    assert response.get_json()["error"].startswith(message), response.get_json()
+
+
+def version_count(sf):
+    with sf() as s:
+        return s.query(ConfigVersion).count()
+
+
+def test_a_text_and_a_document_exclusion_are_stored_in_order_with_the_catalog_name(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="docs/a.docx", name="Policy A.docx")
+    pick = document(key="docs/a.docx", name="a name the client made up")
+    created = make(c, exclusions=[EXCLUSION, pick])
+    stored = [EXCLUSION, {**document(key="docs/a.docx"), "name": "Policy A.docx"}]
+    assert created["latest"]["exclusions"] == stored and created["missing_exclusions"] == []
+    saved = save(c, created["id"], 1, exclusions=[pick, EXCLUSION]).get_json()
+    assert saved["latest"]["exclusions"] == [stored[1], stored[0]]
+    assert c.get(f"/backend/configs/{created['id']}/versions/2", headers=hdr(VIEWER)).get_json()["exclusions"] == [
+        stored[1], stored[0]]
+
+
+def test_a_category_exclusion_of_a_listed_category_is_stored(env):
+    c, _, sf = env
+    add_catalog(sf, 1, category="Policy")
+    created = make(c, exclusions=[category()])
+    assert created["latest"]["exclusions"] == [category()] and created["missing_exclusions"] == []
+    assert save(c, created["id"], 1, exclusions=[category(), EXCLUSION]).status_code == 200
+
+
+@pytest.mark.parametrize("bad", [
+    {"kind": "regex", "text": "a"}, {"kind": "document", "source_id": 1}, {"kind": "document", "key": "a.docx"},
+    {**document(), "extra": 1}, {**category(), "key": "a.docx"}, {**category(), "name": "A"}, {**document(), "text": "a"},
+    {**document(key="k" * 1025)}, {**document(key="a\x00b")}, {**document(key="")}, {**document(key=5)},
+    {**document(), "name": 5}, {**document(), "name": "n\x00"}, {**document(), "name": "n" * 1025},
+    {**document(source_id="1")}, {**document(source_id=True)}, {**document(source_id=0)}, {**document(source_id=2**31)},
+    {**document(source_id=None)}, {**category(value="c" * 256)}, {**category(value="c\x00")}, {**category(value="")},
+    {**category(value=["Policy"])}, {"kind": "document"}, {"kind": ["document"], "source_id": 1, "key": "a.docx"}, "a.docx", None,
+], ids=lambda b: str(b)[:40])
+def test_a_catalog_exclusion_of_a_wrong_shape_is_refused_and_writes_no_version(env, bad):
+    c, _, sf = env
+    add_catalog(sf, 1, category="Policy")
+    config_id = make(c)["id"]
+    refused(c.post("/backend/configs", json=full_body(exclusions=[bad]), headers=hdr(EDITOR)), "each exclusion is")
+    refused(save(c, config_id, 1, exclusions=[bad]), "each exclusion is")
+    assert version_count(sf) == 1
+
+
+def test_a_catalog_exclusion_at_the_caps_is_stored(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="k" * 1024, name="n" * 1024, category="c" * 255)
+    latest = make(c, exclusions=[document(key="k" * 1024), category(value="c" * 255)])["latest"]
+    assert latest["exclusions"] == [{**document(key="k" * 1024), "name": "n" * 1024}, category(value="c" * 255)]
+
+
+def test_a_key_or_a_category_that_the_source_never_listed_is_refused(env):
+    c, _, sf = env
+    add_catalog(sf, 1, category="Policy")
+    two = add_source(sf)
+    add_catalog(sf, two, key="other.docx", name="Other", category="Legal")
+    config_id = make(c)["id"]
+    for pick, message in ((document(key="missing.docx"), "exclusions: a document is not in the catalog"),
+                          (category(value="Missing"), "exclusions: a category is not in the catalog"),
+                          (document(key="other.docx"), "exclusions: a document is not in the catalog"),
+                          (category(value="Legal"), "exclusions: a category is not in the catalog")):
+        refused(c.post("/backend/configs", json=full_body(sources=[1, two], exclusions=[pick]), headers=hdr(EDITOR)), message)
+        refused(save(c, config_id, 1, sources=[1, two], exclusions=[pick]), message)
+    assert version_count(sf) == 1
+
+
+def test_a_catalog_row_of_another_project_does_not_count(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="foreign.docx", project=P2, category="Policy")
+    config_id = make(c)["id"]
+    refused(save(c, config_id, 1, exclusions=[document(key="foreign.docx")]), "exclusions: a document is not in the catalog")
+    refused(save(c, config_id, 1, exclusions=[category()]), "exclusions: a category is not in the catalog")
+    assert version_count(sf) == 1
+
+
+def test_a_catalog_exclusion_of_a_source_that_is_not_in_the_body_is_refused(env):
+    c, _, sf = env
+    two = add_source(sf)
+    add_catalog(sf, two, key="b.docx", name="B", category="Policy")
+    config_id = make(c)["id"]
+    for pick in (document(source_id=two, key="b.docx"), category(source_id=two)):
+        refused(c.post("/backend/configs", json=full_body(exclusions=[pick]), headers=hdr(EDITOR)),
+                "exclusions: a catalog entry needs its source in sources")
+        refused(save(c, config_id, 1, sources=[1], exclusions=[pick]), "exclusions: a catalog entry needs its source in sources")
+        refused(save(c, config_id, 1, sources=[], exclusions=[pick]), "exclusions: a catalog entry needs its source in sources")
+    assert save(c, config_id, 1, sources=[1, two], exclusions=[document(source_id=two, key="b.docx"), category(source_id=two)]
+                ).status_code == 200
+
+
+def test_a_catalog_item_that_a_resync_removed_still_saves_and_is_listed_as_missing(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="gone.docx", name="Gone", removed=True)
+    add_catalog(sf, 1, key="here.docx", name="Here", category="Policy")
+    add_catalog(sf, 1, key="old.docx", name="Old", category="Retired", removed=True)
+    picks = [EXCLUSION, document(key="gone.docx"), document(key="here.docx"), category(value="Retired"), category()]
+    created = make(c, exclusions=picks)
+    assert created["missing_exclusions"] == [1, 3]
+    assert created["latest"]["exclusions"][1] == {**document(key="gone.docx"), "name": "Gone"}
+    assert all("missing_exclusions" not in e for e in created["latest"]["exclusions"])
+    assert config_of(c, created["id"])["missing_exclusions"] == [1, 3]
+    version = c.get(f"/backend/configs/{created['id']}/versions/1", headers=hdr(VIEWER)).get_json()
+    assert version["missing_exclusions"] == [1, 3]
+    saved = save(c, created["id"], 1, exclusions=picks).get_json()
+    assert saved["current_version"] == 2 and saved["missing_exclusions"] == [1, 3]
+
+
+def test_a_later_resync_marks_a_stored_pick_without_changing_the_version(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="a.docx", category="Policy")
+    config_id = make(c, exclusions=[document(), category()])["id"]
+    assert config_of(c, config_id)["missing_exclusions"] == []
+    with sf() as s:
+        for row in s.query(CatalogItem).all():
+            row.removed_at = utcnow()
+        s.commit()
+    body = config_of(c, config_id)
+    assert body["missing_exclusions"] == [0, 1] and len(body["latest"]["exclusions"]) == 2
+    assert [e["kind"] for e in body["latest"]["exclusions"]] == ["document", "category"]
+
+
+def test_a_config_with_no_catalog_pick_lists_no_missing_exclusion(env):
+    c, _, _ = env
+    created = make(c)
+    assert created["missing_exclusions"] == []
+    empty = c.post("/backend/configs", json={"name": "Empty"}, headers=hdr(EDITOR)).get_json()
+    assert empty["latest"] is None and empty["missing_exclusions"] == []
+    assert c.get(f"/backend/configs/{created['id']}/versions/1", headers=hdr(VIEWER)).get_json()["missing_exclusions"] == []
+
+
+def test_a_repeated_catalog_entry_is_stored_once_at_its_first_place():
+    from plugins.questionnaire_plugin.core.configs.service import validate_config_body
+    other = document(key="b.docx")
+    body = validate_config_body({"name": "x", "exclusions": [document(), EXCLUSION, other, document(name="again"), category(),
+                                                              EXCLUSION, category()]}, create=True)
+    assert body["exclusions"] == [document(), EXCLUSION, other, category(), EXCLUSION]
+    assert validate_config_body({"name": "x", "exclusions": [document(), document(source_id=2)]}, create=True)["exclusions"] == [
+        document(), document(source_id=2)]
+
+
+def test_a_viewer_cannot_save_a_catalog_exclusion(env):
+    c, _, sf = env
+    add_catalog(sf, 1)
+    config_id = make(c)["id"]
+    fields = {"sources": [1], "exclusions": [document()], "base_version": 1}
+    assert c.put(f"/backend/configs/{config_id}", json=fields, headers=hdr(VIEWER)).status_code == 403
+    assert c.post("/backend/configs", json=full_body(exclusions=[document()]), headers=hdr(VIEWER)).status_code == 403
+    assert version_count(sf) == 1
+
+
+@pytest.mark.parametrize("roles,order,saved", [
+    (("primary", "additional"), (0, 1), True), (("primary", "additional"), (1, 0), False),
+    (("additional", "additional"), (0, 1), True), (("additional", "additional"), (1, 0), True),
+    (("primary", "primary"), (0, 1), True), (("primary", "primary"), (1, 0), True),
+    (("primary", "additional", "primary"), (0, 1, 2), False), (("primary", "additional", "primary"), (0, 2, 1), True),
+    (("additional", "primary", "additional"), (0, 1, 2), False), (("additional", "primary", "additional"), (1, 0, 2), True),
+    (("additional",), (0,), True), ((), (), True),
+])
+def test_the_primary_sources_come_before_the_additional_ones_on_create_and_save(env, roles, order, saved):
+    c, _, sf = env
+    ids = [add_source(sf, role=role) for role in roles]
+    sources = [ids[i] for i in order]
+    config_id = make(c)["id"]
+    created = c.post("/backend/configs", json=full_body(sources=sources), headers=hdr(EDITOR))
+    update = save(c, config_id, 1, sources=sources)
+    for response in (created, update):
+        if saved:
+            assert response.status_code in (200, 201), response.get_json()
+            assert response.get_json()["latest"]["sources"] == sources
+        else:
+            refused(response, "sources: the primary sources come first")
+    assert version_count(sf) == (3 if saved else 1)
+
+
+def test_an_unknown_source_keeps_its_own_message_before_the_order_check(env):
+    c, _, sf = env
+    extra = add_source(sf, role="additional")
+    refused(c.post("/backend/configs", json=full_body(sources=[extra, 999]), headers=hdr(EDITOR)),
+            "sources: one of the sources does not exist")
+
+
+def test_an_order_only_save_is_a_new_version_and_compare_shows_it_with_nothing_added_or_removed(env):
+    c, _, sf = env
+    two = add_source(sf)
+    config_id = make(c, sources=[1, two])["id"]
+    saved = save(c, config_id, 1, sources=[two, 1]).get_json()
+    assert saved["current_version"] == 2 and saved["latest"]["sources"] == [two, 1]
+    changes = c.get(f"/backend/configs/{config_id}/compare?from=1&to=2", headers=hdr(VIEWER)).get_json()["changes"]
+    assert changes == [{"field": "sources", "old": [1, two], "new": [two, 1], "added": [], "removed": [], "updated": []}]
+
+
+def test_an_order_only_save_of_catalog_picks_is_a_change_with_nothing_added_or_removed(env):
+    c, _, sf = env
+    add_catalog(sf, 1, category="Policy")
+    config_id = make(c, exclusions=[document(), category()])["id"]
+    save(c, config_id, 1, exclusions=[category(), document()])
+    changes = c.get(f"/backend/configs/{config_id}/compare?from=1&to=2", headers=hdr(VIEWER)).get_json()["changes"]
+    assert [(ch["field"], ch["added"], ch["removed"]) for ch in changes] == [("exclusions", [], [])]
+
+
+def test_compare_lists_an_added_document_and_a_removed_category(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="a.docx", name="A", category="Policy")
+    config_id = make(c, exclusions=[category()])["id"]
+    save(c, config_id, 1, exclusions=[document()])
+    change = c.get(f"/backend/configs/{config_id}/compare?from=1&to=2", headers=hdr(VIEWER)).get_json()["changes"][0]
+    assert change["field"] == "exclusions"
+    assert change["added"] == [{**document(), "name": "A"}] and change["removed"] == [category()]
+
+
+def test_copy_keeps_the_source_order_and_the_catalog_picks(env):
+    c, _, sf = env
+    two = add_source(sf)
+    add_catalog(sf, 1, key="a.docx", name="A", category="Policy")
+    original = make(c, sources=[two, 1], exclusions=[EXCLUSION, document(), category()])
+    copy = c.post(f"/backend/configs/{original['id']}/copy", headers=hdr(EDITOR)).get_json()
+    assert copy["latest"]["sources"] == [two, 1]
+    assert copy["latest"]["exclusions"] == original["latest"]["exclusions"] and copy["missing_exclusions"] == []
+
+
+def test_a_version_that_a_role_change_put_out_of_order_stays_readable_and_copies_but_does_not_save_again(env):
+    c, _, sf = env
+    two = add_source(sf)
+    add_catalog(sf, 1, key="a.docx", name="A")
+    config = make(c, sources=[1, two], exclusions=[document()])
+    with sf() as s:
+        s.get(Source, 1).role = "additional"
+        s.commit()
+    assert config_of(c, config["id"])["latest"]["sources"] == [1, two]
+    assert c.get(f"/backend/configs/{config['id']}/versions/1", headers=hdr(VIEWER)).get_json()["sources"] == [1, two]
+    copy = c.post(f"/backend/configs/{config['id']}/copy", headers=hdr(EDITOR))
+    assert copy.status_code == 201 and copy.get_json()["latest"]["sources"] == [1, two]
+    assert copy.get_json()["latest"]["exclusions"] == config["latest"]["exclusions"]
+    refused(save(c, config["id"], 1, sources=[1, two], exclusions=[document()]), "sources: the primary sources come first")
+    assert save(c, config["id"], 1, sources=[two, 1], exclusions=[document()]).status_code == 200
+
+
+def test_a_new_run_takes_the_config_sources_in_the_saved_order(env):
+    c, _, sf = env
+    two = add_source(sf)
+    config_id = make(c, sources=[two, 1])["id"]
+    run = c.post("/backend/runs", json={"name": "r", "config_id": config_id}, headers=hdr(EDITOR))
+    assert run.status_code == 201, run.get_json()
+    assert run.get_json()["source_ids"] == [two, 1]
+    save(c, config_id, 1, sources=[1, two])
+    again = c.post("/backend/runs", json={"name": "r", "config_id": config_id}, headers=hdr(EDITOR))
+    assert again.get_json()["source_ids"] == [1, two]

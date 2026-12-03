@@ -29,15 +29,17 @@ from ..contexts.service import (
     validate_config_contexts,
 )
 from ..db.base import utcnow
-from ..db.models import Config, ConfigVersion, Run, Source
+from ..db.models import CatalogItem, Config, ConfigVersion, Run, Source
 from ..db.scoped import new_scoped, scoped_select
 from ..runs import lifecycle
 from ..runs.serialize import MAX_SOURCES_PER_RUN
 from ..runs.settings_store import effective_settings
-from ..sources.service import MAX_ID
+from ..sources.service import MAX_CATEGORY_VALUE, MAX_ID
 
 MAX_EXCLUSIONS = 200
 MAX_EXCLUSION_CHARS = 2000
+MAX_ITEM_KEY = 1024     # the width of the catalog item key and name columns
+PRIMARY_ROLE = "primary"
 MAX_NOTE_CHARS = 500
 MAX_REFERENCES = 10
 ANSWER_SETTING_KEYS = ("max_references", "show_suggestions")
@@ -68,15 +70,50 @@ def _int_list(value: Any, field: str, limit: int) -> list[int]:
     return list(dict.fromkeys(value))
 
 
-def _exclusions(value: Any) -> list[dict[str, str]]:
+def _exclusion(entry: Any) -> dict[str, Any]:
+    """One exclusion with an exact key set: a text, or a catalog pick of one document (``source_id`` and the catalog
+    ``key``) or of one category (``source_id`` and ``category``). A ``name`` sent with a document is not kept: the
+    server writes the catalog name when it checks the pick."""
+    bad = ConfigError(f"each exclusion is {{kind: text, text}} with 1 to {MAX_EXCLUSION_CHARS} characters, "
+                      f"{{kind: document, source_id, key}} or {{kind: category, source_id, category}}")
+    if not isinstance(entry, dict):
+        raise bad
+    kind = entry.get("kind")
+    if kind == "text" and set(entry) == {"kind", "text"}:
+        if _text(entry["text"], "exclusions", MAX_EXCLUSION_CHARS) is None:
+            raise bad
+        return {"kind": "text", "text": entry["text"]}
+    if kind not in ("document", "category"):
+        raise bad
+    field, limit = ("key", MAX_ITEM_KEY) if kind == "document" else ("category", MAX_CATEGORY_VALUE)
+    keys = {"kind", "source_id", field}
+    if set(entry) - {"name"} != keys or ("name" in entry and kind != "document"):
+        raise bad
+    source_id, picked = entry["source_id"], entry[field]
+    if isinstance(source_id, bool) or not isinstance(source_id, int) or not 0 < source_id <= MAX_ID:
+        raise bad
+    if not isinstance(picked, str) or not 0 < len(picked) <= limit or "\x00" in picked:
+        raise bad
+    name = entry.get("name")
+    if name is not None and (not isinstance(name, str) or len(name) > MAX_ITEM_KEY or "\x00" in name):
+        raise bad
+    return {"kind": kind, "source_id": source_id, field: picked}
+
+
+def _exclusions(value: Any) -> list[dict[str, Any]]:
+    """The exclusions of a body in their order; a catalog pick that repeats stays once, at its first place."""
     if not isinstance(value, list) or len(value) > MAX_EXCLUSIONS:
         raise ConfigError(f"exclusions must be a list of at most {MAX_EXCLUSIONS} items")
-    out = []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
     for entry in value:
-        text = entry.get("text") if isinstance(entry, dict) and set(entry) == {"kind", "text"} and entry["kind"] == "text" else None
-        if _text(text, "exclusions", MAX_EXCLUSION_CHARS) is None:
-            raise ConfigError(f"each exclusion is {{kind: text, text}} with 1 to {MAX_EXCLUSION_CHARS} characters")
-        out.append({"kind": "text", "text": text})
+        item = _exclusion(entry)
+        if item["kind"] != "text":
+            ident = (item["kind"], item["source_id"], item.get("key") or item["category"])
+            if ident in seen:
+                continue
+            seen.add(ident)
+        out.append(item)
     return out
 
 
@@ -141,17 +178,81 @@ def validate_config_body(payload: Any, *, create: bool) -> dict[str, Any]:
     return out
 
 
+def _catalog_rows(session: Session, project_id: int, exclusions: list[dict[str, Any]], *, live_only: bool
+                  ) -> tuple[dict[tuple[int, str], str], set[tuple[int, str]]]:
+    """The catalog rows that the catalog picks of ``exclusions`` point at, in at most two queries (one for the
+    document keys, one for the categories): ``{(source_id, key): name}`` and ``{(source_id, category)}``.
+    ``live_only`` leaves out the rows that a sync marked removed."""
+    documents = [e for e in exclusions if e["kind"] == "document"]
+    categories = [e for e in exclusions if e["kind"] == "category"]
+    named: dict[tuple[int, str], str] = {}
+    listed: set[tuple[int, str]] = set()
+    live = [CatalogItem.removed_at.is_(None)] if live_only else []
+    if documents:
+        rows = session.execute(scoped_select(
+            CatalogItem, project_id, CatalogItem.source_id.in_({e["source_id"] for e in documents}),
+            CatalogItem.item_key.in_({e["key"] for e in documents}), *live)
+            .with_only_columns(CatalogItem.source_id, CatalogItem.item_key, CatalogItem.name))
+        named = {(source_id, key): name for source_id, key, name in rows}
+    if categories:
+        category_of = CatalogItem.metadata_["category"].as_string()
+        rows = session.execute(scoped_select(
+            CatalogItem, project_id, CatalogItem.source_id.in_({e["source_id"] for e in categories}),
+            category_of.in_({e["category"] for e in categories}), *live)
+            .with_only_columns(CatalogItem.source_id, category_of).distinct())
+        listed = {(source_id, category) for source_id, category in rows}
+    return named, listed
+
+
+def _checked_exclusions(session: Session, project_id: int, sources: list[int], exclusions: list[dict[str, Any]]
+                        ) -> list[dict[str, Any]]:
+    """Every catalog pick is of a source of the same body and of a key or a category that the source listed once
+    (a row a later sync removed still counts: the pick stays valid). A document pick gets the catalog name."""
+    for entry in exclusions:
+        if entry["kind"] != "text" and entry["source_id"] not in sources:
+            raise ConfigError("exclusions: a catalog entry needs its source in sources")
+    named, listed = _catalog_rows(session, project_id, exclusions, live_only=False)
+    out = []
+    for entry in exclusions:
+        if entry["kind"] == "document":
+            if (entry["source_id"], entry["key"]) not in named:
+                raise ConfigError("exclusions: a document is not in the catalog of its source")
+            out.append({**entry, "name": named[(entry["source_id"], entry["key"])]})
+        else:
+            if entry["kind"] == "category" and (entry["source_id"], entry["category"]) not in listed:
+                raise ConfigError("exclusions: a category is not in the catalog of its source")
+            out.append(entry)
+    return out
+
+
+def missing_exclusions(session: Session, project_id: int, exclusions: list[dict[str, Any]] | None) -> list[int]:
+    """Positions of the catalog picks that have no live catalog row now (a re-sync removed the item or the category).
+    A text exclusion is never listed. The stored list is not changed: the pick stays and is only marked."""
+    entries = exclusions or []
+    if not any(e.get("kind") in ("document", "category") for e in entries):
+        return []
+    named, listed = _catalog_rows(session, project_id, entries, live_only=True)
+    return [i for i, e in enumerate(entries)
+            if (e["kind"] == "document" and (e["source_id"], e["key"]) not in named)
+            or (e["kind"] == "category" and (e["source_id"], e["category"]) not in listed)]
+
+
 def _version_values(session: Session, project_id: int, data: dict[str, Any]) -> dict[str, Any]:
-    """The checked columns of a new version: every source is live and in the project, every context is live."""
+    """The checked columns of a new version: every source is live and in the project and the primary sources come
+    first, every catalog pick points at a catalog row of a source of the body, every context is live."""
     ids = data["sources"]
     if ids:
-        found = set(session.execute(scoped_select(Source, project_id, Source.id.in_(ids), Source.is_deleted.is_(False))
-                                    .with_only_columns(Source.id)).scalars())
-        if found != set(ids):
+        roles = dict(session.execute(scoped_select(Source, project_id, Source.id.in_(ids), Source.is_deleted.is_(False))
+                                     .with_only_columns(Source.id, Source.role)).all())
+        if set(roles) != set(ids):
             raise ConfigError("sources: one of the sources does not exist")
+        flags = [roles[i] == PRIMARY_ROLE for i in ids]
+        if flags != sorted(flags, reverse=True):
+            raise ConfigError("sources: the primary sources come first")
+    exclusions = _checked_exclusions(session, project_id, ids, data["exclusions"])
     wanted = list(data["overall"]) + [i for ids in data["groups"].values() for i in ids]
     current = current_version_ids(session, project_id, wanted)
-    return {"sources": data["sources"], "exclusions": data["exclusions"], "guidance": data["guidance"],
+    return {"sources": data["sources"], "exclusions": exclusions, "guidance": data["guidance"],
             "overall_context_version_ids": [current[i] for i in data["overall"]],
             "group_contexts": [{"group": name, "context_version_ids": [current[i] for i in ids]}
                                for name, ids in data["groups"].items()],
@@ -250,7 +351,14 @@ def version_contexts(session: Session, project_id: int, version: ConfigVersion |
 def config_detail(session: Session, project_id: int, config: Config) -> dict[str, Any]:
     latest = latest_config_version(session, project_id, config)
     return {**config_to_dict(config), "latest": version_to_dict(latest) if latest else None,
-            "contexts": version_contexts(session, project_id, latest)}
+            "contexts": version_contexts(session, project_id, latest),
+            "missing_exclusions": missing_exclusions(session, project_id, latest.exclusions if latest else None)}
+
+
+def version_detail(session: Session, project_id: int, version: ConfigVersion) -> dict[str, Any]:
+    """One version with the names of its contexts and ``missing_exclusions``, a sibling of the stored fields."""
+    return {**version_to_dict(version), "contexts": version_contexts(session, project_id, version),
+            "missing_exclusions": missing_exclusions(session, project_id, version.exclusions)}
 
 
 def get_version(session: Session, project_id: int, config: Config, number: int) -> ConfigVersion | None:

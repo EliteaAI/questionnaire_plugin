@@ -3,7 +3,7 @@ import { Alert, Box, Button, CircularProgress, Link, List, ListItem, Paper, Text
 import Field from '../components/Field.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet } from '../lib/api.js'
-import { compareRows, contextNames } from '../lib/configs.js'
+import { compareRows, contextNames, exclusionLines } from '../lib/configs.js'
 import { formatDate } from '../lib/format.js'
 
 const LIST_LIMIT = 'limit=200'
@@ -44,7 +44,7 @@ function VersionView({ version, sourceNames }) {
         <Items items={(version.sources || []).map(id => sourceNames[id] ?? `Source #${id}`)} empty="No sources" />
       </Section>
       <Section title="Exclusions">
-        <Items items={(version.exclusions || []).map(item => item.text)} empty="No exclusions" />
+        <Items items={exclusionLines(version.exclusions, version.missing_exclusions)} empty="No exclusions" />
       </Section>
       <Section title="Guidance">
         <Typography sx={{ whiteSpace: 'pre-wrap' }} color={version.guidance ? 'text.primary' : 'text.secondary'}>{version.guidance || 'No guidance'}</Typography>

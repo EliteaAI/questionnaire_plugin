@@ -269,6 +269,161 @@ def test_a_refused_create_reloads_the_config_only_when_the_config_fixes_the_sour
     assert no_error == {"reload": False, "message": ""}
 
 
+@pytest.fixture(scope="module")
+def catalog(configs):
+    answers = configs["catalog"]
+    assert "error" not in answers, answers.get("error")
+    return answers
+
+
+def test_order_sources_puts_primary_first_and_keeps_the_order_inside_each_role(catalog):
+    # mixed, already in order, only additional, empty, null, unknown roles count as primary, no roles at all
+    assert catalog["order"] == [[1, 2, 3, 4], [1, 2, 3, 4], [4, 3], [], [], [9, 8, 3], [3, 1]]
+    # empty, one primary, one additional, in order, additional first, primary after additional, primaries swapped
+    assert catalog["ordered"] == [True, True, True, True, False, False, True]
+
+
+@pytest.mark.parametrize(("case", "order"), [
+    ("primaryDown", [2, 1, 3, 4]),
+    ("primaryUp", [2, 1, 3, 4]),
+    ("additionalDown", [1, 2, 4, 3]),
+    ("allAdditional", [4, 3]),
+], ids=["primary-down", "primary-up", "additional-down", "only-additional"])
+def test_a_move_that_keeps_the_primary_sources_first_is_made(catalog, case, order):
+    assert catalog["moves"][case] == {"order": order, "refused": False, "can": True}
+
+
+@pytest.mark.parametrize("case", [
+    "additionalAbovePrimary", "primaryBelowAdditional", "dropOnTop", "dropPrimaryLast", "samePlace", "pastTheEnd",
+    "beforeTheStart", "notANumber", "oneSource", "empty",
+])
+def test_a_move_that_breaks_the_rule_or_leaves_the_list_changes_nothing(catalog, case):
+    move = catalog["moves"][case]
+    assert move["refused"] is True and move["can"] is False
+    assert move["order"] == ([1] if case == "oneSource" else [] if case == "empty" else [1, 2, 3, 4])
+
+
+def test_the_focus_stays_on_the_arrow_unless_the_move_disables_it(catalog):
+    focus = catalog["focus"]
+    assert focus["middle"] == "up" and focus["middleDown"] == "down"
+    # the first place, the place right below the last primary source, and the last place disable the arrow just used
+    assert focus["toFirst"] == "down" and focus["belowLastPrimary"] == "down" and focus["twoSources"] == "down"
+    assert focus["toLast"] == "up" and focus["lastPrimary"] == "up"
+    # no arrow of the row can move: no target
+    assert focus["noOtherMove"] is None
+
+
+def test_order_rows_name_each_arrow_and_disable_the_moves_that_break_the_rule(catalog):
+    rows = catalog["rows"]["editor"]
+    assert [row["up"]["label"] for row in rows] == ["Move Files up", "Move Wiki up", "Move SharePoint up", "Move Toolkit up"]
+    assert [row["down"]["label"] for row in rows] == ["Move Files down", "Move Wiki down", "Move SharePoint down", "Move Toolkit down"]
+    # first row, last primary, first additional below a primary, last row
+    assert [(row["up"]["enabled"], row["down"]["enabled"]) for row in rows] == [(False, True), (True, False), (False, True), (True, False)]
+    assert all(row["draggable"] for row in rows)
+    assert [row["role"] for row in rows] == ["primary", "primary", "additional", "additional"]
+    # a source the project list does not hold keeps a readable name and no move
+    assert catalog["rows"]["unknown"][0]["name"] == "Source #7"
+    assert catalog["rows"]["none"] == [[], []]
+
+
+def test_a_viewer_sees_the_order_with_no_arrows_and_no_drag(catalog):
+    assert catalog["rows"]["viewer"] == [
+        {"id": 3, "name": "SharePoint", "role": "additional", "draggable": False, "up": None, "down": None},
+        {"id": 1, "name": "Files", "role": "primary", "draggable": False, "up": None, "down": None},
+    ]
+
+
+def test_a_saved_config_splits_text_and_catalog_exclusions_and_opens_primary_first(catalog):
+    form = catalog["form"]
+    assert form["sources"] == [1, 3]
+    assert form["exclusionsText"] == "a\nb"
+    assert form["catalogExclusions"] == [
+        {"kind": "document", "source_id": 1, "key": "k1", "name": "Doc 1", "missing": False},
+        {"kind": "category", "source_id": 3, "category": "Légal", "missing": False},
+        {"kind": "document", "source_id": 1, "key": "k2", "name": "Gone doc", "missing": True},
+    ]
+    # without roles the stored order stays
+    assert catalog["formNoRoles"] == [3, 1]
+
+
+def test_a_save_sends_text_lines_first_then_catalog_entries_without_view_marks(catalog):
+    assert catalog["save"]["sources"] == [1, 3]
+    assert catalog["save"]["exclusions"] == [
+        {"kind": "text", "text": "a"}, {"kind": "text", "text": "b"},
+        {"kind": "document", "source_id": 1, "key": "k1"}, {"kind": "category", "source_id": 3, "category": "Légal"},
+        {"kind": "document", "source_id": 1, "key": "k2"},
+    ]
+    assert catalog["create"]["exclusions"] == [{"kind": "document", "source_id": 1, "key": "k1"}]
+
+
+def test_a_rename_of_an_out_of_order_config_with_catalog_entries_stays_a_rename(catalog):
+    assert catalog["rename"] == {"renameOnly": True, "body": {"name": "New name"},
+                                 "notice": "Name and description saved. No new version was made."}
+    # any version change writes the sorted order and keeps the catalog entries
+    assert catalog["guidance"]["renameOnly"] is False
+    assert catalog["guidance"]["body"]["sources"] == [1, 3]
+    assert catalog["guidance"]["body"]["exclusions"] == catalog["save"]["exclusions"]
+    removed = catalog["removedPick"]
+    assert removed["renameOnly"] is False and {"kind": "document", "source_id": 1, "key": "k1"} not in removed["body"]["exclusions"]
+
+
+def test_a_source_that_leaves_the_config_takes_its_catalog_exclusions_and_says_how_many(catalog):
+    drop = catalog["drop"]
+    assert drop[0] == {"kept": [{"kind": "category", "source_id": 3, "category": "Légal"}], "dropped": 2}
+    assert drop[1]["dropped"] == 3 and drop[1]["kept"] == []
+    assert drop[2]["dropped"] == 0 and len(drop[2]["kept"]) == 3
+    assert drop[3] == {"kept": [], "dropped": 0}
+    assert drop[4] == {"kept": [], "dropped": 1}
+    change = catalog["change"]
+    assert change["dropOne"]["notice"] == "1 exclusion of SharePoint was removed with the source."
+    assert change["dropTwo"]["notice"] == "2 exclusions of Files were removed with the source."
+    assert change["dropAll"]["notice"] == "3 exclusions of Files, SharePoint were removed with the source."
+    assert change["noPicks"]["notice"] is None and change["addPrimary"]["notice"] is None
+
+
+def test_a_newly_checked_source_takes_its_place_by_role(catalog):
+    assert catalog["change"]["addAdditional"]["sources"] == [2, 3]
+    assert catalog["change"]["addPrimary"]["sources"] == [1, 2, 3]
+
+
+def test_a_catalog_pick_is_kept_once_per_source_and_key(catalog):
+    pick = catalog["pick"]
+    assert len(pick["added"]) == 2 and pick["first"] == [{"kind": "document", "source_id": 1, "key": "k1", "name": "Doc 1"}]
+    # the same key under a new name is the same document; the same key of another source is not
+    assert pick["sameKeyOtherName"] == [{"kind": "document", "source_id": 1, "key": "k1", "name": "Doc 1"}]
+    assert len(pick["sameKeyOtherSource"]) == 2
+    assert pick["sameCategory"] == [{"kind": "category", "source_id": 3, "category": "Légal"}]
+    # a category value is exact, so another case is another category
+    assert len(pick["categoryCase"]) == 2
+
+
+def test_exclusion_labels_show_text_document_name_and_category(catalog):
+    assert catalog["labels"] == ["no prices", "Kérdőív 日本", "k1", "Category: Légal", "Category: ", "", ""]
+    assert catalog["compare"][0]["added"] == ["Doc 1"] and catalog["compare"][0]["removed"] == ["Category: Légal"]
+
+
+def test_the_version_page_marks_the_exclusions_that_left_the_catalog(catalog):
+    lines = catalog["lines"]
+    assert lines[0] == ["a", "Doc 1", "b", "Category: Légal", "Gone doc · No longer in the catalog"]
+    assert lines[1] == ["Doc 1"] and lines[2] == []
+    # a position past the end marks nothing
+    assert lines[3] == ["Category: x · No longer in the catalog"]
+
+
+def test_only_sources_with_a_catalog_offer_catalog_picks(catalog):
+    # form order is kept; the toolkit source and a source the project does not list are left out
+    assert catalog["catalogSources"] == [[3, 1, 2], [], [], []]
+
+
+def test_the_form_names_an_out_of_order_form_and_counts_catalog_picks_in_the_limit(catalog):
+    problems = catalog["problems"]
+    assert problems["outOfOrder"] == ["Primary sources come first."]
+    assert problems["inOrder"] == problems["noRoles"] == problems["atCap"] == []
+    message = "Use at most 200 exclusions, text lines and catalog picks together."
+    assert problems["overCap"] == problems["onlyPicksOverCap"] == [message]
+    assert problems["textOnlyOverCap"] == ["Use at most 200 exclusions, one per line."]
+
+
 def test_a_run_from_a_config_sends_the_config_sources_and_drops_picker_leftovers(configs):
     with_config, without, empty_config = configs["runBody"]
     # the picked source 1 and the blank extra text do not reach the server; the config sources do

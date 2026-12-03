@@ -1,13 +1,18 @@
-import { useState } from 'react'
-import { Alert, Box, Button, Checkbox, FormControlLabel, IconButton, Paper, TextField, Typography } from '@mui/material'
+import { useEffect, useRef, useState } from 'react'
+import { Alert, Box, Button, Checkbox, FormControlLabel, IconButton, MenuItem, Paper, TextField, Typography } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
+import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward'
+import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward'
 import CloseIcon from '@mui/icons-material/Close'
+import DragIndicatorIcon from '@mui/icons-material/DragIndicator'
 import Field from './Field.jsx'
+import { CatalogSearch } from './SourceDetail.jsx'
 import { apiPost, apiPut } from '../lib/api.js'
 import {
   MAX_CONTEXTS_PER_LEVEL, MAX_DESCRIPTION_CHARS, MAX_EXCLUSION_CHARS, MAX_GROUP_CHARS, MAX_GUIDANCE_CHARS, MAX_NAME_CHARS,
-  MAX_NOTE_CHARS, MAX_REFERENCES, MAX_SOURCES, MIN_REFERENCES, addGroup, createBody, emptyForm, formFromConfig, formProblems,
-  saveNotice, saveRequest,
+  MAX_NOTE_CHARS, MAX_REFERENCES, MAX_SOURCES, MIN_REFERENCES, MISSING_EXCLUSION, ORDER_REFUSED, addGroup, arrowAfterMove,
+  catalogSources, changeSources, createBody, emptyForm, exclusionKey, exclusionLabel, formFromConfig, formProblems, moveSource,
+  orderRows, pickExclusion, saveNotice, saveRequest,
 } from '../lib/configs.js'
 
 export const CONFLICT_TEXT = 'This config was changed by someone else. Reload to see the latest version, then save again.'
@@ -48,13 +53,22 @@ function CheckList({ legend, items, value, onChange, max, readOnly, empty }) {
 // makes a new version, unless only the name or the description changed: that is a rename and makes no version (saveRequest).
 // A viewer gets the same form with read-only fields and no Save.
 // `sources` and `contexts` are the lists of the project; `defaults` is the answer in GET /configs/defaults.
+// The roles of `sources` decide the order rule: every primary source comes before every additional one.
 export default function ConfigEditor({ config, defaults, sources, contexts, canEdit, onSaved, onConflict }) {
   const create = config == null
-  const [form, setForm] = useState(() => (config ? formFromConfig(config, defaults) : emptyForm(defaults)))
+  const roles = Object.fromEntries(sources.map(source => [source.id, source.role]))
+  const names = Object.fromEntries(sources.map(source => [source.id, source.name]))
+  const [form, setForm] = useState(() => (config ? formFromConfig(config, defaults, roles) : emptyForm(defaults)))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [conflict, setConflict] = useState(false)
   const [notice, setNotice] = useState(null)
+  const [orderStatus, setOrderStatus] = useState('')
+  const [droppedNotice, setDroppedNotice] = useState(null)
+  const [catalogSourceId, setCatalogSourceId] = useState(null)
+  const arrowButtons = useRef(new Map())
+  const focusAfterMove = useRef(null)
+  const dragFrom = useRef(null)
   const readOnly = !canEdit
   const set = (key, value) => {
     setNotice(null)
@@ -67,10 +81,51 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
   }))
   const contextItems = contexts.map(context => ({ id: context.id, label: context.name }))
   const setGroup = (index, patch) => set('groups', form.groups.map((group, i) => (i === index ? { ...group, ...patch } : group)))
+  const rows = orderRows(form.sources, roles, names, canEdit)
+  const withCatalog = catalogSources(form.sources, sources)
+  const catalogSource = withCatalog.find(source => source.id === catalogSourceId) || withCatalog[0] || null
+
+  // A disabled button drops the focus, so the focus moves after React has drawn the new order and the new disabled states.
+  useEffect(() => {
+    const target = focusAfterMove.current
+    focusAfterMove.current = null
+    if (target) arrowButtons.current.get(`${target.id}:${target.arrow}`)?.focus()
+  }, [form.sources])
+
+  function changeSourceList(ids) {
+    const next = changeSources(form, ids, roles, names)
+    setDroppedNotice(next.notice)
+    setNotice(null)
+    setForm(prev => ({ ...prev, sources: next.sources, catalogExclusions: next.catalogExclusions }))
+  }
+
+  // moveSource gives back the same list for a refused move, so the order stays and the status line says why.
+  function move(from, to, arrow) {
+    const next = moveSource(form.sources, from, to, roles)
+    if (next === form.sources) {
+      if (from !== to) setOrderStatus(ORDER_REFUSED)
+      return
+    }
+    if (arrow) focusAfterMove.current = { id: form.sources[from], arrow: arrowAfterMove(next, to, arrow, roles) }
+    setOrderStatus(`${names[form.sources[from]] ?? `Source #${form.sources[from]}`} is now number ${to + 1} of ${next.length}.`)
+    set('sources', next)
+  }
+
+  function drop(event, to) {
+    event.preventDefault()
+    const from = dragFrom.current
+    dragFrom.current = null
+    if (from != null) move(from, to, null)
+  }
+
+  const arrowRef = key => node => {
+    if (node) arrowButtons.current.set(key, node)
+    else arrowButtons.current.delete(key)
+  }
 
   async function save(event) {
     event.preventDefault()
-    const found = formProblems(form)
+    const found = formProblems(form, roles)
     if (found.length > 0) {
       setError(found.join(' '))
       return
@@ -80,7 +135,7 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
     setConflict(false)
     setNotice(null)
     try {
-      const request = create ? null : saveRequest(form, config, defaults)
+      const request = create ? null : saveRequest(form, config, defaults, roles)
       const saved = create ? await apiPost('/configs', createBody(form)) : await apiPut(`/configs/${config.id}`, request.body)
       // A rename keeps this form on screen (the page key only changes with the version), so it needs its own message and a free Save.
       setNotice(saveNotice(request))
@@ -117,9 +172,59 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
       </Field>
 
       <CheckList
-        legend="Sources" items={sourceItems} value={form.sources} onChange={value => set('sources', value)} max={MAX_SOURCES}
+        legend="Sources" items={sourceItems} value={form.sources} onChange={changeSourceList} max={MAX_SOURCES}
         readOnly={readOnly} empty="No sources yet. Add a source first."
       />
+      {droppedNotice && <Alert severity="info" variant="outlined" role="status">{droppedNotice}</Alert>}
+
+      {rows.length > 0 && (
+        <Box sx={{ display: 'grid', gap: 1 }}>
+          <Typography component="h2" variant="h2">Order of sources</Typography>
+          {!readOnly && (
+            <Typography variant="caption" color="text.secondary">
+              Drag a source or use its arrows. A primary source stays above the additional sources.
+            </Typography>
+          )}
+          <Paper variant="outlined" component="ol" aria-label="Order of sources" sx={{ m: 0, px: 2, py: 1, listStyle: 'none' }}>
+            {rows.map((row, position) => (
+              <Box
+                component="li" key={row.id} draggable={row.draggable}
+                // Firefox starts no drag without data, so the source id goes in as plain text.
+                onDragStart={row.draggable ? event => {
+                  dragFrom.current = position
+                  event.dataTransfer.effectAllowed = 'move'
+                  event.dataTransfer.setData('text/plain', String(row.id))
+                } : undefined}
+                onDragOver={row.draggable ? event => event.preventDefault() : undefined}
+                onDrop={row.draggable ? event => drop(event, position) : undefined}
+                onDragEnd={row.draggable ? () => { dragFrom.current = null } : undefined}
+                sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 0.5, cursor: row.draggable ? 'grab' : 'default' }}
+              >
+                {row.draggable && <DragIndicatorIcon fontSize="small" color="action" aria-hidden />}
+                <Typography sx={{ flex: 1 }}>{position + 1}. {row.name}</Typography>
+                <Typography variant="caption" color="text.secondary">{row.role === 'additional' ? 'Additional' : 'Primary'}</Typography>
+                {row.up && (
+                  <IconButton
+                    size="small" aria-label={row.up.label} disabled={!row.up.enabled} ref={arrowRef(`${row.id}:up`)}
+                    onClick={() => move(position, position - 1, 'up')}
+                  >
+                    <ArrowUpwardIcon sx={{ fontSize: 16 }} />
+                  </IconButton>
+                )}
+                {row.down && (
+                  <IconButton
+                    size="small" aria-label={row.down.label} disabled={!row.down.enabled} ref={arrowRef(`${row.id}:down`)}
+                    onClick={() => move(position, position + 1, 'down')}
+                  >
+                    <ArrowDownwardIcon sx={{ fontSize: 16 }} />
+                  </IconButton>
+                )}
+              </Box>
+            ))}
+          </Paper>
+          <Typography role="status" variant="caption" color="text.secondary">{orderStatus}</Typography>
+        </Box>
+      )}
 
       <Field id="config-exclusions" label="Exclusions, one per line">
         <TextField
@@ -129,6 +234,49 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
           sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
         />
       </Field>
+
+      <Box sx={{ display: 'grid', gap: 1.5 }}>
+        <Typography component="h2" variant="h2">Exclusions from the catalog</Typography>
+        {form.catalogExclusions.length === 0
+          ? <Typography color="text.secondary">No catalog exclusions.</Typography>
+          : (
+            <Paper variant="outlined" component="ul" aria-label="Exclusions from the catalog" sx={{ m: 0, px: 2, py: 1, listStyle: 'none' }}>
+              {form.catalogExclusions.map(entry => (
+                <Box component="li" key={exclusionKey(entry)} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 0.25 }}>
+                  <Typography sx={{ flex: 1 }}>{exclusionLabel(entry)} · {names[entry.source_id] ?? `Source #${entry.source_id}`}</Typography>
+                  {entry.missing && <Typography variant="caption" color="text.secondary">{MISSING_EXCLUSION}</Typography>}
+                  {!readOnly && (
+                    <IconButton
+                      size="small" aria-label={`Remove exclusion ${exclusionLabel(entry)}`}
+                      onClick={() => set('catalogExclusions', form.catalogExclusions.filter(item => exclusionKey(item) !== exclusionKey(entry)))}
+                    >
+                      <CloseIcon sx={{ fontSize: 16 }} />
+                    </IconButton>
+                  )}
+                </Box>
+              ))}
+            </Paper>
+          )}
+        {!readOnly && withCatalog.length === 0 && (
+          <Typography variant="caption" color="text.secondary">Pick a source with a catalog above to exclude its documents or categories.</Typography>
+        )}
+        {!readOnly && catalogSource && (
+          <>
+            <Field id="config-catalog-source" label="Catalog of">
+              <TextField
+                id="config-catalog-source" select size="small" sx={{ minWidth: 240 }} value={catalogSource.id}
+                onChange={event => setCatalogSourceId(Number(event.target.value))} SelectProps={{ labelId: 'config-catalog-source-label' }}
+              >
+                {withCatalog.map(source => <MenuItem key={source.id} value={source.id}>{source.name}</MenuItem>)}
+              </TextField>
+            </Field>
+            <CatalogSearch
+              key={catalogSource.id} source={catalogSource} picked={form.catalogExclusions}
+              onPick={entry => set('catalogExclusions', pickExclusion(form.catalogExclusions, entry))}
+            />
+          </>
+        )}
+      </Box>
 
       <Field id="config-guidance" label="Guidance">
         <TextField

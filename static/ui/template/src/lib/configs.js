@@ -67,6 +67,123 @@ export const exclusionsToText = exclusions => (exclusions || [])
   .map(item => item.text)
   .join('\n')
 
+export const MISSING_EXCLUSION = 'No longer in the catalog'
+
+// A document or a category picked from the catalog of a source. Any other entry is free text.
+export const isCatalogExclusion = entry => entry?.kind === 'document' || entry?.kind === 'category'
+
+// The text of one exclusion: the text, the document name (the key when the name is missing), or "Category: <value>".
+export function exclusionLabel(entry) {
+  if (entry?.kind === 'document') return entry.name || entry.key || ''
+  if (entry?.kind === 'category') return `Category: ${entry.category ?? ''}`
+  return entry?.text ?? ''
+}
+
+// One string per entry, so the form can tell that an entry is picked already and React has a stable key.
+export const exclusionKey = entry => JSON.stringify(entry?.kind === 'document' ? ['document', entry.source_id, entry.key]
+  : entry?.kind === 'category' ? ['category', entry.source_id, entry.category] : ['text', entry?.text ?? ''])
+
+// A pick that is in the list already changes nothing, so the same document cannot be excluded twice.
+export const pickExclusion = (entries, entry) => {
+  const list = entries || []
+  return list.some(item => exclusionKey(item) === exclusionKey(entry)) ? list : [...list, entry]
+}
+
+// The catalog entries of the sources still in the config, and how many left with a source.
+export function dropSourceExclusions(entries, ids) {
+  const list = entries || []
+  const keep = new Set(ids || [])
+  const kept = list.filter(entry => keep.has(entry.source_id))
+  return { kept, dropped: list.length - kept.length }
+}
+
+// The sources and catalog picks after the Sources checkboxes changed. A new source takes its place by role; a source that left
+// takes its catalog picks with it, and `notice` says how many (null when none left).
+export function changeSources(form, ids, roles, names) {
+  const { kept, dropped } = dropSourceExclusions(form.catalogExclusions, ids)
+  const gone = (form.sources || []).filter(id => !(ids || []).includes(id)).map(id => names?.[id] ?? `Source #${id}`).join(', ')
+  const notice = dropped === 0 ? null
+    : `${dropped} ${dropped === 1 ? 'exclusion' : 'exclusions'} of ${gone} ${dropped === 1 ? 'was' : 'were'} removed with the source.`
+  return { sources: orderSources(ids, roles), catalogExclusions: kept, notice }
+}
+
+// The sources of the form, in form order, that have a catalog to pick from: a toolkit source reads an index and lists no items.
+export function catalogSources(ids, sources) {
+  const byId = new Map((sources || []).map(source => [source.id, source]))
+  return (ids || []).map(id => byId.get(id)).filter(source => source && source.type !== 'other_toolkit')
+}
+
+// The exclusion lines of a saved version. `missing` holds the positions whose catalog row left the catalog after a re-sync.
+export function exclusionLines(exclusions, missing) {
+  const gone = new Set(missing || [])
+  return (exclusions || []).map((entry, position) => (gone.has(position)
+    ? `${exclusionLabel(entry)} · ${MISSING_EXCLUSION}` : exclusionLabel(entry)))
+}
+
+// The stored shape of a catalog entry. The server sets the document name, and the `missing` mark is for the view only.
+const catalogFields = entry => (entry.kind === 'document'
+  ? { kind: 'document', source_id: entry.source_id, key: entry.key }
+  : { kind: 'category', source_id: entry.source_id, category: entry.category })
+
+// ---------------------------------------------------------------- source order
+
+export const ORDER_REFUSED = 'A primary source stays above the additional sources.'
+export const ORDER_PROBLEM = 'Primary sources come first.'
+
+// `roles` is {source id: role}. A source with no known role counts as primary, as the server stores a new source.
+const roleOf = (roles, id) => (roles?.[id] === 'additional' ? 'additional' : 'primary')
+
+// True when no primary source comes after an additional one. No primary or only primary sources: any order.
+export function sourcesOrdered(ids, roles) {
+  let additionalSeen = false
+  for (const id of ids || []) {
+    if (roleOf(roles, id) === 'additional') additionalSeen = true
+    else if (additionalSeen) return false
+  }
+  return true
+}
+
+// Primary sources first. The order inside each role stays, so a valid order comes back unchanged.
+export function orderSources(ids, roles) {
+  const list = ids || []
+  return [...list.filter(id => roleOf(roles, id) === 'primary'), ...list.filter(id => roleOf(roles, id) === 'additional')]
+}
+
+// The order after the source at `from` moves to `to`. A move out of range, to the same place, or one that puts an additional
+// source above a primary one gives back the same list object, so the caller can tell a refused move.
+export function moveSource(ids, from, to, roles) {
+  const list = ids || []
+  const inRange = position => Number.isInteger(position) && position >= 0 && position < list.length
+  if (!inRange(from) || !inRange(to) || from === to) return ids
+  const next = [...list]
+  const [moved] = next.splice(from, 1)
+  next.splice(to, 0, moved)
+  return sourcesOrdered(next, roles) ? next : ids
+}
+
+export const canMoveSource = (ids, from, to, roles) => moveSource(ids, from, to, roles) !== ids
+
+const STEP = { up: -1, down: 1 }
+
+// The arrow that gets the focus after an arrow move: the same arrow, or the other one of the row when the same one is now disabled,
+// because a disabled button drops the focus. `ids` is the new order and `position` the new place of the moved source.
+export function arrowAfterMove(ids, position, arrow, roles) {
+  const can = name => canMoveSource(ids, position, position + STEP[name], roles)
+  if (can(arrow)) return arrow
+  const other = arrow === 'up' ? 'down' : 'up'
+  return can(other) ? other : null
+}
+
+// One row of "Order of sources" per form source. A viewer gets no arrows and no drag.
+export function orderRows(ids, roles, names, canEdit) {
+  const list = ids || []
+  return list.map((id, position) => {
+    const name = names?.[id] ?? `Source #${id}`
+    const arrow = (direction, to) => (canEdit ? { label: `Move ${name} ${direction}`, enabled: canMoveSource(list, position, to, roles) } : null)
+    return { id, name, role: roleOf(roles, id), draggable: Boolean(canEdit), up: arrow('up', position - 1), down: arrow('down', position + 1) }
+  })
+}
+
 // ---------------------------------------------------------------- the form
 
 const validReferences = value => value !== '' && value != null
@@ -83,7 +200,7 @@ const clampReferences = value => {
 // A new form starts from the admin values of GET /configs/defaults (keys "run.max_references" and "run.show_suggestions").
 export function emptyForm(defaults) {
   return {
-    name: '', description: '', sources: [], exclusionsText: '', guidance: '', overallIds: [], groups: [],
+    name: '', description: '', sources: [], exclusionsText: '', catalogExclusions: [], guidance: '', overallIds: [], groups: [],
     maxReferences: clampReferences(defaults?.['run.max_references'] ?? FALLBACK_REFERENCES),
     showSuggestions: defaults?.['run.show_suggestions'] !== false,
     changeNote: '', skippedContexts: [],
@@ -93,10 +210,14 @@ export function emptyForm(defaults) {
 const liveEntry = entry => entry != null && entry.context_id != null && !entry.deleted
 
 // The form of the latest version of a config (the answer of GET /configs/<id>). A deleted context cannot be saved again,
-// so it leaves the form and its name goes to `skippedContexts` for a notice.
-export function formFromConfig(detail, defaults) {
+// so it leaves the form and its name goes to `skippedContexts` for a notice. `roles` is {source id: role}: the sources open
+// primary first, so a version that a later role change put out of order is saved in order next time. A catalog entry whose
+// position is in `missing_exclusions` gets `missing: true` for the view.
+export function formFromConfig(detail, defaults, roles) {
   const base = emptyForm(defaults)
   const latest = detail?.latest
+  const missing = new Set(detail?.missing_exclusions || [])
+  const stored = latest?.exclusions || []
   const contexts = detail?.contexts || { overall: [], groups: [] }
   const groups = (contexts.groups || []).map((item, uid) => ({
     uid, group: item.group || '', contextIds: (item.contexts || []).filter(liveEntry).map(entry => entry.context_id),
@@ -105,8 +226,9 @@ export function formFromConfig(detail, defaults) {
   return {
     ...base,
     name: detail?.name || '', description: detail?.description || '',
-    sources: [...(latest?.sources || [])],
-    exclusionsText: exclusionsToText(latest?.exclusions),
+    sources: orderSources(latest?.sources, roles),
+    exclusionsText: exclusionsToText(stored),
+    catalogExclusions: stored.flatMap((entry, position) => (isCatalogExclusion(entry) ? [{ ...entry, missing: missing.has(position) }] : [])),
     guidance: latest?.guidance || '',
     overallIds: (contexts.overall || []).filter(liveEntry).map(entry => entry.context_id),
     groups,
@@ -122,11 +244,12 @@ export const addGroup = groups => [...groups, { uid: Math.max(-1, ...groups.map(
 const unique = list => [...new Set(list)]
 
 // The versioned fields of a save. An allow-list: the form has no other key, so no technical field can reach the server.
+// The text lines go first, then the catalog entries in the order they were picked.
 function versionFields(form) {
   const note = (form.changeNote || '').trim()
   return {
     sources: unique(form.sources || []),
-    exclusions: textToExclusions(form.exclusionsText),
+    exclusions: [...textToExclusions(form.exclusionsText), ...(form.catalogExclusions || []).map(catalogFields)],
     guidance: form.guidance || '',
     overall_context_ids: unique(form.overallIds || []),
     group_contexts: (form.groups || [])
@@ -152,13 +275,15 @@ export const RENAME_NOTICE = 'Name and description saved. No new version was mad
 // is a new version, and a new name or description rides in the same body. A deleted context counts as a change, because
 // a save removes it from the version. Only the field the user changed is sent, so the other field keeps the value that
 // another user may have saved since this form was loaded. A description cleared to blank is sent as null.
-export function saveRequest(form, config, defaults) {
+// `roles` are the ones the form opened with, so both sides of the compare are sorted the same way: a rename of a version
+// that is out of order stays a rename.
+export function saveRequest(form, config, defaults, roles) {
   const name = (form.name || '').trim()
   const description = (form.description || '').trim() || null
   const nameChanged = name !== (config?.name || '')
   const descriptionChanged = description !== ((config?.description || '').trim() || null)
   const changed = { ...(nameChanged ? { name } : {}), ...(descriptionChanged ? { description } : {}) }
-  const loaded = formFromConfig(config, defaults)
+  const loaded = formFromConfig(config, defaults, roles)
   const versionChanged = loaded.skippedContexts.length > 0 || JSON.stringify(versionFields(loaded)) !== JSON.stringify(versionFields(form))
   if ((nameChanged || descriptionChanged) && !versionChanged) return { renameOnly: true, body: changed }
   return { renameOnly: false, body: { ...saveBody(form, config.current_version), ...changed } }
@@ -167,14 +292,20 @@ export function saveRequest(form, config, defaults) {
 // The message above the form after a save. A new version needs none: the page shows the new version number.
 export const saveNotice = request => (request?.renameOnly ? RENAME_NOTICE : null)
 
-// The messages for what the server would refuse, so the form can say so before the request.
-export function formProblems(form) {
+// The messages for what the server would refuse, so the form can say so before the request. `roles` is {source id: role}.
+export function formProblems(form, roles) {
   const problems = []
   if (!(form.name || '').trim()) problems.push('Give the config a name.')
   if (!validReferences(form.maxReferences)) problems.push(`Most references is a whole number from ${MIN_REFERENCES} to ${MAX_REFERENCES}.`)
   if ((form.sources || []).length > MAX_SOURCES) problems.push(`Pick at most ${MAX_SOURCES} sources.`)
+  if (!sourcesOrdered(form.sources, roles)) problems.push(ORDER_PROBLEM)
   const lines = textToExclusions(form.exclusionsText)
-  if (lines.length > MAX_EXCLUSIONS) problems.push(`Use at most ${MAX_EXCLUSIONS} exclusions, one per line.`)
+  // The server counts the text lines and the catalog picks of a version together.
+  const catalogCount = (form.catalogExclusions || []).length
+  if (lines.length + catalogCount > MAX_EXCLUSIONS) {
+    problems.push(catalogCount === 0 ? `Use at most ${MAX_EXCLUSIONS} exclusions, one per line.`
+      : `Use at most ${MAX_EXCLUSIONS} exclusions, text lines and catalog picks together.`)
+  }
   if (lines.some(line => line.text.length > MAX_EXCLUSION_CHARS)) problems.push(`Each exclusion is at most ${MAX_EXCLUSION_CHARS} characters.`)
   if ((form.guidance || '').length > MAX_GUIDANCE_CHARS) problems.push(`Guidance is at most ${MAX_GUIDANCE_CHARS} characters.`)
   if ((form.changeNote || '').length > MAX_NOTE_CHARS) problems.push(`The note is at most ${MAX_NOTE_CHARS} characters.`)
@@ -226,7 +357,7 @@ const settingsText = value => {
 function itemText(field, item, names) {
   const context = id => names?.contexts?.[id] ?? `Context #${id}`
   if (field === 'sources') return names?.sources?.[item] ?? `Source #${item}`
-  if (field === 'exclusions') return item?.text ?? ''
+  if (field === 'exclusions') return exclusionLabel(item)
   if (field === 'overall_context_version_ids') return context(item)
   if (field === 'group_contexts') {
     const list = (item?.context_version_ids || []).map(context).join(', ')

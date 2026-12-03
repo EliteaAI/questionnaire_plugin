@@ -67,8 +67,150 @@ const changes = [
   { field: 'overall_context_version_ids', old: [11], new: [12], added: [], removed: [], updated: [{ context_id: 1, old: 11, new: 12 }] },
 ]
 
+// Sources 1 and 2 are primary, 3 and 4 additional; a source with no known role counts as primary.
+const roles = { 1: 'primary', 2: 'primary', 3: 'additional', 4: 'additional' }
+const ordered = [1, 2, 3, 4]
+const doc = (sourceId, key, name) => ({ kind: 'document', source_id: sourceId, key, name })
+const cat = (sourceId, category) => ({ kind: 'category', source_id: sourceId, category })
+// The stored order 3, 1 broke the rule after a role change; position 4 is a document that a re-sync removed.
+const catalogConfig = {
+  id: 5, name: 'Catalog', description: null, current_version: 3,
+  latest: {
+    sources: [3, 1],
+    exclusions: [{ kind: 'text', text: 'a' }, doc(1, 'k1', 'Doc 1'), { kind: 'text', text: 'b' }, cat(3, 'Légal'), doc(1, 'k2', 'Gone doc')],
+    guidance: '', answer_settings: { max_references: 3, show_suggestions: true },
+  },
+  missing_exclusions: [4],
+  contexts: { overall: [], groups: [] },
+}
+const catalogForm = configs.formFromConfig(catalogConfig, {}, roles)
+const moved = (ids, from, to) => {
+  const next = configs.moveSource(ids, from, to, roles)
+  return { order: next, refused: next === ids, can: configs.canMoveSource(ids, from, to, roles) }
+}
+// The arrow that keeps the focus after the move: the new order and the new place of the moved source.
+const focusAfter = (ids, from, to, arrow) => configs.arrowAfterMove(configs.moveSource(ids, from, to, roles), to, arrow, roles)
+const projectSources = [
+  { id: 1, name: 'Files', type: 'uploaded_files' }, { id: 3, name: 'SharePoint', type: 'sharepoint' },
+  { id: 4, name: 'Toolkit', type: 'other_toolkit' }, { id: 2, name: 'Wiki', type: 'confluence' },
+]
+const sourceNames = { 1: 'Files', 2: 'Wiki', 3: 'SharePoint', 4: 'Toolkit' }
+const pickedForm = { sources: [1, 3], catalogExclusions: [doc(1, 'k1', 'Doc 1'), cat(3, 'Légal'), doc(1, 'k2', 'Doc 2')] }
+const textLines = count => Array.from({ length: count }, (_, i) => `x${i}`).join('\n')
+const picks = count => Array.from({ length: count }, (_, i) => doc(1, `k${i}`, `Doc ${i}`))
+
+function catalogAnswers() {
+  return {
+    order: [
+      configs.orderSources([3, 1, 4, 2], roles), configs.orderSources(ordered, roles), configs.orderSources([4, 3], roles),
+      configs.orderSources([], roles), configs.orderSources(null, roles), configs.orderSources([9, 3, 8], roles),
+      configs.orderSources([3, 1], undefined),
+    ],
+    ordered: [[], [1], [3], ordered, [3, 1], [1, 3, 2], [2, 1, 4, 3]].map(ids => configs.sourcesOrdered(ids, roles)),
+    moves: {
+      primaryDown: moved(ordered, 0, 1),
+      primaryUp: moved(ordered, 1, 0),
+      additionalDown: moved(ordered, 2, 3),
+      additionalAbovePrimary: moved(ordered, 2, 1),
+      primaryBelowAdditional: moved(ordered, 1, 2),
+      dropOnTop: moved(ordered, 3, 0),
+      dropPrimaryLast: moved(ordered, 0, 3),
+      samePlace: moved(ordered, 1, 1),
+      pastTheEnd: moved(ordered, 3, 4),
+      beforeTheStart: moved(ordered, 0, -1),
+      notANumber: moved(ordered, '1', 0),
+      oneSource: moved([1], 0, 1),
+      empty: moved([], 0, 0),
+      allAdditional: moved([3, 4], 1, 0),
+    },
+    focus: {
+      middle: focusAfter([1, 2, 5, 6], 2, 1, 'up'),
+      middleDown: focusAfter([1, 2, 5, 6], 1, 2, 'down'),
+      toFirst: focusAfter(ordered, 1, 0, 'up'),
+      toLast: focusAfter(ordered, 2, 3, 'down'),
+      belowLastPrimary: focusAfter([1, 2, 4, 3], 3, 2, 'up'),
+      lastPrimary: focusAfter(ordered, 0, 1, 'down'),
+      twoSources: focusAfter([1, 2], 1, 0, 'up'),
+      noOtherMove: configs.arrowAfterMove([1, 3], 0, 'down', roles),
+    },
+    rows: {
+      editor: configs.orderRows(ordered, roles, sourceNames, true),
+      viewer: configs.orderRows([3, 1], roles, sourceNames, false),
+      unknown: configs.orderRows([7], roles, {}, true),
+      none: [configs.orderRows([], roles, sourceNames, true), configs.orderRows(null, roles, sourceNames, true)],
+    },
+    form: catalogForm,
+    formNoRoles: configs.formFromConfig(catalogConfig, {}, undefined).sources,
+    save: configs.saveBody(catalogForm, 3),
+    rename: withNotice(configs.saveRequest({ ...catalogForm, name: 'New name' }, catalogConfig, {}, roles)),
+    guidance: configs.saveRequest({ ...catalogForm, guidance: 'Be short' }, catalogConfig, {}, roles),
+    removedPick: configs.saveRequest({ ...catalogForm, catalogExclusions: catalogForm.catalogExclusions.slice(1) }, catalogConfig, {}, roles),
+    create: configs.createBody({ ...configs.emptyForm({}), name: 'N', sources: [1], catalogExclusions: [doc(1, 'k1', 'Doc 1')] }),
+    drop: [
+      configs.dropSourceExclusions(pickedForm.catalogExclusions, [3]),
+      configs.dropSourceExclusions(pickedForm.catalogExclusions, []),
+      configs.dropSourceExclusions(pickedForm.catalogExclusions, [1, 3]),
+      configs.dropSourceExclusions(null, [1]),
+      configs.dropSourceExclusions([cat(3, 'x')], null),
+    ],
+    change: {
+      dropOne: configs.changeSources(pickedForm, [1], roles, sourceNames),
+      dropTwo: configs.changeSources(pickedForm, [3], roles, sourceNames),
+      addAdditional: configs.changeSources({ sources: [3], catalogExclusions: [] }, [3, 2], roles, sourceNames),
+      addPrimary: configs.changeSources(pickedForm, [1, 3, 2], roles, sourceNames),
+      dropAll: configs.changeSources(pickedForm, [], roles, sourceNames),
+      noPicks: configs.changeSources({ sources: [1, 3] }, [1], roles, sourceNames),
+    },
+    pick: {
+      added: configs.pickExclusion([doc(1, 'k1', 'Doc 1')], cat(3, 'Légal')),
+      sameKeyOtherName: configs.pickExclusion([doc(1, 'k1', 'Doc 1')], doc(1, 'k1', 'Renamed')),
+      sameKeyOtherSource: configs.pickExclusion([doc(1, 'k1', 'Doc 1')], doc(2, 'k1', 'Doc 1')),
+      sameCategory: configs.pickExclusion([cat(3, 'Légal')], cat(3, 'Légal')),
+      categoryCase: configs.pickExclusion([cat(3, 'Légal')], cat(3, 'LÉGAL')),
+      first: configs.pickExclusion(null, doc(1, 'k1', 'Doc 1')),
+    },
+    labels: [
+      { kind: 'text', text: 'no prices' }, doc(1, 'k1', 'Kérdőív 日本'), doc(1, 'k1', ''), cat(3, 'Légal'), cat(3, ''), null, {},
+    ].map(configs.exclusionLabel),
+    lines: [
+      configs.exclusionLines(catalogConfig.latest.exclusions, catalogConfig.missing_exclusions),
+      configs.exclusionLines([doc(1, 'k1', 'Doc 1')], undefined),
+      configs.exclusionLines(null, [0]),
+      configs.exclusionLines([cat(3, 'x')], [0, 7]),
+    ],
+    catalogSources: [
+      configs.catalogSources([3, 4, 9, 1, 2], projectSources).map(source => source.id),
+      configs.catalogSources([4], projectSources),
+      configs.catalogSources(null, projectSources),
+      configs.catalogSources([1], null),
+    ],
+    problems: {
+      outOfOrder: configs.formProblems({ ...namedForm, sources: [3, 1] }, roles),
+      inOrder: configs.formProblems({ ...namedForm, sources: [1, 3] }, roles),
+      noRoles: configs.formProblems({ ...namedForm, sources: [3, 1] }),
+      atCap: configs.formProblems({ ...namedForm, sources: [1], exclusionsText: textLines(150), catalogExclusions: picks(50) }, roles),
+      overCap: configs.formProblems({ ...namedForm, sources: [1], exclusionsText: textLines(150), catalogExclusions: picks(51) }, roles),
+      onlyPicksOverCap: configs.formProblems({ ...namedForm, sources: [1], exclusionsText: '', catalogExclusions: picks(201) }, roles),
+      textOnlyOverCap: configs.formProblems({ ...namedForm, sources: [1], exclusionsText: textLines(201) }, roles),
+    },
+    compare: configs.compareRows([{
+      field: 'exclusions', old: [cat(3, 'Légal')], new: [doc(1, 'k1', 'Doc 1')], added: [doc(1, 'k1', 'Doc 1')], removed: [cat(3, 'Légal')],
+    }], {}),
+  }
+}
+
+// A helper that throws gives its message in place of the answers, so the other answers of the driver still print.
+const guarded = answers => {
+  try {
+    return answers()
+  } catch (error) {
+    return { error: String(error) }
+  }
+}
+
 function configsAnswers() {
   return {
+    catalog: guarded(catalogAnswers),
     routes: ['#runs', '#runs/new', '#runs/new?config=5', '#runs/new?config=abc', '#runs/new?config=0', '#runs/12', '#runs/x', '#configs',
       '#configs/new', '#configs/7', '#configs/abc', '#configs/3/versions/2', '#configs/3/versions/0', '#configs/3/versions/x',
       '#configs/3/other/2', '#sources', '#bogus', '', null].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
