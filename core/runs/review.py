@@ -16,7 +16,17 @@ from pathlib import PurePath
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import case, delete, distinct, func, insert, literal, or_, select, update
+from sqlalchemy import (
+    case,
+    delete,
+    distinct,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.orm import Session, aliased
 
 from ..contexts.join import clamp_limit, join_question_context, texts_of
