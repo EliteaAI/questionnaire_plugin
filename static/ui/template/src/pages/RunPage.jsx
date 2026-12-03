@@ -185,7 +185,8 @@ export default function RunPage({ id, me }) {
         {(run.status === 'paused' || run.status === 'failed') && (
           <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} onCancel={() => act('cancel')} />
         )}
-        {live && <SourcesUsed sources={run.sources} />}
+        {/* ResultsSection shows the items of an ended run with questions; with none, this card keeps them reachable. */}
+        {(live || !hasQuestions) && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} />}
         {me.can_edit && canChangeLanguage(run) && (
           <LanguagePicker runId={id} language={run.language} onChanged={updated => setState(prev => ({ ...prev, run: { ...prev.run, ...updated } }))} />
         )}

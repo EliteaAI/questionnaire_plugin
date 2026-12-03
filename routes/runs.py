@@ -20,7 +20,7 @@ from ..core.contexts.service import (
 )
 from ..core.crypto import CredentialError
 from ..core.db.base import as_utc, utcnow
-from ..core.db.models import ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source
+from ..core.db.models import ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync, SourceSyncItem
 from ..core.db.scoped import new_scoped, scoped_get, scoped_select
 from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_export, export_to_dict
 from ..core.extraction.questions import LANG_CODE_RE
@@ -306,6 +306,34 @@ class Route:
         with self.session_factory() as session:
             run = _run_or_404(session, actor, run_id)
             return dict(run.context_snapshot or {})
+
+    @web.route("/backend/runs/<int:run_id>/sources/<int:source_id>/items", methods=["GET"])
+    def api_run_source_items(self, run_id, source_id):
+        """The items and versions one source had in the sync the run used, one page at a time.
+
+        ``listed`` is false when no list exists for that sync: the source is not synced into the run yet, it is an
+        Other toolkit source (no catalog), or its sync is older than the item lists. The page is then empty.
+        """
+        actor = current_actor()
+        limit, offset = clamp_page(flask.request.args.get("limit"), flask.request.args.get("offset"))
+        with self.session_factory() as session:
+            run = _run_or_404(session, actor, run_id)
+            if source_id not in {int(s) for s in run.source_ids or []}:
+                return _error(404, "the run does not use this source")
+            entry = (run.sources_snapshot or {}).get(str(source_id)) or {}
+            sync_id = entry.get("sync_id")
+            body = {"sync_id": sync_id, "decision": entry.get("decision"), "listed": False, "total": 0,
+                    "limit": limit, "offset": offset, "items": []}
+            sync = scoped_get(session, SourceSync, actor.project_id, sync_id) if isinstance(sync_id, int) else None
+            if sync is None or sync.source_id != source_id or not (sync.report or {}).get("items_recorded"):
+                return body
+            stmt = scoped_select(SourceSyncItem, actor.project_id, SourceSyncItem.sync_id == sync.id)
+            total = session.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+            rows = session.execute(stmt.order_by(SourceSyncItem.name, SourceSyncItem.id).limit(limit).offset(offset)
+                                   ).scalars().all()
+            body.update(listed=True, total=int(total),
+                        items=[{"key": r.item_key, "name": r.name, "version": r.version, "url": r.url} for r in rows])
+        return body
 
     @web.route("/backend/runs/<int:run_id>/language", methods=["POST"])
     def api_run_language(self, run_id):

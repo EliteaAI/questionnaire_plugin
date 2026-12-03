@@ -1,6 +1,7 @@
 {
   "run.questions_per_call": 3,
   "run.parallel_calls": 4,
+  "sync.parallel_sources": 3,
   "run.retries": 3,
   "run.max_references": 3,
   "run.show_suggestions": true,

@@ -5,3 +5,12 @@ export const isSyncStillRunning = error => (error?.status === 502 || error?.stat
 
 // The catalog can shrink after a re-sync, so a page past the new end moves to the last page.
 export const clampPage = (page, total, pageSize) => Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1))
+
+// The line under one page of the items a run used. ``listed`` is false when the sync kept no item list
+// (an Other toolkit source, or a sync from before the lists existed).
+export const itemsNote = page => {
+  if (!page || !page.listed) return 'No item list was kept for this sync.'
+  if (page.total === 0) return 'The source had no items.'
+  if (page.items.length === 0) return `No items on this page, ${page.total} in all.`
+  return `Items ${page.offset + 1}-${page.offset + page.items.length} of ${page.total}`
+}
