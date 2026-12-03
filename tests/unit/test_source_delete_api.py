@@ -6,9 +6,21 @@ import pytest
 from plugins.questionnaire_plugin.core.configs import service as configs_service
 from plugins.questionnaire_plugin.core.contexts.service import VersionConflict
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import Config, ConfigVersion, Run, Source
+from plugins.questionnaire_plugin.core.db.models import (
+    Config,
+    ConfigVersion,
+    Run,
+    Source,
+)
 from plugins.questionnaire_plugin.tests.unit import test_configs_api, test_contexts_api
-from plugins.questionnaire_plugin.tests.unit.test_api_authz import ADMIN, EDITOR, P1, P2, VIEWER, hdr
+from plugins.questionnaire_plugin.tests.unit.test_api_authz import (
+    ADMIN,
+    EDITOR,
+    P1,
+    P2,
+    VIEWER,
+    hdr,
+)
 from plugins.questionnaire_plugin.tests.unit.test_runs_api import with_session
 
 env = test_contexts_api.env
@@ -192,6 +204,7 @@ def test_the_largest_allowed_config_list_is_accepted(env):
     ids = [config_id] + list(range(config_id + 1, config_id + 500))
     assert len(ids) == 500
     assert confirm_with(c, 1, ids).status_code == 200
+    assert is_deleted(sf, 1)
 
 
 def test_a_lost_race_with_a_config_save_changes_nothing(env, monkeypatch):
