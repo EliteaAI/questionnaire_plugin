@@ -55,6 +55,18 @@ def test_the_items_note_names_the_range_an_empty_source_and_a_missing_list(answe
     ]
 
 
+def test_continue_is_offered_only_when_a_source_has_an_index_to_answer_from(answers):
+    # a failed source with a usable index, and a healthy one; a failed source with no usable index alone; one failed
+    # source and one healthy; a failed source with no name or error text; no sources; no run
+    kept, only_stale, mixed, unnamed, empty, no_run = answers["failedSources"]
+    assert kept == {"items": [{"name": "A", "error": "e1", "keepsIndex": True}], "canContinue": True}
+    assert only_stale == {"items": [{"name": "A", "error": "e1", "keepsIndex": False}], "canContinue": False}
+    assert mixed["items"] == [{"name": "A", "error": "The sync failed.", "keepsIndex": False}] and mixed["canContinue"] is True
+    assert unnamed["items"] == [{"name": "Source", "error": "The sync failed.", "keepsIndex": True}]
+    assert unnamed["canContinue"] is False       # a reusable source with no index name has nothing to answer from
+    assert empty == no_run == {"items": [], "canContinue": False}
+
+
 def test_config_exclusion_text_round_trips_through_the_editor(answers):
     # lines are trimmed, blank lines and CRLF are dropped, non-ASCII text is kept
     texts = [item["text"] for item in answers["configs"]["exclusions"]["split"]]

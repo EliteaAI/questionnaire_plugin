@@ -354,7 +354,7 @@ export default function RunPage({ id, me }) {
             {run.files_count > 0 ? 'This run has not started yet. Check it, then start it.' : 'This run has not started yet. Files are still being added.'}
           </Alert>
         )}
-        {me.can_edit && (run.status === 'waiting_clarification' || run.status === 'waiting_user') && (
+        {me.can_edit && run.status === 'waiting_clarification' && (
           <Box>
             <Button variant="outlined" size="small" disabled={busy} onClick={() => act('cancel')}>Cancel</Button>
           </Box>
@@ -362,8 +362,11 @@ export default function RunPage({ id, me }) {
         {live && (
           <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} partialHref={viewerHref} />
         )}
-        {(run.status === 'paused' || run.status === 'failed') && (
-          <RunNotice run={run} canEdit={me.can_edit} busy={busy} onResume={() => act('resume')} onCancel={() => act('cancel')} />
+        {(run.status === 'paused' || run.status === 'failed' || run.status === 'waiting_user') && (
+          <RunNotice
+            run={run} canEdit={me.can_edit} busy={busy}
+            onResume={() => act('resume')} onContinue={() => act('continue')} onCancel={() => act('cancel')}
+          />
         )}
         {/* ResultsSection shows the items of an ended run with questions; with none, this card keeps them reachable. */}
         {(live || !hasQuestions) && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} />}

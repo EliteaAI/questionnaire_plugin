@@ -48,12 +48,13 @@ def test_partial_excel_is_a_button_for_editors_and_a_link_for_viewers():
     assert re.search(r"\{!canEdit && partialHref && \(\s*<Button[^>]*href=\{partialHref\}", source, re.DOTALL)
 
 
-def test_a_run_that_waits_for_the_review_is_settled_and_not_live():
+@pytest.mark.parametrize("status", ["review_pending", "waiting_user"])
+def test_a_run_that_waits_for_the_user_is_settled_and_not_live(status):
     node = shutil.which("node")
     if not node or not (SRC / "lib").is_dir():
         pytest.skip("node or the UI source is missing")
     script = (f"import {{ LIVE_STATUSES, SETTLED_STATUSES }} from '{(SRC / 'lib' / 'runs.js').as_uri()}';"
-              "console.log(SETTLED_STATUSES.includes('review_pending'), LIVE_STATUSES.includes('review_pending'))")
+              f"console.log(SETTLED_STATUSES.includes('{status}'), LIVE_STATUSES.includes('{status}'))")
     done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60,
                           check=False)
     assert done.returncode == 0, done.stderr
