@@ -116,6 +116,8 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
     wb = Workbook(write_only=True)
     has_local = (run.language or "en").strip().lower() != "en"
     local_header = f"Answer ({language_name(run.language)})" if run.language else "Answer (Local)"
+    # A missing key (a run from before the setting existed) shows suggestions.
+    hide_suggestions = _nested(run.settings_snapshot, "run.show_suggestions") is False
 
     answers_ws = _sheet(
         wb, "Answers",
@@ -146,13 +148,18 @@ def build_export(run, questions, answers_by_question_id, *, sources, exported_at
         if answer is not None:
             note = answer.error if status == "error" and answer.error else (answer.not_found_reason or "")
         number = _number(q)
+        answer_en = answer.answer_en if answer is not None else None
+        answer_local = answer.answer_local if answer is not None and has_local else None
+        answers_note = note
+        if hide_suggestions and status == "suggested":
+            # The text stays in the file, in the Note column, so the reader can still use it; the Issues sheet keeps the plain note.
+            answers_note = "\n".join(part for part in (note, answer_en, answer_local) if part)
+            answer_en = answer_local = None
         _append(answers_ws, [
-            number, q.group, q.text_original, q.file_context,
-            answer.answer_en if answer is not None else None,
-            answer.answer_local if answer is not None and has_local else None,
+            number, q.group, q.text_original, q.file_context, answer_en, answer_local,
             "\n".join(_reference_line(r) for r in refs) or None,
             status, flags or None, answer.search_step if answer is not None else None,
-            location or None, note or None,
+            location or None, answers_note or None,
         ], answers_wrap)
         answer_rows += 1
         refs_total += len(refs)

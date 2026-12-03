@@ -1,6 +1,7 @@
 // Runs the pure helpers of the UI and prints one JSON object. The pytest file test_ui_logic.py reads it.
 import { tokensForCredential } from '../../static/ui/template/src/lib/oauthTokens.js'
 import { clampPage, isSyncStillRunning, itemsNote } from '../../static/ui/template/src/lib/syncState.js'
+import * as configs from '../../static/ui/template/src/lib/configs.js'
 
 const NOW = 1_000_000
 const store = value => ({ getItem: () => JSON.stringify(value) })
@@ -13,7 +14,150 @@ const entries = {
   'u2:auth': { access_token: 'other', expires_at: NOW + 5 },
 }
 
+const ROUTE_NAMES = ['runs', 'sources', 'contexts', 'configs', 'chat', 'settings']
+
+const fullForm = {
+  name: ' Bank ', description: ' ', sources: [4, 2, 4], exclusionsText: ' no prices \r\n\n  ', guidance: 'Be formal',
+  overallIds: [7, 7], groups: [{ uid: 0, group: ' Legal ', contextIds: [8, 8, 9] }, { uid: 1, group: '  ', contextIds: [1] }],
+  maxReferences: '5', showSuggestions: false, changeNote: '  ', model: 'gpt', prompt: 'x', temperature: 1, owner_user_id: 3,
+}
+// fullForm keeps a nameless group with contexts to show that a save drops it; the form refuses such a group, so the
+// problem checks start from the form without it.
+const namedForm = { ...fullForm, groups: [fullForm.groups[0]] }
+
+const savedConfig = {
+  id: 3, name: 'Bank', description: 'For banks', current_version: 2,
+  latest: {
+    sources: [5, 6], exclusions: [{ kind: 'text', text: 'no prices' }, { kind: 'text', text: 'no dates' }], guidance: 'Be formal',
+    answer_settings: { max_references: 4, show_suggestions: false },
+  },
+  contexts: {
+    overall: [{ context_id: 1, version_id: 11, name: 'Company', deleted: false }, { context_id: 2, version_id: 12, name: 'Gone', deleted: true },
+      { context_id: null, version_id: 13, name: null, deleted: true }],
+    groups: [{ group: 'Legal', contexts: [{ context_id: 3, version_id: 14, name: 'Law', deleted: false }] }],
+  },
+}
+
+// The same config with every context live, so a rename alone is possible.
+const cleanConfig = {
+  ...savedConfig,
+  contexts: { overall: [savedConfig.contexts.overall[0]], groups: savedConfig.contexts.groups },
+}
+const emptyConfig = { id: 9, name: 'Empty', description: null, current_version: 0, latest: null, contexts: { overall: [], groups: [] } }
+
+const requestsFor = (config, edit) => configs.saveRequest({ ...configs.formFromConfig(config, {}), ...edit }, config, {})
+const withNotice = request => ({ ...request, notice: configs.saveNotice(request) })
+
+const changes = [
+  { field: 'sources', old: [1], new: [1, 2], added: [2], removed: [] },
+  { field: 'exclusions', old: [], new: [{ kind: 'text', text: 'no prices' }], added: [{ kind: 'text', text: 'no prices' }], removed: [] },
+  { field: 'guidance', old: null, new: 'Be formal' },
+  { field: 'overall_context_version_ids', old: [11], new: [12], added: [12], removed: [11] },
+  { field: 'group_contexts', old: [], new: [{ group: 'Legal', context_version_ids: [12, 99] }], added: [{ group: 'Legal', context_version_ids: [12, 99] }], removed: [] },
+  { field: 'answer_settings', old: {}, new: { max_references: 5, show_suggestions: false } },
+  { field: 'sources', old: [1, 2], new: [2, 1], added: [], removed: [] },
+  { field: 'overall_context_version_ids', old: [11], new: [12], added: [], removed: [], updated: [{ context_id: 1, old: 11, new: 12 }] },
+]
+
+function configsAnswers() {
+  return {
+    routes: ['#runs', '#runs/new', '#runs/new?config=5', '#runs/new?config=abc', '#runs/new?config=0', '#runs/12', '#runs/x', '#configs',
+      '#configs/new', '#configs/7', '#configs/abc', '#configs/3/versions/2', '#configs/3/versions/0', '#configs/3/versions/x',
+      '#configs/3/other/2', '#sources', '#bogus', '', null].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
+    actions: [{ can_edit: true }, { can_edit: false }, {}, null, undefined].map(me => configs.configActions(me)),
+    exclusions: {
+      split: configs.textToExclusions('  a \r\n\n b\n   \nÜnï — 日本語'),
+      empty: [configs.textToExclusions(''), configs.textToExclusions(null), configs.textToExclusions('\n \r\n')],
+      back: configs.exclusionsToText([{ kind: 'text', text: 'a' }, { kind: 'text', text: 'b' }, { kind: 'x' }, null]),
+      none: [configs.exclusionsToText(null), configs.exclusionsToText([])],
+    },
+    emptyForm: [undefined, {}, { 'run.max_references': 50, 'run.show_suggestions': false }, { 'run.max_references': 0 },
+      { 'run.max_references': 'x' }, { 'run.max_references': 4.6 }].map(defaults => {
+      const form = configs.emptyForm(defaults)
+      return [form.maxReferences, form.showSuggestions]
+    }),
+    create: configs.createBody(fullForm),
+    save: configs.saveBody(fullForm, 2),
+    saveKeys: Object.keys(configs.saveBody(fullForm, 2)).sort(),
+    references: ['5', 99, 0, -3, 'x', null, 7.4].map(maxReferences => configs.saveBody({ ...fullForm, maxReferences }, 0).answer_settings.max_references),
+    noteKept: configs.saveBody({ ...fullForm, changeNote: ' typo fix ' }, 1).change_note,
+    fromConfig: configs.formFromConfig(savedConfig, {}),
+    fromNothing: configs.formFromConfig({ id: 9, name: 'Empty', description: null, current_version: 0, latest: null, contexts: { overall: [], groups: [] } },
+      { 'run.max_references': 5, 'run.show_suggestions': false }),
+    roundTrip: configs.saveBody(configs.formFromConfig(savedConfig, {}), 2),
+    problems: {
+      clean: configs.formProblems(namedForm, { create: true }),
+      noName: configs.formProblems({ ...namedForm, name: ' ' }, { create: true }),
+      noNameOnSave: configs.formProblems({ ...namedForm, name: '' }),
+      spacesName: configs.formProblems({ ...namedForm, name: '   ' }),
+      elevenSources: configs.formProblems({ ...namedForm, sources: Array.from({ length: 11 }, (_, i) => i + 1) }),
+      tenSources: configs.formProblems({ ...namedForm, sources: Array.from({ length: 10 }, (_, i) => i + 1) }),
+      manyExclusions: configs.formProblems({ ...namedForm, exclusionsText: Array.from({ length: 201 }, (_, i) => `x${i}`).join('\n') }),
+      exactExclusions: configs.formProblems({ ...namedForm, exclusionsText: Array.from({ length: 200 }, (_, i) => `x${i}`).join('\n') }),
+      longLine: configs.formProblems({ ...namedForm, exclusionsText: 'y'.repeat(2001) }),
+      okLine: configs.formProblems({ ...namedForm, exclusionsText: 'y'.repeat(2000) }),
+      guidance: configs.formProblems({ ...namedForm, guidance: 'g'.repeat(20001) }),
+      note: configs.formProblems({ ...namedForm, changeNote: 'n'.repeat(501) }),
+      duplicateGroup: configs.formProblems({ ...namedForm, groups: [{ group: 'A', contextIds: [] }, { group: ' A ', contextIds: [] }] }),
+      unnamedGroupWithContexts: configs.formProblems({ ...namedForm, groups: [{ group: 'A', contextIds: [1] }, { group: '  ', contextIds: [5, 6] }] }),
+      unnamedEmptyGroup: configs.formProblems({ ...namedForm, groups: [{ group: '', contextIds: [] }] }),
+      blankReferences: configs.formProblems({ ...namedForm, maxReferences: '' }),
+      zeroReferences: configs.formProblems({ ...namedForm, maxReferences: '0' }),
+      elevenReferences: configs.formProblems({ ...namedForm, maxReferences: 11 }),
+      fractionReferences: configs.formProblems({ ...namedForm, maxReferences: '2.5' }),
+      textReferences: configs.formProblems({ ...namedForm, maxReferences: 'many' }),
+      edgeReferences: [configs.formProblems({ ...namedForm, maxReferences: 1 }), configs.formProblems({ ...namedForm, maxReferences: '10' })],
+      tooManyContexts: configs.formProblems({ ...namedForm, overallIds: Array.from({ length: 21 }, (_, i) => i + 1) }),
+    },
+    saveRequests: {
+      renameName: withNotice(requestsFor(cleanConfig, { name: ' Bänk 日本 ' })),
+      renameDescription: withNotice(requestsFor(cleanConfig, { description: 'New text' })),
+      clearDescription: withNotice(requestsFor(cleanConfig, { description: '  ' })),
+      renameAndGuidance: withNotice(requestsFor(cleanConfig, { name: 'Other', guidance: 'Be short' })),
+      renameAndNote: withNotice(requestsFor(cleanConfig, { name: 'Other', changeNote: 'why' })),
+      renameAndReferences: withNotice(requestsFor(cleanConfig, { name: 'Other', maxReferences: '5' })),
+      guidanceOnly: withNotice(requestsFor(cleanConfig, { guidance: 'Be short' })),
+      noChange: withNotice(requestsFor(cleanConfig, {})),
+      spacesOnly: withNotice(requestsFor(cleanConfig, { name: '  Bank  ', description: ' For banks ' })),
+      deletedContext: withNotice(requestsFor(savedConfig, { name: 'Other' })),
+      renameNoVersion: withNotice(requestsFor(emptyConfig, { name: 'Still empty' })),
+      noChangeNoVersion: withNotice(requestsFor(emptyConfig, {})),
+      noNotice: [configs.saveNotice(null), configs.saveNotice(undefined)],
+      text: configs.RENAME_NOTICE,
+    },
+    groupAdded: [configs.addGroup([]), configs.addGroup([{ uid: 4, group: 'a', contextIds: [] }, { uid: 2 }])],
+    contextNames: configs.contextNames([
+      { contexts: { overall: [{ version_id: 11, name: 'Company' }, { version_id: 12, name: null }], groups: [{ group: 'g', contexts: [{ version_id: 14, name: 'Law' }] }] } },
+      {}, null,
+    ]),
+    compare: configs.compareRows(changes, { sources: { 2: 'Wiki' }, contexts: { 11: 'Company', 12: 'Law' } }),
+    compareNone: [configs.compareRows([], {}), configs.compareRows(null, null)],
+    labels: [
+      { config_id: null }, { config_id: 4, config_name: 'Bank', config_version: 3, status: 'finished' },
+      { config_id: 4, config_name: 'Bank', config_version: 3, status: 'draft' }, { config_id: 4, config_name: 'Bank', config_version: null, status: 'draft' },
+      { config_id: 4, config_name: null, config_version: 2, status: 'finished' },
+    ].map(run => configs.configLabel(run)).concat([configs.configLabel(null), configs.configLabel({})]),
+    runSources: [
+      configs.runSources(null, [1, 2]), configs.runSources({ latest: null }, [1]), configs.runSources({ latest: { sources: [] } }, [3]),
+      configs.runSources({ latest: { sources: [7, 8] } }, [1, 2]),
+    ],
+    createFailure: [
+      configs.createFailure({ status: 400, message: 'unknown sources: [7]' }, true),
+      configs.createFailure({ status: 400, message: 'unknown sources: [7]' }, false),
+      configs.createFailure({ status: 500, message: 'Server error' }, true),
+      configs.createFailure({ status: 400 }, true),
+      configs.createFailure(null, true),
+    ],
+    runBody: [
+      configs.runBody({ name: ' Q1 ', config: { id: 4, latest: { sources: [7] } }, picked: [1], extra: ' ' }),
+      configs.runBody({ name: 'Q2', config: null, picked: [1, 2], extra: 'bank' }),
+      configs.runBody({ name: 'Q3', config: { id: 5, latest: null }, picked: [2], extra: '' }),
+    ],
+  }
+}
+
 console.log(JSON.stringify({
+  configs: configsAnswers(),
   tokens: Object.keys(tokensForCredential('u1', store(entries), NOW)).sort(),
   atExpiry: Object.keys(tokensForCredential('u1', store({ 'u1:a': { access_token: 't', expires_at: NOW } }), NOW)),
   noCredential: tokensForCredential('', store(entries), NOW),

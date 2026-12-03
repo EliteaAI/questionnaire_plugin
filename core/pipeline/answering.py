@@ -36,6 +36,23 @@ from .stages import RunCancelled, RunContext, RunPaused
 MAX_PARALLEL_CALLS = 16
 MAX_QUESTIONS_PER_CALL = 10
 BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0)
+# The two answer settings a config version can hold, as keys of run.settings_snapshot.
+CONFIG_SETTING_KEYS = ("run.max_references", "run.show_suggestions")
+
+
+def config_answer_settings(answer_settings: Any) -> dict[str, Any]:
+    """The snapshot keys a config version sets: only a key the version holds with a value of the right type.
+
+    A version made by the context screen holds ``{}``, so a missing key must stay missing (None would break the engine)."""
+    if not isinstance(answer_settings, dict):
+        return {}
+    out: dict[str, Any] = {}
+    refs = answer_settings.get("max_references")
+    if isinstance(refs, int) and not isinstance(refs, bool):
+        out["run.max_references"] = refs
+    if isinstance(answer_settings.get("show_suggestions"), bool):
+        out["run.show_suggestions"] = answer_settings["show_suggestions"]
+    return out
 
 
 class AnsweringMisconfigured(RuntimeError):
@@ -93,6 +110,9 @@ class AnsweringStage:
                             "run.questions_per_call": per_call, "run.parallel_calls": parallel,
                             "prompt.answering_version": settings.get("prompt.answering_version", 0),
                             "retrieval": "R0 dense top-k"}
+                if run.config_version_id is not None:
+                    # Freeze what this run uses, so a later admin change does not move a resumed run.
+                    snapshot.update({key: settings.get(key) for key in CONFIG_SETTING_KEYS})
                 fenced_update(session, ctx.run_id, ctx.lease.worker_id, settings_snapshot=snapshot)
                 session.commit()
             ctx.event(f"answering {len(pending_ids)} of {total} questions with {model}, {per_call} per call, {parallel} in parallel")
@@ -104,12 +124,15 @@ class AnsweringStage:
 
     @staticmethod
     def _settings_of(run: Run, live: dict[str, Any]) -> dict[str, Any]:
-        """The live settings; a clone lays the model settings of its original over them (a resume of any other run reads live)."""
-        if run.relation != lifecycle.CLONE_RELATION:
+        """The live settings. A clone lays the model settings of its original over them, and a run with a pinned
+        config version lays its two answer settings over them. A key the snapshot does not hold keeps the live value."""
+        keys = lifecycle.CLONED_SETTING_KEYS if run.relation == lifecycle.CLONE_RELATION else ()
+        if run.config_version_id is not None:
+            keys = (*keys, *CONFIG_SETTING_KEYS)
+        if not keys:
             return live
-        copied = {key: value for key, value in (run.settings_snapshot or {}).items()
-                  if key in lifecycle.CLONED_SETTING_KEYS and value is not None}
-        return {**live, **copied}
+        recorded = run.settings_snapshot or {}
+        return {**live, **{key: recorded[key] for key in keys if recorded.get(key) is not None}}
 
     @staticmethod
     def _context_snapshot(ctx: RunContext, limit: int) -> dict[str, Any]:

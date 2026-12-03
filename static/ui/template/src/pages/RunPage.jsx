@@ -12,6 +12,7 @@ import SourcesUsed from '../components/SourcesUsed.jsx'
 import SkippedRows from '../components/SkippedRows.jsx'
 import LanguagePicker from '../components/LanguagePicker.jsx'
 import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
+import { configLabel } from '../lib/configs.js'
 import { formatDate, formatDuration, formatLanguage } from '../lib/format.js'
 import {
   CLONABLE_STATUSES, LIVE_STATUSES, SETTLED_STATUSES, canChangeLanguage, latestExport, runStep, startDownload,
@@ -106,6 +107,7 @@ export default function RunPage({ id, me }) {
     `Language ${formatLanguage(run.language)}`,
   ].join(' · ')
 
+  const configLine = configLabel(run)
   const live = LIVE_STATUSES.includes(run.status)
   const hasQuestions = run.progress?.total > 0
   // A viewer cannot store an export (the platform refuses file writes for that role). The
@@ -138,6 +140,9 @@ export default function RunPage({ id, me }) {
       <Stepper active={runStep(run)} />
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
         {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)}>{actionError}</Alert>}
+        <Typography color="text.secondary">
+          {configLine.href ? <Link href={configLine.href}>{configLine.text}</Link> : configLine.text}
+        </Typography>
         {run.relation === 'clone' && run.parent_run_id && (
           <Typography color="text.secondary">
             <Link href={`#runs/${run.parent_run_id}`}>Cloned from #{run.parent_run_id}</Link>

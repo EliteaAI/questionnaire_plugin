@@ -10,9 +10,9 @@ PUT    /backend/contexts/<id>                  edit; a text change adds a versio
 POST   /backend/contexts/<id>/copy             copy as a new context
 DELETE /backend/contexts/<id>                  admin: soft delete; ?confirm=true when a config uses it
 GET    /backend/configs/<id>/contexts          overall and group contexts of the latest config version
-POST   /backend/configs                        create a config {name, description?}; version 0 until the first attach
 PUT    /backend/configs/<id>/contexts          attach {overall_context_ids?, group_contexts?}; new config version
 
+The config itself (create, save, versions, compare, copy) is in ``routes/configs.py``.
 Access is decided by ``core/access.py``: members read, editors write, admins delete.
 """
 
@@ -23,8 +23,8 @@ from pylon.core.tools import log, web
 
 from ..core.contexts.service import (
     ContextError, VersionConflict, config_contexts_view, contexts_used_by, context_to_dict, copy_context,
-    create_config, create_context, get_live_config, get_live_context, set_config_contexts, soft_delete_context,
-    update_context, validate_config_contexts, validate_context, validate_new_config,
+    create_context, get_live_config, get_live_context, set_config_contexts, soft_delete_context,
+    update_context, validate_config_contexts, validate_context,
 )
 from ..core.db.models import Context
 from ..core.db.scoped import scoped_select
@@ -119,22 +119,6 @@ class Route:
             session.commit()
         log.info("project %s: context %s deleted by user %s", actor.project_id, context_id, actor.user_id)
         return {"ok": True}
-
-    @web.route("/backend/configs", methods=["POST"])
-    def api_config_create(self):
-        """A minimal config (name, description) with no version yet; contexts are attached afterwards."""
-        actor = current_actor()
-        try:
-            data = validate_new_config(_json_body())
-        except ContextError as exc:
-            return _error(400, str(exc))
-        with self.session_factory() as session:
-            config = create_config(session, actor.project_id, actor.user_id, data)
-            session.commit()
-            body = {"id": config.id, "name": config.name, "description": config.description,
-                    "current_version": config.current_version}
-        log.info("project %s: config %s created by user %s", actor.project_id, body["id"], actor.user_id)
-        return body, 201
 
     @web.route("/backend/configs/<int:config_id>/contexts", methods=["GET"])
     def api_config_contexts(self, config_id):

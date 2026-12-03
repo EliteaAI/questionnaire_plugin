@@ -43,13 +43,13 @@ class AttachRefused(Exception):
     """The run is past the point where a question can take a context."""
 
 
-def _clean_name(value: Any) -> str:
+def clean_name(value: Any) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > MAX_NAME_CHARS:
         raise ContextError("name is required (at most 255 characters)")
     return value.strip()
 
 
-def _clean_description(value: Any) -> str | None:
+def clean_description(value: Any) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or len(value) > MAX_DESCRIPTION_CHARS:
@@ -75,7 +75,7 @@ def _clean_tags(value: Any) -> list[str]:
     return tags
 
 
-_CLEANERS = {"name": _clean_name, "description": _clean_description, "text": _clean_text, "tags": _clean_tags}
+_CLEANERS = {"name": clean_name, "description": clean_description, "text": _clean_text, "tags": _clean_tags}
 
 
 def validate_context(payload: Any, *, partial: bool = False) -> dict[str, Any]:
@@ -100,7 +100,7 @@ def context_to_dict(context: Context) -> dict[str, Any]:
     }
 
 
-def _flush_version(session: Session) -> None:
+def flush_version(session: Session) -> None:
     try:
         session.flush()
     except IntegrityError as exc:
@@ -133,7 +133,7 @@ def update_context(session: Session, project_id: int, context: Context, data: di
         context.version += 1
         _add_version(session, project_id, context, context.text)
     context.updated_at = utcnow()
-    _flush_version(session)
+    flush_version(session)
     return context
 
 
@@ -175,7 +175,7 @@ def contexts_used_by(session: Session, project_id: int, context_id: int) -> list
             for version, name in _latest_config_versions(session, project_id) if mine & set(_version_ids_of(version))]
 
 
-def _entries(session: Session, project_id: int, version_ids: list[int]) -> list[dict[str, Any]]:
+def context_entries(session: Session, project_id: int, version_ids: list[int]) -> list[dict[str, Any]]:
     if not version_ids:
         return []
     found = {v.id: v for v in session.execute(
@@ -195,7 +195,7 @@ def config_deleted_contexts(session: Session, project_id: int, version: ConfigVe
     """Entries of a config version whose context was deleted (a run on this version cannot start)."""
     if version is None:
         return []
-    return [e for e in _entries(session, project_id, _version_ids_of(version)) if e["deleted"]]
+    return [e for e in context_entries(session, project_id, _version_ids_of(version)) if e["deleted"]]
 
 
 def get_live_config(session: Session, project_id: int, config_id: int) -> Config | None:
@@ -203,15 +203,8 @@ def get_live_config(session: Session, project_id: int, config_id: int) -> Config
     return None if config is None or config.is_deleted else config
 
 
-def validate_new_config(payload: Any) -> dict[str, Any]:
-    """Body of ``POST /backend/configs``: ``{"name", "description"?}``, unknown keys refused."""
-    if not isinstance(payload, dict) or set(payload) - {"name", "description"}:
-        raise ContextError("body must be an object with name and description")
-    return {"name": _clean_name(payload.get("name")), "description": _clean_description(payload.get("description"))}
-
-
 def create_config(session: Session, project_id: int, user_id: int | None, data: dict[str, Any]) -> Config:
-    """A config with no version yet (``current_version`` 0); the first attach writes version 1."""
+    """A config with no version yet (``current_version`` 0); the first save writes version 1."""
     config = new_scoped(Config, project_id, name=data["name"], description=data["description"],
                         current_version=0, owner_user_id=user_id)
     session.add(config)
@@ -231,8 +224,8 @@ def config_contexts_view(session: Session, project_id: int, config: Config) -> d
     groups = [(e.get("group"), [int(i) for i in e.get("context_version_ids") or []])
               for e in (version.group_contexts if version else None) or []]
     return {"config_id": config.id, "version": config.current_version,
-            "overall": _entries(session, project_id, overall),
-            "groups": [{"group": name, "contexts": _entries(session, project_id, ids)} for name, ids in groups]}
+            "overall": context_entries(session, project_id, overall),
+            "groups": [{"group": name, "contexts": context_entries(session, project_id, ids)} for name, ids in groups]}
 
 
 def _id_list(value: Any) -> list[int]:
@@ -274,7 +267,7 @@ def validate_config_contexts(payload: Any) -> dict[str, Any]:
     return out
 
 
-def _current_version_ids(session: Session, project_id: int, context_ids: list[int]) -> dict[int, int]:
+def current_version_ids(session: Session, project_id: int, context_ids: list[int]) -> dict[int, int]:
     """Version id of the current text of each live context; an unknown, deleted or foreign id is refused."""
     if not context_ids:
         return {}
@@ -293,12 +286,12 @@ def set_config_contexts(session: Session, project_id: int, user_id: int | None, 
     """Write a new config version that copies the latest one with the contexts changed."""
     latest = latest_config_version(session, project_id, config)
     wanted = list(data.get("overall", [])) + [i for ids in data.get("groups", {}).values() for i in ids]
-    current = _current_version_ids(session, project_id, wanted)
+    current = current_version_ids(session, project_id, wanted)
     overall = ([current[i] for i in data["overall"]] if "overall" in data
                else [int(i) for i in (latest.overall_context_version_ids if latest else None) or []])
     if "groups" in data:
         groups = [{"group": name, "context_version_ids": [current[i] for i in ids]}
-                  for name, ids in data["groups"].items() if ids]
+                  for name, ids in data["groups"].items()]
     else:
         groups = [dict(e) for e in (latest.group_contexts if latest else None) or []]
     row = new_scoped(
@@ -310,7 +303,7 @@ def set_config_contexts(session: Session, project_id: int, user_id: int | None, 
     session.add(row)
     config.current_version += 1
     config.updated_at = utcnow()
-    _flush_version(session)
+    flush_version(session)
     return row
 
 
@@ -324,7 +317,7 @@ def set_question_contexts(session: Session, project_id: int, run: Run, question:
     The check and the write are one conditional update: Resume, Start or a second attach can
     change the run between a read and a write.
     """
-    current = _current_version_ids(session, project_id, context_ids)
+    current = current_version_ids(session, project_id, context_ids)
     version_ids = [current[i] for i in context_ids]
     texts = texts_of(session, project_id, set(version_ids))
     snapshot = {"limit": limit, "run": run.extra_context, "texts": texts, "questions": {str(question.id): {"ids": version_ids}}}
