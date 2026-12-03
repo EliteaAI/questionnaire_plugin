@@ -3,10 +3,13 @@ answers paging, exports; authorization for owner/editor, viewer, foreign project
 
 import datetime as dt
 import io
+from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
-from sqlalchemy import event
+from sqlalchemy import event, text
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import Insert
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
@@ -836,6 +839,268 @@ def test_clone_validates_the_body(env, body, expected, review):
         assert ("review_questions" in response.get_json()["progress"]) is review
     else:
         assert "review_questions" in response.get_json()["error"] or "body" in response.get_json()["error"]
+
+
+# The list of a reviewed run: an edit, a merge, an exclusion and a duplicate mark of row 1 (the last entry), with a note, an
+# attached context version and non-ASCII text. The last field is the index of the row that a row repeats.
+REVIEWED_ROWS = [
+    {"client_number": "K1", "text_original": "Is the edited policy signed?", "group": "Vendor", "review_state": "edited",
+     "context_version_ids": [11], "note": "kept note", "file_context": "Vendor sheet",
+     "location": {"file": "a.xlsx", "sheet": "Vendor", "row": 2}},
+    {"client_number": "K2", "text_original": "Merged one?\n\nMerged two?", "group": "Vendor", "review_state": "merged",
+     "text_english": "Merged in English", "location": {"file": "a.xlsx", "sheet": "Vendor", "row": 3}},
+    {"client_number": "K3", "text_original": "Ist die Frage 数据 beantwortet?", "group": "Site", "excluded_by_user": True,
+     "location": {"file": "a.xlsx", "sheet": "Site", "row": 2}},
+    {"client_number": "gen-1", "number_generated": True, "text_original": "Is the edited policy signed?", "group": "Site",
+     "review_state": "added", "location": {"file": "a.xlsx", "sheet": "Site", "row": None}, "repeats": 0},
+]
+REVIEWED_PROGRESS = {"review_questions": True, "total": 4, "model_calls": 9, "tokens_in": 100, "answered": 3,
+                     "extraction": {"files_done": ["a.xlsx"], "skipped": [{"reason": "heading"}], "skipped_total": 3,
+                                    "questions": 4, "model_calls": 9, "tokens_in": 100}}
+ROW_FIELDS = ("client_number", "number_generated", "text_original", "text_english", "group", "file_context", "location",
+              "excluded_by_user", "context_version_ids", "review_state", "note")
+
+
+def _reviewed_run(c, fake, sf, *, status=lifecycle.FINISHED, rows=REVIEWED_ROWS, **fields):
+    """A settled run whose question list went through the review, with the rows of ``rows``."""
+    defaults = {"language": "de", "review_language": "fr", "review_group_contexts": {"Vendor": [11]},
+                "progress": REVIEWED_PROGRESS}
+    rid = _settled_run(c, fake, sf, status=status, **{**defaults, **fields})
+    with sf() as s:
+        made = [RunQuestion(project_id=P1, run_id=rid, ordinal=i, **{k: v for k, v in row.items() if k != "repeats"})
+                for i, row in enumerate(rows, start=1)]
+        s.add_all(made)
+        s.flush()
+        for row, entry in zip(made, rows):
+            if "repeats" in entry:
+                row.duplicate_of_id = made[entry["repeats"]].id
+        s.commit()
+    return rid
+
+
+def _rows_of(sf, rid):
+    """Every copied column of the rows of a run in ordinal order, and each duplicate mark as the ordinal of its target;
+    a mark that points into another run shows as ``("foreign", id)``."""
+    with sf() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=rid).order_by(RunQuestion.ordinal).all()
+        ordinal_of = {r.id: r.ordinal for r in rows}
+        return [(r.ordinal, *(getattr(r, name) for name in ROW_FIELDS),
+                 None if r.duplicate_of_id is None else ordinal_of.get(r.duplicate_of_id, ("foreign", r.duplicate_of_id)))
+                for r in rows]
+
+
+def _run_state(sf, rid):
+    with sf() as s:
+        run = s.get(Run, rid)
+        return (run.status, run.progress, run.language, run.review_language, run.review_group_contexts,
+                run.review_editor_id, run.review_editor_name, run.review_lock_until, run.review_revision, run.files)
+
+
+def _clone(c, rid, body=None):
+    created = c.post(f"/backend/runs/{rid}/clone", json=body, headers=hdr(EDITOR))
+    assert created.status_code == 201, created.get_json()
+    return created.get_json()
+
+
+def test_clone_of_a_reviewed_run_copies_the_question_list(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    body = _clone(c, rid)
+    assert body["progress"].get("review_questions") is None
+    assert body["progress"].get("total", 0) == 0 and body["progress"]["extraction"]["copied_from"] == rid
+    assert body["progress"]["extraction"]["questions"] == 4
+    assert (body["language"], body["review_language"]) == ("de", "fr")
+    assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
+    with sf() as s:
+        clone = s.get(Run, body["id"])
+        assert clone.progress["extraction"] == {"files_done": ["a.xlsx"], "skipped": [{"reason": "heading"}],
+                                                "skipped_total": 3, "questions": 4, "copied_from": rid}
+        assert "total" not in clone.progress and "model_calls" not in clone.progress and "answered" not in clone.progress
+        assert clone.review_group_contexts == {"Vendor": [11]} and clone.language == "de"
+        rows = {r.ordinal: r for r in s.query(RunQuestion).filter_by(run_id=clone.id)}
+        assert rows[4].duplicate_of_id == rows[1].id and rows[3].excluded_by_user is True
+        assert {r.run_id for r in rows.values()} == {clone.id} and {r.project_id for r in rows.values()} == {P1}
+        assert [e.message for e in s.query(RunEvent).filter_by(run_id=clone.id).order_by(RunEvent.id)] == [
+            f"run created as a clone of #{rid}", f"4 questions copied from #{rid}"]
+        stored = len(rows)
+    assert stored == 4 and body["progress"]["extraction"]["questions"] == stored
+
+
+def test_clone_counts_the_copied_rows_when_the_driver_reports_no_row_count_for_insert_from_select(env, monkeypatch):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    run_statement = Session.execute
+
+    def execute_without_insert_count(self, statement, *args, **kwargs):
+        result = run_statement(self, statement, *args, **kwargs)
+        return SimpleNamespace(rowcount=-1) if isinstance(statement, Insert) else result
+
+    monkeypatch.setattr(Session, "execute", execute_without_insert_count)
+    body = _clone(c, rid)
+    stored = len(_rows_of(sf, body["id"]))
+    assert stored == 4 and body["progress"]["extraction"]["questions"] == stored
+    with sf() as s:
+        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=body["id"]).order_by(RunEvent.id)]
+    assert messages[-1] == f"{stored} questions copied from #{rid}"
+
+
+def test_clone_with_review_questions_copies_the_list_and_keeps_the_flag(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    body = _clone(c, rid, {"review_questions": True})
+    assert body["progress"]["review_questions"] is True and body["progress"].get("total", 0) == 0
+    assert body["progress"]["extraction"]["questions"] == 4
+    assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
+
+
+@pytest.mark.parametrize("status,held", [(lifecycle.REVIEW_PENDING, True), (lifecycle.FINISHED, False)],
+                         ids=["unconfirmed_original", "confirmed_original"])
+def test_clone_of_an_unconfirmed_list_is_held_for_review_again(env, status, held):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf, status=status)
+    body = _clone(c, rid)
+    assert (body["progress"].get("review_questions") is True) is held
+    assert body["progress"].get("total", 0) == 0 and body["progress"]["extraction"]["questions"] == 4
+    assert body["progress"]["extraction"]["copied_from"] == rid
+    assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
+
+
+def test_clone_of_a_cancelled_original_copies_the_list_and_skips_review(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf, status=lifecycle.CANCELLED)
+    body = _clone(c, rid)
+    assert body["progress"].get("review_questions") is None
+    assert body["status"] == lifecycle.DRAFT and body["progress"]["extraction"]["copied_from"] == rid
+    assert _rows_of(sf, body["id"]) == _rows_of(sf, rid)
+
+
+def test_clone_leaves_the_original_run_and_its_rows_unchanged(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf, status=lifecycle.REVIEW_PENDING)
+    with sf() as s:
+        ids = [r.id for r in s.query(RunQuestion).filter_by(run_id=rid).order_by(RunQuestion.ordinal)]
+    rows, state = _rows_of(sf, rid), _run_state(sf, rid)
+    body = _clone(c, rid)
+    assert len(_rows_of(sf, body["id"])) == len(rows)
+    assert _rows_of(sf, rid) == rows and _run_state(sf, rid) == state
+    with sf() as s:
+        assert [r.id for r in s.query(RunQuestion).filter_by(run_id=rid).order_by(RunQuestion.ordinal)] == ids
+
+
+@pytest.mark.parametrize("case", ["never_reviewed", "extraction_cut_short", "no_rows", "every_row_excluded"])
+def test_clone_without_a_complete_reviewed_list_extracts_again(env, case):
+    c, fake, sf = env
+    progress = dict(REVIEWED_PROGRESS)
+    if case == "never_reviewed":
+        progress.pop("review_questions")
+    if case == "extraction_cut_short":
+        progress["extraction"] = {**progress["extraction"], "files_done": []}
+    rows = [] if case == "no_rows" else [{**row, "excluded_by_user": case == "every_row_excluded" or row.get("excluded_by_user", False)}
+                                         for row in REVIEWED_ROWS]
+    rid = _reviewed_run(c, fake, sf, progress=progress, rows=rows)
+    body = _clone(c, rid)
+    assert _rows_of(sf, body["id"]) == [] and "extraction" not in body["progress"]
+    assert body["language"] is None
+    with sf() as s:
+        assert [e.message for e in s.query(RunEvent).filter_by(run_id=body["id"])] == [f"run created as a clone of #{rid}"]
+
+
+def test_copied_list_starts_with_a_free_lock_and_revision_zero(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf, status=lifecycle.REVIEW_PENDING, review_editor_id=ADMIN, review_editor_name="Ada",
+                        review_lock_until=utcnow() + dt.timedelta(seconds=60), review_revision=7)
+    body = _clone(c, rid)
+    with sf() as s:
+        clone, original = s.get(Run, body["id"]), s.get(Run, rid)
+        assert _rows_of(sf, clone.id) == _rows_of(sf, rid)
+        assert (clone.review_editor_id, clone.review_editor_name, clone.review_lock_until, clone.review_revision) == (
+            None, None, None, 0)
+        assert (original.review_editor_id, original.review_revision) == (ADMIN, 7)
+
+
+def test_review_of_a_clone_changes_only_the_clone_rows(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf, status=lifecycle.REVIEW_PENDING)
+    original_rows, original_state = _rows_of(sf, rid), _run_state(sf, rid)
+    clone_id = _clone(c, rid, {"review_questions": True})["id"]
+    with sf() as s:
+        clone = s.get(Run, clone_id)
+        clone.status, clone.stage, clone.worker_credential, clone.queued_at = lifecycle.REVIEW_PENDING, None, None, utcnow()
+        first = s.query(RunQuestion).filter_by(run_id=clone_id, ordinal=1).one().id
+        s.commit()
+    edit = f"/backend/runs/{clone_id}/review/questions/{first}"
+
+    stale = c.patch(edit, json={"text": "Changed?"}, query_string={"revision": 5}, headers=hdr(EDITOR))
+    assert stale.status_code == 409 and stale.get_json()["revision"] == 0, stale.get_json()
+    done = c.patch(edit, json={"text": "Changed?"}, query_string={"revision": 0}, headers=hdr(EDITOR))
+    assert done.status_code == 200, done.get_json()
+    with sf() as s:
+        assert s.get(RunQuestion, first).text_original == "Changed?" and s.get(Run, clone_id).review_revision == 1
+        s.get(Run, clone_id).review_editor_id = ADMIN
+        s.get(Run, clone_id).review_lock_until = utcnow() + dt.timedelta(seconds=60)
+        s.commit()
+    held = c.patch(edit, json={"text": "Again?"}, query_string={"revision": 1}, headers=hdr(EDITOR))
+    assert held.status_code == 409 and held.get_json()["editor"]["id"] == ADMIN, held.get_json()
+    with sf() as s:
+        assert s.get(RunQuestion, first).text_original == "Changed?"
+        s.get(Run, clone_id).review_editor_id = None
+        s.get(Run, clone_id).review_lock_until = None
+        s.commit()
+    confirmed = c.post(f"/backend/runs/{clone_id}/start", query_string={"revision": 1}, headers=hdr(EDITOR))
+    assert confirmed.status_code == 202 and confirmed.get_json()["status"] == lifecycle.CHECKING_CONFIG, confirmed.get_json()
+    assert _rows_of(sf, rid) == original_rows and _run_state(sf, rid) == original_state
+
+
+def test_second_clone_and_clone_of_a_clone_get_the_same_list(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    first, second = _clone(c, rid)["id"], _clone(c, rid)["id"]
+    with sf() as s:
+        s.get(Run, first).status, s.get(Run, first).queued_at = lifecycle.FINISHED, utcnow()
+        s.commit()
+    third = _clone(c, first)
+    assert _rows_of(sf, first) == _rows_of(sf, second) == _rows_of(sf, third["id"]) == _rows_of(sf, rid)
+    assert third["progress"]["extraction"]["copied_from"] == first
+
+
+def test_clone_copies_a_long_list_in_order_with_its_links(env):
+    c, fake, sf = env
+    count = 1200
+    rid = _reviewed_run(c, fake, sf, rows=[], progress={**REVIEWED_PROGRESS, "total": count})
+    with sf() as s:
+        made = [RunQuestion(project_id=P1, run_id=rid, ordinal=i, text_original=f"Q{i}?", location={}) for i in range(1, count + 1)]
+        s.add_all(made)
+        s.flush()
+        for row, earlier in zip(made[1::2], made[0::2]):
+            row.duplicate_of_id = earlier.id
+        s.commit()
+    body = _clone(c, rid)
+    copied = _rows_of(sf, body["id"])
+    assert len(copied) == count and body["progress"].get("total", 0) == 0
+    assert body["progress"]["extraction"]["questions"] == count
+    assert copied == _rows_of(sf, rid)
+    assert [row[-1] for row in copied[:4]] == [None, 1, None, 3]
+
+
+def test_clone_skips_a_duplicate_mark_whose_target_is_not_among_the_copied_rows(env):
+    c, fake, sf = env
+    rid = _reviewed_run(c, fake, sf)
+    engine = sf().get_bind()
+
+    def lose_a_target(conn, cursor, statement, parameters, context, executemany):
+        # Another writer removes the copy of row 1 between the INSERT and the read of the duplicate marks.
+        if statement.lstrip().upper().startswith("INSERT INTO RUN_QUESTION"):
+            conn.execute(text("DELETE FROM run_question WHERE ordinal = 1 AND run_id <> :rid"), {"rid": rid})
+
+    event.listen(engine, "after_cursor_execute", lose_a_target)
+    try:
+        created = c.post(f"/backend/runs/{rid}/clone", headers=hdr(EDITOR))
+    finally:
+        event.remove(engine, "after_cursor_execute", lose_a_target)
+    assert created.status_code == 201, created.get_json()
+    with sf() as s:
+        rows = {r.ordinal: r for r in s.query(RunQuestion).filter_by(run_id=created.get_json()["id"])}
+    assert 1 not in rows and rows[4].duplicate_of_id is None
 
 
 @pytest.mark.parametrize("case", ["edited", "version_zero", "deleted"])

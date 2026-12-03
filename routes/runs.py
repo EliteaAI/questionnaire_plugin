@@ -228,7 +228,10 @@ class Route:
     def api_run_clone(self, run_id):
         """A new draft run with the files, sources, extra context, config version, model settings and answer settings
         of a settled run: ``{"review_questions"?: bool}``, no body allowed. The original is only read. The new run points to the
-        stored input objects of the original, so no platform call runs here."""
+        stored input objects of the original, so no platform call runs here. A reviewed list of the original is copied
+        into the clone (``review.copy_question_list``), so the clone does not extract again. The clone stops in review
+        before it answers when the body asks for it, or when the original still waits in review (its list was never
+        confirmed)."""
         actor = current_actor()
         payload = _json_body() if flask.request.content_length else {}
         if not isinstance(payload, dict) or set(payload) - {"review_questions"} or not isinstance(
@@ -259,6 +262,9 @@ class Route:
             session.add(clone)
             session.flush()
             _event(session, actor, clone, f"run created as a clone of #{original.id}", parent_run_id=original.id)
+            copied = review.copy_question_list(session, actor.project_id, original, clone)
+            if copied:
+                _event(session, actor, clone, f"{copied} questions copied from #{original.id}", parent_run_id=original.id)
             session.commit()
             body = _body(session, actor, clone)
         log.info("project %s: run %s cloned from run %s by user %s", actor.project_id, body["id"], run_id, actor.user_id)

@@ -631,6 +631,76 @@ def test_clone_extracts_the_input_files_of_the_original(session_factory, sqlite_
         assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 0
 
 
+def _clone_of_reviewed_run(session_factory, sqlite_url, srv, body=None):
+    """Run 1 is held in review after extraction, its rows are edited and the review is confirmed (it finished); the
+    clone route makes run 2 from it and the test queues that clone for the worker."""
+    run_id, _ = _run(session_factory, srv, None, files={"questionnaire.xlsx": sample_questionnaire_workbook(rows_per_sheet=2)},
+                     progress={"review_questions": True})
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        original = s.get(Run, run_id)
+        original.status, original.queued_at = lifecycle.FINISHED, original.created_at
+        edited, excluded, *_rest = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal)
+        edited.text_original, edited.review_state = "Is the edited policy signed?", "edited"
+        excluded.excluded_by_user, excluded.text_original = True, "Is the excluded row asked?"
+        s.commit()
+    roles = StaticRoleResolver({(P1, EDITOR): ["editor"]})
+    settings = Settings(database_url=sqlite_url, ui_host_shared_secret=SECRET, platform_api_url="http://platform")
+    app, _module = make_plugin_app(session_factory, settings, roles, platform=srv.platform)
+    created = app.test_client().post(f"/backend/runs/{run_id}/clone", json=body, headers=hdr(EDITOR))
+    assert created.status_code == 201, created.get_json()
+    clone_id = created.get_json()["id"]
+    with session_factory() as s:
+        clone = s.get(Run, clone_id)
+        clone.status, clone.worker_credential = lifecycle.QUEUED, b"fake"
+        s.commit()
+    return run_id, clone_id
+
+
+def _messages(session_factory, run_id):
+    with session_factory() as s:
+        return [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
+
+
+def test_clone_of_a_reviewed_run_answers_the_copied_list_without_extraction_or_review(session_factory, sqlite_url):
+    srv = services(xlsx=sample_questionnaire_workbook(rows_per_sheet=2))
+    run_id, clone_id = _clone_of_reviewed_run(session_factory, sqlite_url, srv)
+    downloads_before = len([c for c in srv.platform.calls if c[0] == "download_artifact"])
+    with session_factory() as s:
+        assert s.get(Run, clone_id).progress.get("total", 0) == 0
+    assert _drive(session_factory, clone_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        clone = s.get(Run, clone_id)
+        assert (clone.progress["total"], clone.progress["answered"]) == (3, 3)
+        assert clone.language == "en" and clone.progress["extraction"]["copied_from"] == run_id
+        asked = {a.run_question_id for a in s.query(RunAnswer).filter_by(run_id=clone_id)}
+        assert asked == {q.id for q in s.query(RunQuestion).filter_by(run_id=clone_id, excluded_by_user=False)}
+        assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 4
+    messages = _messages(session_factory, clone_id)
+    assert not [m for m in messages if "questions extracted" in m or "ready for review" in m] and messages[-1] == "run finished"
+    assert len([c for c in srv.platform.calls if c[0] == "download_artifact"]) == downloads_before
+    prompts = "\n".join(c[-1]["content"] for c in _answer_calls(srv)[-3:])
+    assert "Is the edited policy signed?" in prompts and "Is the excluded row asked?" not in prompts
+
+
+def test_clone_that_asks_for_review_holds_the_copied_list_then_answers_after_confirm(session_factory, sqlite_url):
+    srv = services(xlsx=sample_questionnaire_workbook(rows_per_sheet=2))
+    _run_id, clone_id = _clone_of_reviewed_run(session_factory, sqlite_url, srv, {"review_questions": True})
+    assert _drive(session_factory, clone_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        clone = s.get(Run, clone_id)
+        assert clone.progress["total"] == 4 and clone.progress["review_questions"] is True
+        assert clone.progress["extraction"]["questions"] == 4
+        assert s.query(RunAnswer).filter_by(run_id=clone_id).count() == 0
+        clone.status, clone.stage, clone.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        s.commit()
+    assert _drive(session_factory, clone_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        assert s.get(Run, clone_id).progress["answered"] == 3
+    messages = _messages(session_factory, clone_id)
+    assert not [m for m in messages if "questions extracted" in m] and messages.count("questions ready for review") == 1
+
+
 @pytest.mark.parametrize("relation,expected", [("clone", "model-a"), (None, "live-model")], ids=["clone", "plain_run"])
 def test_answering_uses_the_copied_model_settings_only_for_a_clone(session_factory, relation, expected):
     xlsx = sample_questionnaire_workbook(rows_per_sheet=2)
