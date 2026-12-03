@@ -2,32 +2,44 @@
 sync → extract → answer (R0) → export, plus pause and resume behaviour."""
 
 import pytest
+from sqlalchemy import event
 
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
-from plugins.questionnaire_plugin.core.db.models import Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync
+from plugins.questionnaire_plugin.core.db.base import utcnow
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync,
+)
+from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage
 from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, stage_set_by_name,
 )
-from plugins.questionnaire_plugin.core.platform.errors import BudgetExceeded, CredentialExpired, PlatformUnavailable
+from plugins.questionnaire_plugin.core.platform import llm as llm_module
+from plugins.questionnaire_plugin.core.platform.client import SearchHit
+from plugins.questionnaire_plugin.core.platform.errors import (
+    BudgetExceeded, CredentialExpired, PlatformError, PlatformUnavailable,
+)
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import claim_run
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
 from plugins.questionnaire_plugin.tests.fakes import (
-    SAMPLE_DOCUMENT_QUESTIONS, sample_questionnaire_document, sample_questionnaire_workbook, services,
+    SAMPLE_DOCUMENT_QUESTIONS, jpeg_bytes, pdf_bytes, png_bytes, sample_questionnaire_document,
+    sample_questionnaire_workbook, services,
 )
 from plugins.questionnaire_plugin.tests.unit.test_api_authz import EDITOR, P1, SECRET, hdr
 
 P = 1
 
 
-def _run(sf, srv, xlsx, name="questionnaire.xlsx", **kw):
+def _run(sf, srv, xlsx, name="questionnaire.xlsx", files=None, **kw):
+    """Queue a run over ``files`` (a dict of file name to bytes), by default the one file ``name`` holding ``xlsx``."""
+    files = files or {name: xlsx}
     with sf() as s:
         src = Source(project_id=P, name="Lib", type="uploaded_files", scope={}, status="new")
         s.add(src); s.flush()
         run = Run(project_id=P, name="Sample", status=lifecycle.QUEUED, source_ids=[src.id],
-                  files=[{"name": name, "size": len(xlsx), "key": f"runs/1/input/{name}"}],
+                  files=[{"name": n, "size": len(d), "key": f"runs/1/input/{n}"} for n, d in files.items()],
                   worker_credential=b"fake", **kw)
         s.add(run); s.commit()
         srv.platform.upload_artifact(P, "questionnaire-1-src-%d" % src.id, "Handbook.pdf", b"%PDF")
@@ -573,3 +585,445 @@ def test_answering_uses_the_copied_model_settings_only_for_a_clone(session_facto
     with session_factory() as s:
         assert s.get(Run, run_id).settings_snapshot["model.answering"] == expected
         assert {a.model for a in s.query(RunAnswer).filter_by(run_id=run_id)} == {expected}
+
+
+# ------------------------------------------------------------ PDF and screenshot questions
+
+
+def _scan_run(session_factory, data, name="scan.pdf", *, vision_model="vision-model", settings=None, **kw):
+    """Sync and extract a PDF or a screenshot; returns the services, the run id and the final status.
+    ``run.retries`` is 0 so a failed page does not wait for a backoff."""
+    srv = services(files={name: data}, **kw)
+    srv.overrides.update({"run.retries": 0, **({"model.vision": vision_model} if vision_model else {}), **(settings or {})})
+    run_id, _ = _run(session_factory, srv, data, name=name)
+    return srv, run_id, _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2])
+
+
+def _stored(session_factory, run_id):
+    with session_factory() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        return [(q.client_number, q.text_original, q.group, q.location.get("page")) for q in rows]
+
+
+def _extraction(session_factory, run_id):
+    with session_factory() as s:
+        return s.get(Run, run_id).progress["extraction"]
+
+
+def _vision_calls(srv):
+    return [c for c in srv.llm.calls if isinstance(c[-1]["content"], list)]
+
+
+def _events(session_factory, run_id, level):
+    with session_factory() as s:
+        return [(e.message, e.data) for e in s.query(RunEvent).filter_by(run_id=run_id, level=level).order_by(RunEvent.id)]
+
+
+def _error(session_factory, run_id):
+    with session_factory() as s:
+        return s.get(Run, run_id).error
+
+
+def test_text_pdf_gives_numbered_questions_with_their_page_and_heading_group(session_factory):
+    data = pdf_bytes([
+        {"lines": ["Access control", "1. Is MFA on for every admin account?", "2. Who approves access rights?"]},
+        {"lines": ["3. Are the access logs kept for a year?", "Logging", "4. Who reviews the logs every week?"]}])
+    srv, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED and _vision_calls(srv) == []
+    assert _stored(session_factory, run_id) == [
+        ("1.", "Is MFA on for every admin account?", "Access control", 1), ("2.", "Who approves access rights?", "Access control", 1),
+        ("3.", "Are the access logs kept for a year?", "Access control", 2), ("4.", "Who reviews the logs every week?", "Logging", 2)]
+    extraction = _extraction(session_factory, run_id)
+    assert _skipped(extraction) == [("Page 1", 1, "heading"), ("Page 2", 2, "heading")]
+    assert extraction["files_done"] == ["scan.pdf"] and extraction["pages_done"] == {"scan.pdf": 2}
+    assert extraction["vision_pages"] == 0 and extraction["model_calls"] == 2
+
+
+def test_one_section_across_two_pages_is_one_group(session_factory):
+    data = pdf_bytes([{"lines": ["Access control", "1. Is MFA on for every admin account?"]},
+                      {"lines": ["2. Who approves access rights to the data centre?"]}])
+    _, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED
+    assert [(page, group) for _, _, group, page in _stored(session_factory, run_id)] == [
+        (1, "Access control"), (2, "Access control")]
+
+
+def test_a_wrapped_question_is_stored_whole_and_the_next_question_keeps_the_section(session_factory):
+    data = pdf_bytes([{"lines": ["Access control", "1. Is MFA on for every admin account", "and for every service account of the team?",
+                                 "2. Who approves access rights?"]}])
+    _, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED
+    assert _stored(session_factory, run_id) == [
+        ("1.", "Is MFA on for every admin account and for every service account of the team?", "Access control", 1),
+        ("2.", "Who approves access rights?", "Access control", 1)]
+    assert _skipped(_extraction(session_factory, run_id)) == [("Page 1", 1, "heading")]
+
+
+def test_a_footer_on_each_page_does_not_become_the_group_of_the_next_page(session_factory):
+    data = pdf_bytes([
+        {"lines": ["Access control", "1. Is MFA on for every admin account?", "Page 1 of 2 - Confidential"]},
+        {"lines": ["2. Who approves access rights to the data centre?", "Page 2 of 2 - Confidential"]}])
+    _, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED
+    assert [(page, group) for _, _, group, page in _stored(session_factory, run_id)] == [
+        (1, "Access control"), (2, "Access control")]
+
+
+def test_a_question_before_any_heading_has_the_file_name_as_group_not_the_page(session_factory):
+    _, run_id, _ = _scan_run(session_factory, pdf_bytes([{"lines": ["1. Is MFA on for every admin account?"]}]), vision_model=None)
+    assert [group for _, _, group, _ in _stored(session_factory, run_id)] == ["scan.pdf"]
+
+
+def test_scanned_pages_give_questions_through_vision_and_the_heading_carries_over_the_page(session_factory):
+    data = pdf_bytes([
+        {"jpeg": jpeg_bytes(("Governance", "1. Is there a policy?", "2.1 Who approves it?")),
+         "lines": ["Company Confidential - Page 1 of 2 - v2"]},
+        {"jpeg": jpeg_bytes(("3. Is it reviewed every year?",))}])
+    srv, run_id, status = _scan_run(session_factory, data)
+    assert status == lifecycle.FINISHED
+    assert _stored(session_factory, run_id) == [
+        ("1.", "Is there a policy?", "Governance", 1), ("2.1", "Who approves it?", "Governance", 1),
+        ("3.", "Is it reviewed every year?", "Governance", 2)]
+    calls = _vision_calls(srv)
+    assert [[part["type"] for part in c[-1]["content"]] for c in calls] == [["text", "image_url"], ["image_url"]]
+    extraction = _extraction(session_factory, run_id)
+    assert extraction["vision_pages"] == 2 and extraction["model_calls"] == 4      # 2 vision calls and 2 page windows
+
+
+@pytest.mark.parametrize("name,make", [("shot.png", png_bytes), ("shot.jpg", jpeg_bytes), ("SHOT.JPEG", jpeg_bytes)])
+def test_a_screenshot_gives_questions_through_vision(session_factory, name, make):
+    srv, run_id, status = _scan_run(session_factory, make(("1. Is there a policy?", "2. Who approves it?")), name=name)
+    assert status == lifecycle.FINISHED and len(_vision_calls(srv)) == 1
+    assert _stored(session_factory, run_id) == [("1.", "Is there a policy?", name, 1), ("2.", "Who approves it?", name, 1)]
+
+
+def test_pages_up_to_the_vision_limit_are_read(session_factory):
+    data = pdf_bytes([{"jpeg": jpeg_bytes((f"{n}. Is item {n} checked?",))} for n in (1, 2, 3)])
+    srv, _run_id, status = _scan_run(session_factory, data, settings={"extraction.max_vision_pages": 3})
+    assert status == lifecycle.FINISHED and len(_vision_calls(srv)) == 3
+
+
+def test_pages_over_the_vision_limit_fail_the_run_before_any_model_call(session_factory):
+    data = pdf_bytes([{"jpeg": jpeg_bytes((f"{n}. Is item {n} checked?",))} for n in (1, 2, 3)])
+    srv, run_id, status = _scan_run(session_factory, data, settings={"extraction.max_vision_pages": 2})
+    assert status == lifecycle.FAILED and srv.llm.calls == [] and _stored(session_factory, run_id) == []
+    (message, data), = _events(session_factory, run_id, "error")[:1]
+    assert data == {"count": 3, "limit": 2} and "3 pages" in message and "extraction.max_vision_pages" in message
+    assert "3 pages need the vision model" in _error(session_factory, run_id)
+
+
+def test_no_vision_model_fails_the_run_before_any_model_call_when_a_page_needs_one(session_factory):
+    data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]}, {"jpeg": jpeg_bytes(("2. Who approves it?",))}])
+    srv, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FAILED and srv.llm.calls == [] and _stored(session_factory, run_id) == []
+    assert "model.vision" in _error(session_factory, run_id)
+
+
+@pytest.mark.parametrize("value,expected", [(0, 1), (-5, 1), (1, 1), (50, 50), (500, 500), (501, 500), (7.9, 7),
+                                            (True, 50), ("5", 50), (None, 50), ([3], 50)])
+def test_the_vision_page_limit_is_held_between_one_and_the_ceiling(value, expected):
+    from plugins.questionnaire_plugin.core.pipeline.extract import vision_page_limit
+    assert vision_page_limit(value) == expected
+
+
+def test_a_page_the_model_cannot_read_is_skipped_and_the_other_pages_go_on(session_factory):
+    def refuse(lines):
+        return PlatformError("bad request", status=400, kind="bad_request") if lines and "bad page" in lines[0] else None
+
+    data = pdf_bytes([{"jpeg": jpeg_bytes(("1. Is there a policy?",))}, {"jpeg": jpeg_bytes(("bad page 2",))},
+                      {"jpeg": jpeg_bytes(("3. Who approves it?",))}])
+    _, run_id, status = _scan_run(session_factory, data, vision_error=refuse)
+    assert status == lifecycle.FINISHED
+    assert [(n, page) for n, _, _, page in _stored(session_factory, run_id)] == [("1.", 1), ("3.", 3)]
+    extraction = _extraction(session_factory, run_id)
+    assert [(e["location"]["sheet"], e["location"]["row"], e["reason"], e["text"]) for e in extraction["skipped"]] == [
+        ("Page 2", 1, "page_failed", "Page 2")]
+
+
+def test_a_page_with_no_text_on_it_is_reported_as_skipped(session_factory):
+    data = pdf_bytes([{"jpeg": jpeg_bytes(())}, {"jpeg": jpeg_bytes(("1. Is there a policy?",))}])
+    _, run_id, status = _scan_run(session_factory, data)
+    assert status == lifecycle.FINISHED and len(_stored(session_factory, run_id)) == 1
+    assert _skipped(_extraction(session_factory, run_id)) == [("Page 1", 1, "not_a_question")]
+
+
+def test_an_image_over_the_size_cap_is_skipped_with_a_warning_and_costs_no_call(session_factory, monkeypatch):
+    monkeypatch.setattr(llm_module, "MAX_IMAGE_BYTES", 20)
+    data = pdf_bytes([{"jpeg": jpeg_bytes(("1. Is there a long question about policies?",))}, {"jpeg": jpeg_bytes(("Q?",))}])
+    srv, run_id, status = _scan_run(session_factory, data)
+    assert status == lifecycle.FINISHED and len(_vision_calls(srv)) == 1
+    extraction = _extraction(session_factory, run_id)
+    assert _skipped(extraction) == [("Page 1", 1, "image_too_large")]
+    assert [(n, page) for n, _, _, page in _stored(session_factory, run_id)] == [("gen-1", 2)]
+    (message, _), = _events(session_factory, run_id, "warning")
+    assert "Page 1" in message and "limit is 20" in message and extraction["model_calls"] == 2
+
+
+def test_the_number_of_the_file_wins_and_the_model_number_fills_a_line_with_none(session_factory):
+    data = pdf_bytes([{"lines": ["1. Is MFA on for every admin account?", "Who approves access rights to the data centre?"]}])
+    _, run_id, _ = _scan_run(session_factory, data, vision_model=None,
+                             word_number_reply=lambda number: number.rstrip(".") or "Q-9")
+    assert [number for number, _, _, _ in _stored(session_factory, run_id)] == ["1.", "Q-9"]
+
+
+@pytest.mark.parametrize("name,data,text", [
+    ("shot.png", b"GIF89a not an image", "shot.png: not a readable PNG or JPEG image"),
+    ("form.pdf", b"PK\x03\x04 a zip file", "form.pdf: not a readable PDF document"),
+    ("locked.pdf", pdf_bytes([{"lines": ["x" * 30]}], password="pw"), "locked.pdf: PDF is encrypted"),
+    ("notes.txt", b"hello", "only Excel (.xlsx), Word (.docx), PDF (.pdf) and screenshot (.png, .jpg, .jpeg) files"),
+])
+def test_a_file_that_cannot_be_read_fails_the_run_naming_the_file(session_factory, name, data, text):
+    srv, run_id, status = _scan_run(session_factory, data, name=name)
+    assert status == lifecycle.FAILED and srv.llm.calls == [] and text in _error(session_factory, run_id)
+
+
+def test_a_pdf_with_no_page_is_done_but_gives_no_questions(session_factory):
+    _, run_id, status = _scan_run(session_factory, pdf_bytes([]), name="empty.pdf")
+    assert status == lifecycle.FAILED and "no questions were found" in _error(session_factory, run_id)
+    assert _extraction(session_factory, run_id)["files_done"] == ["empty.pdf"]
+
+
+@pytest.mark.parametrize("pages,groups", [(10, [10]), (11, [10, 11])])
+def test_pages_are_saved_in_groups_of_ten(session_factory, pages, groups):
+    data = pdf_bytes([{"lines": [f"{n}. Is item {n} checked every month?"]} for n in range(1, pages + 1)])
+    _, run_id, status = _scan_run(session_factory, data, vision_model=None)
+    assert status == lifecycle.FINISHED and len(_stored(session_factory, run_id)) == pages
+    done = [m for m, _ in _events(session_factory, run_id, "info") if "pages up to" in m]
+    assert [m.split("pages up to ")[1].split(" of ")[0] for m in done] == [str(g) for g in groups]
+
+
+def test_an_exact_repeat_on_another_page_points_at_the_first_question(session_factory):
+    data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]},
+                      {"lines": ["7. Is there a policy for access to the data centre?"]}])
+    _, run_id, _ = _scan_run(session_factory, data, vision_model=None)
+    with session_factory() as s:
+        first, repeat = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        assert first.duplicate_of_id is None and repeat.duplicate_of_id == first.id
+
+
+def test_a_page_group_loads_only_the_saved_rows_of_its_own_file_and_goes_on_after_the_rows_of_the_run(
+        session_factory, monkeypatch):
+    from plugins.questionnaire_plugin.core.pipeline.extract import ExtractStage
+    from sqlalchemy import event
+
+    data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]}])
+    srv = services(files={"scan.pdf": data})
+    run_id, _ = _run(session_factory, srv, data, name="scan.pdf")
+    with session_factory() as s:
+        s.add(RunQuestion(project_id=P, run_id=run_id, ordinal=1, client_number="gen-1", number_generated=True,
+                          text_original="Who owns the other file?", location={"file": "other.pdf", "sheet": "Page 1", "row": 1}))
+        s.commit()
+    loaded, persist = [], ExtractStage._persist
+
+    def count_loads(target, context):
+        loaded.append(target.location.get("file"))
+
+    def persist_counting_loads(*args, **kwargs):
+        event.listen(RunQuestion, "load", count_loads)
+        try:
+            return persist(*args, **kwargs)
+        finally:
+            event.remove(RunQuestion, "load", count_loads)
+
+    monkeypatch.setattr(ExtractStage, "_persist", persist_counting_loads)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert "other.pdf" not in loaded
+    with session_factory() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        assert [(q.ordinal, q.client_number) for q in rows] == [(1, "gen-1"), (2, "1.")]
+
+
+def test_a_pause_in_the_second_page_group_resumes_at_the_first_unsaved_page(session_factory):
+    texts = [f"Is control {n} in place?" for n in range(1, 13)]
+    texts[11] = texts[0]                                                  # page 12 repeats page 1, in the other group
+    pages = [{"jpeg": jpeg_bytes((("Access control",) if n == 0 else ()) + (text,))} for n, text in enumerate(texts)]
+    paused = []
+
+    def pause_once(lines):
+        if texts[10] in lines and not paused:
+            paused.append(True)
+            return CredentialExpired("expired", status=401)
+
+    srv, run_id, status = _scan_run(session_factory, pdf_bytes(pages), vision_error=pause_once)
+    assert status == lifecycle.PAUSED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.pause_reason == "credential_expired" and run.progress["extraction"]["pages_done"] == {"scan.pdf": 10}
+        assert not run.progress["extraction"].get("files_done")
+    assert len(_stored(session_factory, run_id)) == 10
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.status, run.stage, run.pause_reason = lifecycle.EXTRACTING, "extracting", None
+        s.commit()
+    before = len(_vision_calls(srv))
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert len(_vision_calls(srv)) - before == 2                          # pages 11 and 12 only
+    rows = _stored(session_factory, run_id)
+    assert [number for number, _, _, _ in rows] == [f"gen-{n}" for n in range(1, 13)]
+    assert {group for _, _, group, _ in rows} == {"Access control"} and [page for *_, page in rows] == list(range(1, 13))
+    with session_factory() as s:
+        stored = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        assert [q.ordinal for q in stored] == list(range(1, 13))
+        assert [q.duplicate_of_id for q in stored[:11]] == [None] * 11 and stored[11].duplicate_of_id == stored[0].id
+    extraction = _extraction(session_factory, run_id)
+    assert extraction["vision_pages"] == 12 and extraction["duplicates"] == 1 and extraction["files_done"] == ["scan.pdf"]
+
+
+# ------------------------------------------------------------ one run with a PDF and a screenshot
+
+
+PDF_NAME = "autotest_policy.pdf"
+
+
+def _stored_with_file(session_factory, run_id):
+    with session_factory() as s:
+        rows = s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal).all()
+        return [(q.location.get("file"), q.client_number, q.text_original) for q in rows]
+
+
+@pytest.mark.parametrize("shot_name,make", [("autotest_shot.png", png_bytes), ("autotest_shot.jpg", jpeg_bytes)],
+                         ids=["png", "jpg"])
+def test_a_text_pdf_and_a_screenshot_in_one_run_keep_their_question_numbers(session_factory, shot_name, make):
+    pdf = pdf_bytes([{"lines": ["Access control", "1. Is MFA on for every admin account?",
+                                "2. Who approves access rights?"]}])
+    shot = make(("3.1 Are the access logs kept for a year?", "3.2 Who reviews the logs every week?"))
+    files = {PDF_NAME: pdf, shot_name: shot}
+    srv = services(files=files)
+    srv.overrides.update({"run.retries": 0, "model.vision": "vision-model"})
+    run_id, _ = _run(session_factory, srv, None, files=files)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert _stored_with_file(session_factory, run_id) == [
+        (PDF_NAME, "1.", "Is MFA on for every admin account?"),
+        (PDF_NAME, "2.", "Who approves access rights?"),
+        (shot_name, "3.1", "Are the access logs kept for a year?"),
+        (shot_name, "3.2", "Who reviews the logs every week?")]
+    # the text PDF needs no model for reading; the screenshot is read through the vision model exactly once
+    assert len(_vision_calls(srv)) == 1
+    progress = _extraction(session_factory, run_id)
+    assert sorted(progress["files_done"]) == sorted([PDF_NAME, shot_name])
+    assert progress["vision_pages"] == 1
+
+
+def test_a_screenshot_next_to_a_text_pdf_is_not_lost_when_the_pdf_has_no_text_layer(session_factory):
+    scanned = pdf_bytes([{"jpeg": jpeg_bytes(("1. Is there a policy?", "2. Who approves it?"))}])
+    shot = png_bytes(("3. Is it reviewed every year?",))
+    files = {PDF_NAME: scanned, "autotest_shot.png": shot}
+    srv = services(files=files)
+    srv.overrides.update({"run.retries": 0, "model.vision": "vision-model"})
+    run_id, _ = _run(session_factory, srv, None, files=files)
+    assert _drive(session_factory, run_id, srv, stage_set_by_name("m1")[:2]) == lifecycle.FINISHED
+    assert _stored_with_file(session_factory, run_id) == [
+        (PDF_NAME, "1.", "Is there a policy?"), (PDF_NAME, "2.", "Who approves it?"),
+        ("autotest_shot.png", "3.", "Is it reviewed every year?")]
+    assert len(_vision_calls(srv)) == 2
+
+
+# ----------------------------------------------------------- a hit of a removed item is never cited
+
+class _Index:
+    """A platform whose index still answers with the chunks of every item it ever held."""
+
+    def __init__(self, hits):
+        self.hits = hits
+
+    def search_index(self, project_id, **kwargs):
+        return list(self.hits)
+
+
+def _item(source_id, key, name, removed=False):
+    return CatalogItem(project_id=P, source_id=source_id, item_key=key, kind="file", name=name,
+                       removed_at=utcnow() if removed else None)
+
+
+def _hit(**meta):
+    return SearchHit(page_content="text", metadata=meta, score=0.9)
+
+
+def _search(session_factory, hits, items, source_ids=(1,)):
+    with session_factory() as s:
+        for source_id in source_ids:
+            s.add(Source(id=source_id, project_id=P, name=f"S{source_id}", type="uploaded_files", scope={}))
+        s.flush()
+        s.add_all(items)
+        s.commit()
+        gone = AnsweringStage._gone_values(s, P, list(source_ids))
+    toolkits = [(f"S{source_id}", {}, "idx", str(source_id)) for source_id in source_ids]
+    return AnsweringStage._searcher(_Index(hits), P, toolkits, {}, gone)("query")
+
+
+@pytest.mark.parametrize("meta", [{"name": "Old.docx"}, {"id": "11"}, {"issue_key": "OPS-1"}],
+                         ids=["name", "id", "issue_key"])
+def test_a_hit_that_names_a_removed_item_is_dropped(session_factory, meta):
+    items = [_item(1, "/a/Old.docx", "Old.docx", removed=True), _item(1, "11", "Page 11", removed=True),
+             _item(1, "OPS-1", "OPS-1 Title", removed=True), _item(1, "/a/New.docx", "New.docx")]
+    hits = _search(session_factory, [_hit(**meta), _hit(name="New.docx")], items)
+    assert [hit.metadata for hit, _, _ in hits] == [{"name": "New.docx"}]
+
+
+def test_a_hit_is_kept_when_a_live_item_has_the_same_name(session_factory):
+    items = [_item(1, "/old/Policy.docx", "Policy.docx", removed=True), _item(1, "/new/Policy.docx", "Policy.docx")]
+    assert len(_search(session_factory, [_hit(name="Policy.docx")], items)) == 1
+
+
+def test_a_removed_item_of_one_source_does_not_hide_the_hit_of_another(session_factory):
+    items = [_item(1, "/a/Old.docx", "Old.docx", removed=True)]
+    hits = _search(session_factory, [_hit(name="Old.docx")], items, source_ids=(1, 2))
+    assert [source_id for _, _, source_id in hits] == ["2"]
+
+
+@pytest.mark.parametrize("meta", [{}, {"name": None}, {"name": ["Old.docx"]}], ids=["empty", "none", "list"])
+def test_a_hit_without_a_usable_name_is_kept(session_factory, meta):
+    assert len(_search(session_factory, [_hit(**meta)], [_item(1, "/a/Old.docx", "Old.docx", removed=True)])) == 1
+
+
+def test_no_removed_item_leaves_the_hits_alone(session_factory):
+    assert len(_search(session_factory, [_hit(name="A.docx")], [_item(1, "/a/A.docx", "A.docx")])) == 1
+
+
+def _catalog_reads_of_an_answering_stage(session_factory, question_count):
+    """Run the answering stage over ``question_count`` questions and a source with one removed item and one live
+    item; return how many SELECT statements read ``catalog_item`` and the number of search calls the stage made."""
+    srv = services()
+    srv.platform.create_toolkit(P, toolkit_type="jira", name="questionnaire-src-1", settings={})
+    srv.platform.search_results = [_hit(name="Old.docx"), _hit(name="New.docx")]
+    with session_factory() as s:
+        source = Source(project_id=P, name="Docs", type="uploaded_files", scope={}, status="ok", toolkit_id=1)
+        s.add(source)
+        s.flush()
+        source.index_name = f"qsrc{source.id}"
+        s.add_all([_item(source.id, "/a/Old.docx", "Old.docx", removed=True), _item(source.id, "/a/New.docx", "New.docx")])
+        run = Run(project_id=P, name="docs", status=lifecycle.QUEUED, source_ids=[source.id], worker_credential=b"fake",
+                  language="en", sources_snapshot={str(source.id): {"name": "Docs", "toolkit_id": 1,
+                                                                    "index_name": source.index_name}})
+        s.add(run)
+        s.flush()
+        s.add_all([RunQuestion(project_id=P, run_id=run.id, ordinal=n, client_number=str(n), text_original=f"question {n}?",
+                               location={}) for n in range(1, question_count + 1)])
+        s.commit()
+        run_id = run.id
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
+    reads = []
+
+    def count_catalog_reads(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().lower().startswith("select") and "catalog_item" in statement.lower():
+            reads.append(statement)
+
+    engine = session_factory().get_bind()
+    event.listen(engine, "before_cursor_execute", count_catalog_reads)
+    try:
+        AnsweringStage().execute(ctx)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_catalog_reads)
+    with session_factory() as s:
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == question_count
+    return len(reads), len([c for c in srv.platform.calls if c[0] == "search_index"])
+
+
+def test_the_catalog_is_read_the_same_number_of_times_for_one_question_and_for_many(session_factory):
+    one_reads, one_searches = _catalog_reads_of_an_answering_stage(session_factory, 1)
+    many_reads, many_searches = _catalog_reads_of_an_answering_stage(session_factory, 7)
+    assert one_reads >= 1
+    assert many_searches > one_searches      # the per-question search ran more often, so a read inside it would show
+    assert many_reads == one_reads

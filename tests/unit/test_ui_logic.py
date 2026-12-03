@@ -43,6 +43,17 @@ def test_only_a_gateway_timeout_counts_as_a_sync_still_running(answers):
     assert answers["stillRunningNone"] == [False, False, False]
 
 
+def test_the_items_note_names_the_range_an_empty_source_and_a_missing_list(answers):
+    assert answers["itemsNote"] == [
+        "Items 51-100 of 120",
+        "Items 1-3 of 3",
+        "The source had no items.",
+        "No items on this page, 5 in all.",
+        "No item list was kept for this sync.",
+        "No item list was kept for this sync.",
+    ]
+
+
 def test_config_exclusion_text_round_trips_through_the_editor(answers):
     # lines are trimmed, blank lines and CRLF are dropped, non-ASCII text is kept
     texts = [item["text"] for item in answers["configs"]["exclusions"]["split"]]

@@ -1,6 +1,7 @@
 {
   "run.questions_per_call": 3,
   "run.parallel_calls": 4,
+  "sync.parallel_sources": 3,
   "run.retries": 3,
   "run.max_references": 3,
   "run.show_suggestions": true,
@@ -35,6 +36,7 @@
   "model.judge": "",
   "extraction.window_rows": 60,
   "extraction.overlap_rows": 10,
+  "extraction.max_vision_pages": 50,
   "search.rephrase_retries": 2,
   "context.max_chars_per_question": 30000,
   "upload.max_file_mb": 50,

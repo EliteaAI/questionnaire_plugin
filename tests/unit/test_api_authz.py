@@ -171,6 +171,7 @@ M1_OBJECT_READS = [
     ("GET", "/backend/sources/{sid}/syncs", None),
     ("GET", "/backend/sources/{sid}/catalog", None),
     ("GET", "/backend/runs/{rid}/answers", None),
+    ("GET", "/backend/runs/{rid}/sources/{sid}/items", None),
     ("GET", "/backend/runs/{rid}/exports", None),
     ("GET", "/backend/runs/{rid}/exports/{eid}/download", None),
 ]

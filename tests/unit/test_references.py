@@ -193,7 +193,12 @@ def _jira_source(session, name, items, project_id=1):
 
 
 def _answer_reference_name(session_factory, run_sources, hit_from=None):
-    """Run the answering stage over a search hit of the issue K-1 and return the name the answer refers to.
+    """Run the answering stage over a search hit of the issue K-1 and return the name the answer refers to."""
+    return _answer_references(session_factory, run_sources, hit_from)[0]["name"]
+
+
+def _answer_references(session_factory, run_sources, hit_from=None):
+    """Run the answering stage over a search hit of the issue K-1 and return the references of the answer.
 
     Every index returns the hit, or only the index of the run source at position ``hit_from``."""
     srv = services()
@@ -221,7 +226,7 @@ def _answer_reference_name(session_factory, run_sources, hit_from=None):
                      services=srv)
     AnsweringStage().execute(ctx)
     with session_factory() as s:
-        return s.query(RunAnswer).filter_by(run_id=run_id).one().references[0]["name"]
+        return s.query(RunAnswer).filter_by(run_id=run_id).one().references
 
 
 def test_an_answer_reference_takes_the_issue_title_from_the_synced_list_of_the_run(session_factory):
@@ -232,11 +237,11 @@ def test_an_answer_reference_takes_the_issue_title_from_the_synced_list_of_the_r
     assert _answer_reference_name(session_factory, sources) == "K-1: Access review"
 
 
-def test_an_issue_removed_from_the_list_keeps_its_key(session_factory):
+def test_an_issue_removed_from_the_list_is_not_cited(session_factory):
     def sources(s):
         return [_jira_source(s, "Tracker", [("K-1", "K-1: removed", utcnow())])]
 
-    assert _answer_reference_name(session_factory, sources) == "K-1"
+    assert _answer_references(session_factory, sources) == []
 
 
 def test_a_list_entry_of_another_project_names_no_reference(session_factory):

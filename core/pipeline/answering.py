@@ -79,6 +79,7 @@ class AnsweringStage:
                                      CatalogItem.kind == ITEM_KINDS[SOURCE_TYPE_JIRA],
                                      CatalogItem.removed_at.is_(None)):
                 issue_names.setdefault(str(item.source_id), {})[item.item_key] = item.name
+            gone = self._gone_values(session, ctx.project_id, [int(source_id) for source_id in sources])
             language = run.language or "en"
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
@@ -96,7 +97,7 @@ class AnsweringStage:
                 raise AnsweringMisconfigured("no answering model is configured and the project has no default model")
             toolkits = self._toolkit_configs(clients.platform, ctx.project_id, sources)
             engine = R0Engine(
-                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings),
+                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings, gone),
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
                 issue_names=issue_names,
@@ -187,16 +188,46 @@ class AnsweringStage:
         return out
 
     @staticmethod
-    def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict):
+    def _gone_values(session, project_id: int, source_ids: list[int]) -> dict[str, frozenset[str]]:
+        """Per source id: the keys and names of items that left the source and are not listed again under the same
+        key or name. The index can still hold their chunks (an add-only sync keeps it), so a hit that names one of
+        them is dropped instead of cited.
+
+        lean: reads the key and name columns of the source's whole catalog once per run; filter by the removed
+        values in SQL when a catalog passes about 100000 items.
+        """
+        columns = (CatalogItem.source_id, CatalogItem.item_key, CatalogItem.name)
+        removed: dict[str, set[str]] = {}
+        for source_id, key, name in scoped_query(session, CatalogItem, project_id, CatalogItem.source_id.in_(source_ids),
+                                                 CatalogItem.removed_at.is_not(None)).with_entities(*columns):
+            removed.setdefault(str(source_id), set()).update((key, name))
+        if not removed:
+            return {}
+        for source_id, key, name in scoped_query(session, CatalogItem, project_id,
+                                                 CatalogItem.source_id.in_([int(s) for s in removed]),
+                                                 CatalogItem.removed_at.is_(None)).with_entities(*columns):
+            removed[str(source_id)].difference_update((key, name))
+        return {source_id: frozenset(values) for source_id, values in removed.items() if values}
+
+    @staticmethod
+    def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict,
+                  gone: dict[str, frozenset[str]] | None = None):
         top = max(1, int(settings.get("search.results_per_query", 3)))
         cut_off = float(settings.get("search.cut_off", 0.1))
+
+        def names_a_removed_item(hit: SearchHit, source_id: str) -> bool:
+            removed = (gone or {}).get(source_id)
+            meta = hit.metadata or {}
+            return bool(removed) and any(isinstance(meta.get(field), (str, int)) and str(meta[field]) in removed
+                                         for field in ("issue_key", "id", "name"))
 
         def search(query: str) -> list[tuple[SearchHit, str | None, str]]:
             hits: list[tuple[SearchHit, str | None, str]] = []
             for name, config, index, source_id in toolkits:
                 for hit in platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
                                                  search_top=top, cut_off=cut_off):
-                    hits.append((hit, name, source_id))
+                    if not names_a_removed_item(hit, source_id):
+                        hits.append((hit, name, source_id))
             return hits
         return search
 
