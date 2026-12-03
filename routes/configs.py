@@ -7,7 +7,8 @@ GET  /backend/configs/<id>                         one config with its latest ve
 PUT  /backend/configs/<id>                         the whole field set and base_version: a new version; only name and/or
                                                    description: a rename, no version
 GET  /backend/configs/<id>/versions                list the versions, newest first
-GET  /backend/configs/<id>/versions/<n>            one version
+GET  /backend/configs/<id>/versions/<n>            one version, with ``missing_exclusions`` (the positions of catalog
+                                                   picks that have no live catalog row now)
 GET  /backend/configs/<id>/compare?from=<n>&to=<n> the fields that differ between two versions; a context saved at
                                                    another version is "updated", not added and removed
 POST /backend/configs/<id>/copy                    copy as a new config
@@ -31,7 +32,7 @@ from ..core.configs.service import (
     list_versions,
     save_config,
     validate_config_body,
-    version_contexts,
+    version_detail,
     version_to_dict,
 )
 from ..core.contexts.service import (
@@ -152,7 +153,7 @@ class Route:
             version = get_version(session, actor.project_id, config, number) if config is not None else None
             if version is None:
                 return _error(404, "not found")
-            return {**version_to_dict(version), "contexts": version_contexts(session, actor.project_id, version)}
+            return version_detail(session, actor.project_id, version)
 
     @web.route("/backend/configs/<int:config_id>/compare", methods=["GET"])
     def api_config_compare(self, config_id):
