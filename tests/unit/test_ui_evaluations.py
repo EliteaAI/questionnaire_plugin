@@ -8,7 +8,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from plugins.questionnaire_plugin.core.evaluation.gold import DEFAULT_MAPPING
 
 DRIVER = Path(__file__).with_name("ui_logic_driver.mjs")
