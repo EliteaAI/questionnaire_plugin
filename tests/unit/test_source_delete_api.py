@@ -170,6 +170,24 @@ def test_deleting_the_first_source_of_three_saves_a_version_that_a_later_save_ac
     assert created.status_code == 201 and created.get_json()["source_ids"] == [third, second]
 
 
+def test_a_stored_version_that_a_save_would_refuse_does_not_block_the_confirm(env):
+    c, _, sf = env
+    second, third, gone = add_source(sf), add_source(sf), add_source(sf, deleted=True)
+    config_id = make(c)["id"]
+    stored = [third, 1, second, gone]                    # not in id order, and one id is soft-deleted already
+    with sf() as s:
+        config = s.get(Config, config_id)
+        first = versions_of(sf, config_id)[0]
+        s.add(ConfigVersion(project_id=P1, config_id=config_id, version=2, sources=stored, created_at=utcnow(),
+                            **{f: first[f] for f in configs_service.COPIED_FIELDS if f != "sources"}))
+        config.current_version = 2
+        s.commit()
+    done = confirm_with(c, 1, [config_id])
+    assert done.status_code == 200, done.get_json()
+    assert versions_of(sf, config_id)[2]["sources"] == [third, second, gone]
+    assert is_deleted(sf, 1)
+
+
 def test_a_confirm_that_misses_a_new_config_is_refused_with_the_new_list(env):
     c, _, sf = env
     seen = make(c, name="Seen")["id"]
