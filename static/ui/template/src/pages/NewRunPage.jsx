@@ -13,7 +13,7 @@ import { formatDate, formatSize } from '../lib/format.js'
 
 // Same limit as the backend: a context text is at most 20,000 characters.
 const EXTRA_MAX = 20000
-const ACCEPTED_TYPES = ['.xlsx', '.docx']
+const ACCEPTED_TYPES = ['.xlsx', '.docx', '.pdf', '.png', '.jpg', '.jpeg']
 
 const syncable = source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
 
@@ -49,7 +49,7 @@ export default function NewRunPage({ me }) {
   const toggleSource = id => setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
 
   function addFiles(accepted, rejected) {
-    setError(rejected.length ? `Only .xlsx and .docx files are supported for now: ${rejected.map(f => f.name).join(', ')}.` : null)
+    setError(rejected.length ? `Only ${ACCEPTED_TYPES.join(', ')} files are supported: ${rejected.map(f => f.name).join(', ')}.` : null)
     setFiles(prev => [...prev, ...accepted.filter(file => !prev.some(f => f.name === file.name))])
   }
 
@@ -142,12 +142,11 @@ export default function NewRunPage({ me }) {
           />
 
           <Box>
-            <DropZone large title="Drop the questionnaire here or click to browse" accept=".xlsx,.docx" disabled={locked} onFiles={addFiles} />
+            <DropZone large title="Drop the questionnaire here or click to browse" accept={ACCEPTED_TYPES.join(',')} disabled={locked} onFiles={addFiles} />
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mt: 1.5 }} aria-label="Accepted file types">
               {ACCEPTED_TYPES.map(type => (
                 <Chip key={type} label={type} variant="outlined" sx={{ height: 26, borderRadius: 999, borderColor: 'divider', color: 'text.secondary', fontSize: 12, fontWeight: 500 }} />
               ))}
-              <Typography variant="caption" color="text.secondary">PDF and screenshots arrive in a later milestone.</Typography>
             </Box>
             {files.length > 0 && (
               <Box component="ul" sx={{ listStyle: 'none', m: 0, mt: 2, p: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
