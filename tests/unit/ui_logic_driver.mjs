@@ -1,7 +1,7 @@
 // Runs the pure helpers of the UI and prints one JSON object. The pytest file test_ui_logic.py reads it.
 import { tokensForCredential } from '../../static/ui/template/src/lib/oauthTokens.js'
 import { canMerge, isReadOnly, lockText, summaryText } from '../../static/ui/template/src/lib/review.js'
-import { clampPage, isSyncStillRunning, itemsNote } from '../../static/ui/template/src/lib/syncState.js'
+import { clampPage, failedSources, isSyncStillRunning, itemsNote } from '../../static/ui/template/src/lib/syncState.js'
 import * as configs from '../../static/ui/template/src/lib/configs.js'
 
 const NOW = 1_000_000
@@ -232,5 +232,14 @@ console.log(JSON.stringify({
     itemsNote({ listed: true, total: 5, offset: 10, items: [] }),
     itemsNote({ listed: false, total: 0, offset: 0, items: [] }),
     itemsNote(null),
+  ],
+  failedSources: [
+    failedSources({ sources: { 1: { name: 'A', decision: 'sync_failed', error: 'e1', reusable: true, index_name: 'i' }, 2: { name: 'B', decision: 'clean_reindex', index_name: 'j' } } }),
+    failedSources({ sources: { 1: { name: 'A', decision: 'sync_failed', error: 'e1', reusable: false, index_name: 'stale' } } }),
+    failedSources({ sources: { 1: { name: 'A', decision: 'sync_failed', reusable: false }, 2: { name: 'B', decision: 'clean_reindex', index_name: 'j' } } }),
+    failedSources({ sources: { 1: { decision: 'sync_failed', reusable: true } } }),
+    failedSources({ sources: {} }),
+    failedSources(null),
+    failedSources({ sources: { 4: { name: 'Same', decision: 'sync_failed', reusable: true, index_name: 'i' }, 7: { name: 'Same', decision: 'sync_failed', reusable: false } } }),
   ],
 }))

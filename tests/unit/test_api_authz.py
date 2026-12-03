@@ -182,6 +182,7 @@ M1_OBJECT_WRITES = [
     ("POST", "/backend/runs/{rid}/files", {"files": [{"name": "a.xlsx"}]}),
     ("POST", "/backend/runs/{rid}/start", None),
     ("POST", "/backend/runs/{rid}/resume", None),
+    ("POST", "/backend/runs/{rid}/continue", None),
     ("POST", "/backend/runs/{rid}/pause", None),
     ("POST", "/backend/runs/{rid}/cancel", None),
     ("POST", "/backend/runs/{rid}/exports", None),

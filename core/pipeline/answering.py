@@ -100,7 +100,7 @@ class AnsweringStage:
                 raise AnsweringMisconfigured("no answering model is configured and the project has no default model")
             toolkits = self._toolkit_configs(clients.platform, ctx.project_id, sources)
             engine = R0Engine(
-                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings, gone),
+                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings, gone, ctx.event),
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
                 issue_names=issue_names,
@@ -214,9 +214,20 @@ class AnsweringStage:
 
     @staticmethod
     def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict,
-                  gone: dict[str, frozenset[str]] | None = None):
+                  gone: dict[str, frozenset[str]] | None = None, event=None):
         top = max(1, int(settings.get("search.results_per_query", 3)))
         cut_off = float(settings.get("search.cut_off", 0.1))
+        # A source whose own sign-in ended is left out for the rest of the run, so the other sources still answer.
+        # The batches search from several threads, so the set has a lock and each source is reported once.
+        left_out: set[str] = set()
+        left_out_lock = threading.Lock()
+
+        def leave_out(name: str, source_id: str) -> None:
+            with left_out_lock:
+                first = source_id not in left_out
+                left_out.add(source_id)
+            if first and event is not None:
+                event(f"{name}: needs a new sign-in, left out of the search", level="warning")
 
         def names_a_removed_item(hit: SearchHit, source_id: str) -> bool:
             removed = (gone or {}).get(source_id)
@@ -226,11 +237,29 @@ class AnsweringStage:
 
         def search(query: str) -> list[tuple[SearchHit, str | None, str]]:
             hits: list[tuple[SearchHit, str | None, str]] = []
+            searched = 0
             for name, config, index, source_id in toolkits:
-                for hit in platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
-                                                 search_top=top, cut_off=cut_off):
+                if source_id in left_out:
+                    continue
+                try:
+                    found = platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
+                                                  search_top=top, cut_off=cut_off)
+                except PlatformError as exc:
+                    # Only a source that asks for its own sign-in is left out. An error of the run user's sign-in
+                    # (CredentialExpired) has another kind and still reaches the pause.
+                    if exc.kind != "requires_authorization":
+                        raise
+                    leave_out(name, source_id)
+                    continue
+                searched += 1
+                for hit in found:
                     if not names_a_removed_item(hit, source_id):
                         hits.append((hit, name, source_id))
+            if toolkits and not searched:
+                # With no source left to search, empty hits would read as "not found" for every question and the run
+                # would finish with useless answers. The error gives the batch an error answer that Resume retries.
+                raise PlatformError("every source of the run needs a new sign-in", kind="requires_authorization",
+                                    retryable=False)
             return hits
         return search
 

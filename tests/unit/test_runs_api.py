@@ -647,6 +647,107 @@ def test_resume_honours_a_pending_cancel(env):
         assert run.status == lifecycle.CANCELLED and run.cancel_requested is True and run.worker_credential is None
 
 
+def _waiting_run(c, sf, **entries):
+    """A run that the sync stage handed to the user: one snapshot entry per keyword, ``decision`` and fields as given."""
+    rid = c.post("/backend/runs", json={"name": "r", "source_ids": [1]}, headers=hdr(EDITOR)).get_json()["id"]
+    snapshot = {key: {"name": f"S{key}", "index_name": "idx", "error_code": "sync_failed",
+                      "error": "The sync of this source failed. The Sources page shows the details.", **fields}
+                for key, fields in entries.items()}
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.status = lifecycle.WAITING_USER; run.stage = "syncing"; run.sources_snapshot = snapshot
+        s.commit()
+    return rid
+
+
+def test_continue_keeps_the_last_index_of_a_failed_source_and_leaves_out_one_with_none(env):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "sync_failed", "reusable": True},
+                                 "2": {"decision": "sync_failed", "reusable": False, "index_name": "stale"},
+                                 "3": {"decision": "clean_reindex"}})
+    with_session(c)
+    body = c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR))
+    assert body.status_code == 202 and body.get_json()["status"] == "extracting"
+    with sf() as s:
+        run = s.get(Run, rid)
+        snapshot = run.sources_snapshot
+        assert (snapshot["1"]["decision"], snapshot["1"]["index_name"]) == ("last_index", "idx")
+        assert (snapshot["2"]["decision"], snapshot["2"]["index_name"]) == ("left_out", None)
+        assert snapshot["3"]["decision"] == "clean_reindex"
+        assert run.stale_sources is True and run.stage == "extracting" and run.queued_at is not None
+        assert run.worker_credential is not None
+    warnings = body.get_json()["sources_summary"]["warnings"]
+    assert warnings == ["S1: sync failed, last index used", "S2: sync failed, left out"]
+
+
+@pytest.mark.parametrize("status", [lifecycle.DRAFT, lifecycle.PAUSED, lifecycle.ANSWERING, lifecycle.CANCELLED])
+def test_continue_refuses_a_run_that_does_not_wait_for_the_user(env, status):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "sync_failed", "reusable": True}})
+    with sf() as s:
+        s.get(Run, rid).status = status
+        s.commit()
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 409
+    with sf() as s:
+        assert s.get(Run, rid).status == status
+
+
+def test_continue_refuses_when_no_source_has_an_index_and_changes_nothing(env):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "sync_failed", "reusable": False}})
+    with_session(c)
+    refused = c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and "index" in refused.get_json()["error"]
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.status == lifecycle.WAITING_USER and run.sources_snapshot["1"]["decision"] == "sync_failed"
+        assert run.stale_sources is False
+
+
+def test_continue_refuses_after_a_cancel_was_requested(env):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "clean_reindex"}})
+    with sf() as s:
+        s.get(Run, rid).cancel_requested = True
+        s.commit()
+    with_session(c)
+    refused = c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and "cancel" in refused.get_json()["error"]
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.WAITING_USER
+
+
+def test_continue_needs_a_platform_session_and_the_run_stays_waiting(env):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "clean_reindex"}})
+    without_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 401
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.WAITING_USER
+
+
+def test_a_second_continue_is_refused(env):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "clean_reindex"}})
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 202
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 409
+
+
+def test_a_waiting_run_is_cancelled_at_once(env):
+    c, _fake, sf = env
+    rid = _waiting_run(c, sf, **{"1": {"decision": "sync_failed", "reusable": False}})
+    with sf() as s:
+        s.get(Run, rid).worker_credential = b"credential"
+        s.commit()
+    assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["status"] == "cancelled"
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.worker_credential is None and run.finished_at is not None
+        assert run.sources_snapshot["1"]["decision"] == "sync_failed"
+
+
 # What a user receives for a Word questionnaire: the run goes through sync and extraction on the fake platform and the
 # scripted model, then every check reads the routes of the app, never the database rows.
 APPROVED_WORD_QUESTIONS = [
@@ -1190,6 +1291,18 @@ def test_summary_shows_a_visible_line_when_the_change_check_failed_or_the_source
                                      source_ids=(1, 2))
     kept = c.get(f"/backend/runs/{mixed}", headers=hdr(VIEWER)).get_json()["sources_summary"]
     assert kept["warnings"] == ["Jira OPS: change check failed, last index used"]
+
+
+@pytest.mark.parametrize("entry, line", [
+    ({"decision": "sync_failed", "error": "The source was deleted or turned off."}, "Wiki: The source was deleted or turned off."),
+    ({"decision": "sync_failed"}, "Wiki: the sync failed"),
+    ({"decision": "last_index"}, "Wiki: sync failed, last index used"),
+    ({"decision": "left_out"}, "Wiki: sync failed, left out")])
+def test_summary_shows_a_failed_source_as_a_warning(env, entry, line):
+    c, _fake, sf = env
+    rid, _sync = _run_with_sources(sf, {"1": {"name": "Wiki", **entry}})
+    summary = c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["sources_summary"]
+    assert summary["lines"] == [line] and summary["warnings"] == [line] and summary["up_to_date"] is False
 
 
 def test_summary_of_a_run_with_no_synced_source_has_no_lines(env):

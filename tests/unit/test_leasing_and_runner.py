@@ -8,7 +8,7 @@ from sqlalchemy import event
 from plugins.questionnaire_plugin.core.db.base import as_utc, utcnow
 from plugins.questionnaire_plugin.core.db.models import Run, RunEvent
 from plugins.questionnaire_plugin.core.pipeline.stages import (
-    LeaseHandle, NoopStage, RunContext, StageRunner, noop_stage_set, stage_set_by_name,
+    LeaseHandle, NoopStage, RunContext, RunWaitsForUser, StageRunner, noop_stage_set, stage_set_by_name,
 )
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.runs.leasing import (
@@ -322,3 +322,47 @@ def test_platform_refusal_in_any_stage_pauses_and_resumes(session_factory, error
         messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
     assert messages.count("stage syncing started") == 1                   # finished work is not redone
     assert messages.count("stage extracting started") == 2 and messages[-1] == "run finished"
+
+
+class _WaitingStage(NoopStage):
+    """Ends its work with a choice for the user; ``cancel_first`` asks a cancel before it says so."""
+
+    def __init__(self, name, status, cancel_first=False):
+        super().__init__(name, status)
+        self.cancel_first = cancel_first
+
+    def execute(self, ctx):
+        if self.cancel_first:
+            with ctx.session_factory() as s:
+                s.get(Run, ctx.run_id).cancel_requested = True
+                s.commit()
+        raise RunWaitsForUser(1, 3)
+
+
+def _run_waiting_stage(session_factory, cancel_first):
+    run_id = _add_run(session_factory, worker_credential=b"x")
+    stages = [_WaitingStage("syncing", lifecycle.SYNCING, cancel_first), NoopStage("extracting", lifecycle.EXTRACTING)]
+    with session_factory() as s:
+        claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
+    ctx = RunContext(run_id=run_id, project_id=1, session_factory=session_factory, lease=LeaseHandle("w1"))
+    return run_id, StageRunner(stages, session_factory).run(ctx)
+
+
+def test_a_stage_that_waits_for_the_user_keeps_its_stage_and_lets_go_of_the_run(session_factory):
+    run_id, final = _run_waiting_stage(session_factory, cancel_first=False)
+    assert final == lifecycle.WAITING_USER
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert (run.status, run.stage, run.error) == (lifecycle.WAITING_USER, "syncing", "1 of 3 sources failed to sync.")
+        assert run.worker_credential is None and run.lease_owner is None and run.pause_reason is None
+        events = s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id).all()
+    assert [e.message for e in events] == ["stage syncing started", "1 of 3 sources failed to sync."]
+    assert events[-1].level == "warning"           # the extracting stage did not start
+
+
+def test_a_cancel_asked_before_the_wait_ends_the_run_as_cancelled(session_factory):
+    run_id, final = _run_waiting_stage(session_factory, cancel_first=True)
+    assert final == lifecycle.CANCELLED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.CANCELLED and run.worker_credential is None and run.lease_owner is None
