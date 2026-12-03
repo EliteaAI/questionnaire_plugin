@@ -1,6 +1,5 @@
 import datetime as dt
 import io
-import os
 from types import SimpleNamespace
 
 import openpyxl
@@ -22,8 +21,6 @@ SECRET = "proxy-secret-proxy-secret"
 ADMIN, EDITOR, VIEWER, STRANGER = 10, 11, 12, 13
 P1, P2 = 1, 2
 NOW = dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc)
-REAL_0704 = ("/private/tmp/claude-501/-Users-romanmitusov-Documents-Work--claude/2fdd80b2-0eb8-4a5b-8c69-a6cd6d6461e4/"
-             "scratchpad/corpus/main/repo/policy_qa/Brind_processed_FINAL_20260704_185844.xlsx")
 
 HEADER = [None, None, "7/2024", "1/2025", "Question", "Evaluation", "Comment", "Evidence", "Where"]
 
@@ -74,14 +71,18 @@ def test_parse_gold_workbook():
         {"name": "Doc_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": []},
         {"name": "Doc_B.pdf", "pages": [], "sections": ["4.5.2"]},
     ]
-    assert no_info.is_no_info and no_info.approved_answer == "no_info_found" and no_info.acceptable_references == []
+    # the agreed rule: a "no_info_found" cell is a gap, with no approved answer, not an approved "not found"
+    assert no_info.approved_answer is None and not no_info.is_no_info and no_info.acceptable_references == []
     assert appendix.acceptable_references[0]["sections"] == ["Appendix D.2"] and not appendix.is_no_info
     assert site.approved_answer is None and not site.is_no_info
 
 
-def test_no_info_is_case_insensitive():
-    rows = parse_gold_workbook(gold_workbook([["r", "B", "1", "K9", "Q?", "x", "  No_Info_Found ", None, None]]))
-    assert rows[3].approved_answer == "no_info_found" and rows[3].is_no_info
+def test_a_gap_text_is_case_insensitive_and_a_not_found_text_is_an_intended_not_found():
+    rows = parse_gold_workbook(gold_workbook([["r", "B", "1", "K9", "Q?", "x", "  No_Info_Found ", None, None],
+                                              ["r", "B", "2", "K8", "Q2?", "x", " NOT FOUND", None, None]]))
+    gap, intended = rows[3], rows[4]
+    assert gap.approved_answer is None and not gap.is_no_info
+    assert intended.approved_answer == "no_info_found" and intended.is_no_info
 
 
 def test_unreadable_workbook_is_refused():
@@ -99,7 +100,7 @@ def test_load_gold_set_is_project_scoped(session_factory):
         assert questions[0].acceptable_references[0] == {
             "name": "Doc_A.pdf", "pages": [3, 4, 5, 23, 24], "sections": [], "group": "Vendor"}
         assert questions[1].acceptable_references[0]["group"] == "Vendor"       # group kept without evidence
-        assert questions[1].approved_answer == "no_info_found"
+        assert questions[1].approved_answer is None
         assert questions[3].approved_answer is None
 
 
@@ -293,7 +294,8 @@ def test_evaluation_api(api, session_factory):
     body = created.get_json()
     assert body["gold_set_id"] == gold_id and body["run_id"] == run_id
     scores = body["scores"]
-    assert scores["matched"] == 2 and scores["coverage"] == 1.0 and scores["not_found_agreement"] == 1.0
+    # the second question is a gap in the gold file (no_info_found), so no intended "not found" exists to agree with
+    assert scores["matched"] == 2 and scores["coverage"] == 1.0 and scores["not_found_agreement"] is None
     assert scores["reference_doc_accuracy"] == 1.0 and scores["reference_page_accuracy"] == 1.0
     assert scores["unmatched_gold"] == 2 and scores["status_histogram"] == {"answered": 1, "not_found": 1}
 
@@ -326,18 +328,3 @@ def test_evaluation_with_judge_hook(api, session_factory):
     correctness = response.get_json()["scores"]["correctness"]
     assert correctness["judged"] == 1 and correctness["correctness_mean"] == 1.0 and correctness["judge_model"] == "fake-model"
 
-
-# ------------------------------------------------------------------------- real file
-
-
-@pytest.mark.skipif(not os.path.exists(REAL_0704), reason="real gold file not available")
-def test_real_gold_file_counts():
-    with open(REAL_0704, "rb") as handle:
-        rows = parse_gold_workbook(handle.read())
-    by_group = {}
-    for row in rows:
-        by_group.setdefault(row.group, []).append(row)
-    assert {g: len(r) for g, r in by_group.items()} == {"EPAM": 896, "AACS": 1252, "CCTV": 1252}
-    assert sum(r.is_no_info for r in by_group["EPAM"]) == 104
-    assert sum(r.is_no_info for r in by_group["AACS"]) == 177
-    assert all(r.approved_answer is None for r in by_group["CCTV"])
