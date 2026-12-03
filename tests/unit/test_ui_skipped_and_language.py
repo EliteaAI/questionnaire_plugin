@@ -89,7 +89,7 @@ def test_ended_run_with_no_questions_still_shows_the_sources_card():
     page = ui_source("pages/RunPage.jsx")
     assert "{(live || !hasQuestions) && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} />}" in page
     assert page.count("<SourcesUsed") == 1
-    assert "{hasQuestions && <ResultsSection run={run} />}" in page
+    assert "{hasQuestions && run.status !== 'review_pending' && <ResultsSection run={run} />}" in page
     results = ui_source("components/ResultsSection.jsx")
     assert "{!live && <SourcesUsed runId={run.id} sources={run.sources} summary={run.sources_summary} inline />}" in results
 

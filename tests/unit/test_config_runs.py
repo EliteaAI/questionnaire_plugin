@@ -167,10 +167,12 @@ def test_start_after_review_does_not_pin_again_or_change_the_sources(env):
     with sf() as s:
         run = s.get(Run, rid)
         run.status, run.stage, run.worker_credential = "review_pending", None, None
+        # Confirm needs a question to answer and the revision of the review that the caller read.
+        s.add(RunQuestion(project_id=P1, run_id=rid, ordinal=1, text_original="Q1?", location={}))
         s.commit()
     assert save(c, config["id"], 1, sources=[second], answer_settings={"max_references": 9, "show_suggestions": True}).status_code == 200
-    resumed = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR))
-    assert resumed.status_code == 202
+    resumed = c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0})
+    assert resumed.status_code == 202, resumed.get_json()
     with sf() as s:
         run = s.get(Run, rid)
         assert run.source_ids == [1] and run.config_version_id is not None
