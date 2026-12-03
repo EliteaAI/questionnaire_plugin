@@ -125,12 +125,13 @@ def test_score_references():
     acceptable = [{"name": "Handbook.pdf", "pages": [3, 4]}, {"name": "Other.pdf", "pages": []},
                   {"name": None, "pages": [], "group": "X"}]
     ref = lambda name, page=None: {"name": name, "page_number": page}
-    assert score_references([ref("/docs/handbook.PDF", 3)], acceptable) == {"doc_hit": True, "page_hit": True, "n_refs": 1}
-    assert score_references([ref("Handbook.pdf", 9)], acceptable) == {"doc_hit": True, "page_hit": False, "n_refs": 1}
+    answer_level = lambda refs: {k: v for k, v in score_references(refs, acceptable).items() if k in ("doc_hit", "page_hit", "n_refs")}
+    assert answer_level([ref("/docs/handbook.PDF", 3)]) == {"doc_hit": True, "page_hit": True, "n_refs": 1}
+    assert answer_level([ref("Handbook.pdf", 9)]) == {"doc_hit": True, "page_hit": False, "n_refs": 1}
     assert score_references([ref("Handbook.pdf", "4")], acceptable)["page_hit"] is True
     assert score_references([ref("Other.pdf", 99)], acceptable)["page_hit"] is True      # no pages: doc hit counts
-    assert score_references([ref("Nope.pdf", 3)], acceptable) == {"doc_hit": False, "page_hit": False, "n_refs": 1}
-    assert score_references([], acceptable) == {"doc_hit": False, "page_hit": False, "n_refs": 0}
+    assert answer_level([ref("Nope.pdf", 3)]) == {"doc_hit": False, "page_hit": False, "n_refs": 1}
+    assert answer_level([]) == {"doc_hit": False, "page_hit": False, "n_refs": 0}
     assert score_references([ref("Handbook.pdf", 3)], [{"name": None}])["doc_hit"] is False
 
 
@@ -161,7 +162,7 @@ def test_evaluate_metrics():
         _pair(" 77 ", "answered"),                            # unmatched run
     ]
     scores = evaluate(gold, pairs)
-    assert scores["version"] == 1
+    assert scores["version"] == 2
     assert (scores["matched"], scores["unmatched_gold"], scores["unmatched_run"]) == (5, 1, 1)
     assert scores["coverage"] == pytest.approx(1 / 3, abs=1e-3)      # gold with answers: 1, 2, 5
     assert scores["not_found_agreement"] == 0.5
@@ -192,7 +193,8 @@ def test_judge_scores_and_errors():
     scores = evaluate(gold, pairs, judge=judge, judge_model="judge-x")
     c = scores["correctness"]
     assert c["judged"] == 2 and c["correctness_mean"] == 1.0 and c["correctness_histogram"] == {"0": 0, "1": 0, "2": 2}
-    assert c["details"][0] == {"client_number": "1", "score": 2, "reason": "same"} and c["judge_model"] == "judge-x"
+    assert c["details"][0] == {"group": "Vendor", "client_number": "1", "score": 2, "reason": "same"}
+    assert c["judge_model"] == "judge-x"
     system, user = judge.calls[0]
     assert system["role"] == "system" and "Score correctness" in system["content"]
     assert "Q1" in user["content"] and "Approved answer:\nA" in user["content"] and "the answer" in user["content"]
@@ -210,7 +212,9 @@ def test_render_report():
                       judge=FakeLlmClient(['{"score": 1, "reason": "r"}']), judge_model="m")
     text = render_report(scores, run=SimpleNamespace(id=5, name="Baseline"), gold_set=SimpleNamespace(id=2, name="Sample"),
                          config={"model": "answer-x", "prompt_versions": [1], "search": {"cut_off": 0.1}})
-    assert "| Coverage" in text and "100.0%" in text and "Correctness" in text and "50.0%" in text
+    # one judged answer graded 1: Partly correct is shown on its own, and Correct (the score) is 0
+    assert "| Coverage" in text and "100.0%" in text and "| Correct (judge" in text and "| 0.0% |" in text
+    assert "| Partly correct | 100.0% |" in text and "| Wrong | 0.0% |" in text
     assert '"model": "answer-x"' in text and '"cut_off": 0.1' in text and "Baseline" in text
 
 
