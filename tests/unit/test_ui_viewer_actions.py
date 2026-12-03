@@ -111,6 +111,23 @@ def test_contexts_page_viewer_reads_the_text_in_a_form_without_save():
     assert "'Owner'" in source and "context.owner_user_id" in source
 
 
+def test_delete_warning_is_one_shared_dialog_with_focus_on_keep():
+    # read without the skip helper: the shared dialog must exist in every deployment that has the pages
+    notice = (SRC / "components" / "DeleteNotice.jsx").read_text(encoding="utf-8")
+    assert "<Dialog open" in notice
+    assert re.search(r"<Button autoFocus onClick=\{onCancel\}>Keep</Button>", notice)
+    assert "autoFocus" not in notice.replace("<Button autoFocus onClick={onCancel}>Keep</Button>", "")
+    assert "onClick={onConfirm}>Delete anyway" in notice
+    contexts = (SRC / "pages" / "ContextsPage.jsx").read_text(encoding="utf-8")
+    sources = (SRC / "pages" / "SourcesPage.jsx").read_text(encoding="utf-8")
+    for page in (contexts, sources):
+        assert "import DeleteNotice from '../components/DeleteNotice.jsx'" in page
+        assert "function DeleteNotice(" not in page
+    assert 'title="Delete context?"' in contexts
+    assert ("Those configs keep the name of the deleted context, and a run that starts with it is refused until "
+            "the config is fixed.") in contexts
+
+
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])
 def test_empty_runs_page_shows_create_actions_to_editors_only(action):
     body = empty_state_source()

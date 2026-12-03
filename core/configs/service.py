@@ -228,7 +228,8 @@ def sources_used_by(session: Session, project_id: int, source_id: int) -> list[d
 def parse_config_ids(raw: str) -> list[int]:
     """The ``configs`` query value of a source delete: a comma list of ids, digits only, at most ``MAX_CONFIG_IDS``.
 
-    Anything else is refused, never guessed, so a confirm always names the configs the admin saw. A part is cut at
+    The route reads a missing or empty value as an empty list and calls this only for a non-empty one. Anything else
+    is refused, never guessed, so a confirm always names the configs the admin saw. A part is cut at
     the digits of ``MAX_ID`` before ``int`` runs, because a very long digit string makes ``int`` raise.
     """
     parts = raw.split(",")

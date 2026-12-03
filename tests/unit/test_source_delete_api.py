@@ -185,9 +185,23 @@ def test_a_confirm_that_misses_a_new_config_is_refused_with_the_new_list(env):
     assert is_deleted(sf, 1)
 
 
-@pytest.mark.parametrize("bad", ["abc", "-1", "0", "1,,2", "", "1,", " 1", "2147483648", "99999999999999999999",
+def test_an_empty_config_list_is_an_empty_list_and_covers_no_user(env):
+    c, _, sf = env
+    config_id = make(c)["id"]
+    unused = add_source(sf)
+    done = delete(c, unused, configs="")
+    assert done.status_code == 200 and done.get_json() == {"ok": True, "configs": []}, done.get_json()
+    assert is_deleted(sf, unused)
+    # a confirm with the empty list does not cover a config that uses the source
+    refused = delete(c, 1, confirm="true", configs="")
+    assert refused.status_code == 409 and refused.get_json()["error"] == WARNING
+    assert [i["config_id"] for i in refused.get_json()["configs"]] == [config_id]
+    assert not is_deleted(sf, 1) and len(versions_of(sf, config_id)) == 1
+
+
+@pytest.mark.parametrize("bad", ["abc", "-1", "0", "1,,2", "1,", " 1", "2147483648", "99999999999999999999",
                                  "١٢", ",".join(["1"] * 501)],
-                         ids=["word", "negative", "zero", "empty_part", "empty", "trailing_comma", "space", "over_max_id",
+                         ids=["word", "negative", "zero", "empty_part", "trailing_comma", "space", "over_max_id",
                               "very_long", "arabic_digits", "501_ids"])
 def test_a_confirm_with_a_bad_config_list_is_refused(env, bad):
     c, _, sf = env

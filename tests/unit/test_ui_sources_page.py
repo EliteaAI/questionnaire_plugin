@@ -153,6 +153,37 @@ def test_api_delete_keeps_the_main_format():
     assert "export const apiDelete = (path, options) => request(path, { ...options, method: 'DELETE' })" in ui_source("lib/api.js")
 
 
+def read_ui(relative):
+    """Read a UI file with no skip: a missing file is a failed test."""
+    return (SRC / relative).read_text(encoding="utf-8")
+
+
+def test_sources_delete_button_is_for_admins_and_stops_the_row_toggle():
+    page = read_ui("pages/SourcesPage.jsx")
+    button = re.search(
+        r"\{me\.is_admin && \(\s*<Button[^>]*disabled=\{isSyncing\(source\) \|\| posting\.has\(source\.id\)\}"
+        r" onClick=\{event => \{ event\.stopPropagation\(\); void remove\(source, false\) \}\}>\s*Delete\s*</Button>\s*\)\}",
+        page)
+    assert button, "the Delete button is not admin-only, not disabled while syncing, or does not stop the row toggle"
+    assert page.count("me.is_admin") == 1 and page.count("remove(source, false)") == 1
+
+
+def test_sources_delete_opens_the_warning_on_a_refusal_with_configs_and_confirms_the_shown_list():
+    page = read_ui("pages/SourcesPage.jsx")
+    assert "await apiDelete(deleteSourcePath(source.id, confirmed ? source.configs : null))" in page
+    assert page.count("apiDelete(") == 1
+    assert "if (error.status === 409 && error.body?.configs) setRefusal({ id: source.id, name: source.name, configs: error.body.configs })" in page
+    assert "onConfirm={() => remove(refusal, true)} onCancel={() => setRefusal(null)}" in page
+    assert 'title="Delete source?"' in page and "text={deleteWarningText(refusal)}" in page
+
+
+def test_sources_warning_says_current_version_and_new_version():
+    text = read_ui("lib/sourceDelete.js")
+    assert "is used by the current version of ${names}" in text
+    assert "each one gets a new version" in text
+    assert "Earlier versions and finished runs keep it" in text
+
+
 def run_delete_helpers(expression):
     """Evaluate ``expression`` with the helpers of ``lib/sourceDelete.js`` in node and return its JSON."""
     node = shutil.which("node")

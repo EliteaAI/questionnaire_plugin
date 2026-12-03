@@ -297,7 +297,7 @@ class Route:
             if is_syncing(source):
                 return _error(409, "a sync is running")
             try:
-                seen = set(parse_config_ids(raw_configs)) if raw_configs is not None else set()
+                seen = set(parse_config_ids(raw_configs)) if raw_configs else set()
             except ConfigError as exc:
                 return _error(400, str(exc))
             users = sources_used_by(session, actor.project_id, source.id)
