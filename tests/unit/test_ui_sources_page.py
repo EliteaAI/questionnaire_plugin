@@ -2,7 +2,10 @@
 
 The UI has no JavaScript test runner, so this reads the source of the components."""
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -148,6 +151,44 @@ def test_detail_shows_the_toolkit_index_time():
 
 def test_api_delete_keeps_the_main_format():
     assert "export const apiDelete = (path, options) => request(path, { ...options, method: 'DELETE' })" in ui_source("lib/api.js")
+
+
+def run_delete_helpers(expression):
+    """Evaluate ``expression`` with the helpers of ``lib/sourceDelete.js`` in node and return its JSON."""
+    node = shutil.which("node")
+    if not node or not (SRC / "lib" / "sourceDelete.js").is_file():
+        pytest.skip("node or the UI source is missing")
+    script = (f"import {{ deleteSourcePath, deleteWarningText }} from '{(SRC / 'lib' / 'sourceDelete.js').as_uri()}';"
+              f"console.log(JSON.stringify({expression}))")
+    done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60,
+                          check=False)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+CONFIGS = "[{config_id: 7, name: 'Bank'}, {config_id: 12, name: 'Retail'}]"
+
+
+@pytest.mark.parametrize("arguments, expected", [
+    ("5, null", "/sources/5"),
+    ("5, []", "/sources/5"),
+    (f"5, {CONFIGS}", "/sources/5?confirm=true&configs=7,12"),
+    ("5, [{config_id: 9, name: 'One'}]", "/sources/5?confirm=true&configs=9"),
+], ids=["first_call", "empty_list", "confirm_with_the_shown_list", "one_config"])
+def test_delete_path_sends_the_confirm_only_with_the_list_the_warning_showed(arguments, expected):
+    assert run_delete_helpers(f"deleteSourcePath({arguments})") == expected
+
+
+def test_delete_warning_names_every_config_and_says_the_current_version_and_the_new_version():
+    text = run_delete_helpers(f"deleteWarningText({{name: 'Policies', configs: {CONFIGS}}})")
+    assert text.startswith("Policies is used by the current version of Bank, Retail.")
+    assert "each one gets a new version" in text and "Earlier versions and finished runs keep it" in text
+    assert "which source" not in text and "first source" not in text
+
+
+def test_delete_warning_keeps_markup_in_a_name_as_plain_text():
+    text = run_delete_helpers("deleteWarningText({name: '<b>S</b>', configs: [{config_id: 1, name: '<i>C</i>'}]})")
+    assert text.startswith("<b>S</b> is used by the current version of <i>C</i>.")
 
 
 def test_file_upload_is_only_for_uploaded_files_sources():

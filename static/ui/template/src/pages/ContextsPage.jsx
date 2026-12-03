@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Paper,
-  Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography,
+  Alert, Box, Button, CircularProgress, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
+  TextField, Typography,
 } from '@mui/material'
 import AddIcon from '@mui/icons-material/Add'
+import DeleteNotice from '../components/DeleteNotice.jsx'
 import Field from '../components/Field.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import { ACCESS_DENIED_MESSAGE, apiDelete, apiGet, apiPost, apiPut } from '../lib/api.js'
@@ -67,25 +68,6 @@ function ContextForm({ context, readOnly = false, onSaved, onCancel }) {
         <Button type="button" variant="text" disabled={busy} onClick={onCancel}>{readOnly ? 'Close' : 'Cancel'}</Button>
       </Box>
     </Paper>
-  )
-}
-
-// Shown when the delete was refused because configs use the context; an admin can confirm.
-// Focus starts on Keep, so a stray Enter keeps the context.
-function DeleteNotice({ refusal, onConfirm, onCancel }) {
-  return (
-    <Dialog open onClose={onCancel} aria-labelledby="delete-context-title" aria-describedby="delete-context-body">
-      <DialogTitle id="delete-context-title">Delete context?</DialogTitle>
-      <DialogContent>
-        <DialogContentText id="delete-context-body">
-          {refusal.name} is used by {refusal.configs.map(config => config.name).join(', ')}. Those configs keep the name of the deleted context, and a run that starts with it is refused until the config is fixed.
-        </DialogContentText>
-      </DialogContent>
-      <DialogActions>
-        <Button color="error" onClick={onConfirm}>Delete anyway</Button>
-        <Button autoFocus onClick={onCancel}>Keep</Button>
-      </DialogActions>
-    </Dialog>
   )
 }
 
@@ -160,7 +142,13 @@ export default function ContextsPage({ me }) {
         />
       )}
       {actionError && <Alert severity="error" variant="outlined" onClose={() => setActionError(null)} sx={{ mb: 2 }}>{actionError}</Alert>}
-      {refusal && <DeleteNotice refusal={refusal} onConfirm={() => remove(refusal, true)} onCancel={() => setRefusal(null)} />}
+      {refusal && (
+        <DeleteNotice
+          title="Delete context?"
+          text={`${refusal.name} is used by ${refusal.configs.map(config => config.name).join(', ')}. Those configs keep the name of the deleted context, and a run that starts with it is refused until the config is fixed.`}
+          onConfirm={() => remove(refusal, true)} onCancel={() => setRefusal(null)}
+        />
+      )}
       {state.status === 'loading' && (
         <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary' }}>
           <CircularProgress size={16} aria-hidden /> Loading contexts

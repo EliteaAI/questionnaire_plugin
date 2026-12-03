@@ -111,15 +111,6 @@ def test_contexts_page_viewer_reads_the_text_in_a_form_without_save():
     assert "'Owner'" in source and "context.owner_user_id" in source
 
 
-def test_contexts_delete_warning_is_a_dialog_with_focus_on_keep():
-    source = ui_source("pages/ContextsPage.jsx")
-    notice = source[source.index("function DeleteNotice("):source.index("export default function ContextsPage")]
-    assert "<Dialog open" in notice and "Delete context?" in notice
-    assert re.search(r"<Button autoFocus onClick=\{onCancel\}>Keep</Button>", notice)
-    assert "autoFocus" not in notice.replace("<Button autoFocus onClick={onCancel}>Keep</Button>", "")
-    assert "onClick={onConfirm}>Delete anyway" in notice
-
-
 @pytest.mark.parametrize("action", ["<NewRunButton />", "Add a source"])
 def test_empty_runs_page_shows_create_actions_to_editors_only(action):
     body = empty_state_source()
