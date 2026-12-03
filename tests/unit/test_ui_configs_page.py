@@ -4,6 +4,7 @@ The UI has no JavaScript test runner and no installed components, so each decisi
 helper module lib/configs.js. A small driver calls it and prints the answers."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,8 +12,16 @@ from pathlib import Path
 import pytest
 
 DRIVER = Path(__file__).with_name("ui_logic_driver.mjs")
-HELPERS = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src" / "lib" / "configs.js"
+SRC = Path(__file__).resolve().parents[2] / "static" / "ui" / "template" / "src"
+HELPERS = SRC / "lib" / "configs.js"
 TECHNICAL_KEYS = {"model", "prompt", "temperature", "owner_user_id", "id", "project_id"}
+
+
+def ui_source(relative):
+    path = SRC / relative
+    if not path.exists():
+        pytest.skip("UI source is not part of this deployment")
+    return path.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
@@ -422,6 +431,34 @@ def test_the_form_names_an_out_of_order_form_and_counts_catalog_picks_in_the_lim
     message = "Use at most 200 exclusions, text lines and catalog picks together."
     assert problems["overCap"] == problems["onlyPicksOverCap"] == [message]
     assert problems["textOnlyOverCap"] == ["Use at most 200 exclusions, one per line."]
+
+
+def test_the_editor_wires_arrows_drag_and_drop_the_status_line_and_the_focus_for_editors_only():
+    source = ui_source("components/ConfigEditor.jsx")
+    # the rows come from orderRows, which gives a viewer no arrows and no drag
+    assert re.search(r"orderRows\(form\.sources, roles, names, canEdit\)", source)
+    assert "draggable={row.draggable}" in source
+    for handler in ("onDragStart", "onDragOver", "onDrop"):
+        assert re.search(rf"{handler}=\{{row\.draggable \?", source), handler
+    assert "onDrop={row.draggable ? event => drop(event, position) : undefined}" in source
+    assert "event.dataTransfer.setData('text/plain', String(row.id))" in source
+    for arrow in ("up", "down"):
+        assert re.search(rf"\{{row\.{arrow} && \(\s*<IconButton\s[^>]*aria-label=\{{row\.{arrow}\.label\}} disabled=\{{!row\.{arrow}\.enabled\}}", source), arrow
+    assert re.search(r'<Typography role="status"[^>]*>\{orderStatus\}</Typography>', source)
+    assert "arrowAfterMove(next, to, arrow, roles)" in source
+    assert "arrowButtons.current.get(`${target.id}:${target.arrow}`)?.focus()" in source
+
+
+def test_the_editor_offers_catalog_picks_only_for_sources_with_a_catalog_and_the_version_page_marks_missing_ones():
+    editor = ui_source("components/ConfigEditor.jsx")
+    assert "const withCatalog = catalogSources(form.sources, sources)" in editor
+    block = re.search(r"\{!readOnly && catalogSource && \((.*?)\n        \)\}", editor, re.DOTALL)
+    assert block and re.search(r"<CatalogSearch\s[^>]*onPick=\{entry => set\('catalogExclusions', pickExclusion\(", block.group(1), re.DOTALL)
+    assert "withCatalog.map(source =>" in block.group(1)
+    assert len(re.findall(r"<CatalogSearch", editor)) == 1
+    assert "exclusionLabel(entry)" in editor and "entry.missing &&" in editor and "MISSING_EXCLUSION" in editor
+    page = ui_source("pages/ConfigVersionPage.jsx")
+    assert "exclusionLines(version.exclusions, version.missing_exclusions)" in page
 
 
 def test_a_run_from_a_config_sends_the_config_sources_and_drops_picker_leftovers(configs):
