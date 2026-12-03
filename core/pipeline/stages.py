@@ -41,6 +41,16 @@ class RunPaused(RuntimeError):
         self.detail = detail
 
 
+class RunWaitsForUser(RuntimeError):
+    """The stage ended with a choice only the user can make (continue or cancel): the run keeps its stage and the
+    worker lets go of it. The text of the run error is fixed, so no source or platform text reaches it."""
+
+    def __init__(self, count: int, total: int) -> None:
+        super().__init__(f"{count} of {total} sources failed to sync.")
+        self.count = count
+        self.total = total
+
+
 @dataclass
 class LeaseHandle:
     """Shared between the heartbeat thread and the stage runner."""
@@ -201,6 +211,15 @@ class StageRunner:
                     raise RunPaused("cost_limit", str(exc)) from exc
                 except CredentialExpired as exc:
                     raise RunPaused("credential_expired", str(exc)) from exc
+                except RunWaitsForUser as waits:
+                    ctx.check()     # a cancel asked during the stage ends the run, not the wait
+                    # Keep run.stage so the run page and Continue know where it stopped; no worker needs the credential
+                    # while the user chooses, and Continue captures a new one.
+                    self._checkpoint(ctx, status=lifecycle.WAITING_USER, stage=stage.name, worker_credential=None,
+                                     error=str(waits), pause_reason=None)
+                    ctx.event(str(waits), level="warning")
+                    final = lifecycle.WAITING_USER
+                    break
                 ctx.event(f"stage {stage.name} finished", duration_ms=int((time.monotonic() - began) * 1000))
                 if stage.status == lifecycle.EXTRACTING and self._review_requested(ctx):
                     ctx.check()     # a cancel asked during extraction ends the run, not the hold
