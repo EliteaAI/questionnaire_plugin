@@ -1,8 +1,8 @@
-"""Migration 0007 adds the columns of the question review: a note per question, and the editor
+"""Migration 0008 adds the columns of the question review: a note per question, and the editor
 lock and the group contexts of a run.
 
 The full chain cannot run on SQLite (the first revision uses PostgreSQL defaults), so
-upgrade() and downgrade() of revision 0007 run alone here: in offline mode for the
+upgrade() and downgrade() of revision 0008 run alone here: in offline mode for the
 PostgreSQL SQL, and on two bare SQLite tables for what happens to rows that already exist.
 The last tests read and write the new fields through the models."""
 
@@ -30,7 +30,7 @@ NAMES = {name for _table, name, _type, _nullable in COLUMNS}
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("migration_0007", VERSIONS / "0007_question_review.py")
+    spec = importlib.util.spec_from_file_location("migration_0008", VERSIONS / "0008_question_review.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -72,9 +72,9 @@ def test_downgrade_drops_the_review_columns_and_nothing_else():
     assert "ADD COLUMN" not in sql and "DROP TABLE" not in sql
 
 
-def test_migration_follows_0006_and_leaves_one_head():
+def test_migration_follows_0007_and_leaves_one_head():
     module = _load()
-    assert module.revision == "0007_question_review" and module.down_revision == "0006_catalog_item_search"
+    assert module.revision == "0008_question_review" and module.down_revision == "0007_source_sync_item"
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert script.get_revision(module.revision).down_revision == module.down_revision
     assert len(script.get_heads()) == 1

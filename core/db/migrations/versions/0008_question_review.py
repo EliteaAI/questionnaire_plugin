@@ -6,8 +6,8 @@ columns need no value for old rows. The group contexts have a server default, so
 inserts of a replica that still runs the old code get an empty object. The downgrade drops the
 five columns with the notes and group contexts in them.
 
-Revision ID: 0007_question_review
-Revises: 0006_catalog_item_search
+Revision ID: 0008_question_review
+Revises: 0007_source_sync_item
 
 """
 from collections.abc import Sequence
@@ -17,8 +17,8 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 # Alembic reads these four names from the module by name; no code in this file uses them.
-revision: str = "0007_question_review"  # NOSONAR
-down_revision: str | None = "0006_catalog_item_search"  # NOSONAR
+revision: str = "0008_question_review"  # NOSONAR
+down_revision: str | None = "0007_source_sync_item"  # NOSONAR
 branch_labels: str | Sequence[str] | None = None  # NOSONAR
 depends_on: str | Sequence[str] | None = None  # NOSONAR
 # Listed as exports so that code analysis does not report them as unused.

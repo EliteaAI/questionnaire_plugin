@@ -1,7 +1,7 @@
-"""Migration 0008 adds run.review_revision, the count of accepted changes to the questions under review.
+"""Migration 0009 adds run.review_revision, the count of accepted changes to the questions under review.
 
 The full chain cannot run on SQLite (the first revision uses PostgreSQL defaults), so upgrade() and downgrade() of
-revision 0008 run alone here: in offline mode for the PostgreSQL SQL, and on one bare SQLite table for what happens
+revision 0009 run alone here: in offline mode for the PostgreSQL SQL, and on one bare SQLite table for what happens
 to rows that already exist. The last test reads and writes the column through the model."""
 
 import importlib.util
@@ -19,7 +19,7 @@ VERSIONS = pathlib.Path(models.__file__).parent / "migrations" / "versions"
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("migration_0008", VERSIONS / "0008_review_revision.py")
+    spec = importlib.util.spec_from_file_location("migration_0009", VERSIONS / "0009_review_revision.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -58,9 +58,9 @@ def test_downgrade_drops_those_two_columns_and_nothing_else():
     assert "ADD COLUMN" not in sql and "DROP TABLE" not in sql
 
 
-def test_migration_follows_0007_and_leaves_one_head():
+def test_migration_follows_0008_and_leaves_one_head():
     module = _load()
-    assert module.revision == "0008_review_revision" and module.down_revision == "0007_question_review"
+    assert module.revision == "0009_review_revision" and module.down_revision == "0008_question_review"
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert script.get_revision(module.revision).down_revision == module.down_revision
     assert script.get_heads() == [module.revision]

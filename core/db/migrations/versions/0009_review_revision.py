@@ -6,8 +6,8 @@ default, so old rows and inserts of a replica that still runs the old code start
 the language label that the review shows after an editor changed it; it is empty until then, and the export and
 the answering never read it. The downgrade drops both columns with the values in them.
 
-Revision ID: 0008_review_revision
-Revises: 0007_question_review
+Revision ID: 0009_review_revision
+Revises: 0008_question_review
 
 """
 from collections.abc import Sequence
@@ -16,8 +16,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # Alembic reads these four names from the module by name; no code in this file uses them.
-revision: str = "0008_review_revision"  # NOSONAR
-down_revision: str | None = "0007_question_review"  # NOSONAR
+revision: str = "0009_review_revision"  # NOSONAR
+down_revision: str | None = "0008_question_review"  # NOSONAR
 branch_labels: str | Sequence[str] | None = None  # NOSONAR
 depends_on: str | Sequence[str] | None = None  # NOSONAR
 # Listed as exports so that code analysis does not report them as unused.
