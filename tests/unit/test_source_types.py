@@ -17,8 +17,9 @@ from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle,
     RunCancelled,
     RunContext,
+    RunWaitsForUser,
 )
-from plugins.questionnaire_plugin.core.pipeline.sync import SyncFailed, SyncStage
+from plugins.questionnaire_plugin.core.pipeline.sync import FAILURE_TEXTS, SyncStage
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
 from plugins.questionnaire_plugin.core.platform.errors import (
     BudgetExceeded,
@@ -543,6 +544,17 @@ def _sync_stage_for(sf, fake, source_id, started_by=77, sleep=lambda _seconds: N
     return run_id, lambda: SyncStage(poll_seconds=0, sleep=sleep).execute(ctx)
 
 
+def _stops_with(sf, run_id, execute, sid, code, *, count=1, total=1):
+    """Run the stage to the point where it hands the choice to the user; returns the entry of the failed source."""
+    with pytest.raises(RunWaitsForUser) as caught:
+        execute()
+    assert (caught.value.count, caught.value.total) == (count, total)
+    with sf() as s:
+        entry = s.get(Run, run_id).sources_snapshot[str(sid)]
+    assert (entry["decision"], entry["error_code"], entry["error"]) == ("sync_failed", code, FAILURE_TEXTS[code])
+    return entry
+
+
 def test_run_sync_stage_reuses_completed_other_toolkit_index(session_factory):
     fake = _fake()
     tid = _own_toolkit(fake, IndexMeta(state="completed", indexed=7, total=7, index_name="idx"))
@@ -576,30 +588,31 @@ def test_run_sync_stage_sends_the_stored_credential_reference_for_the_run_user(s
         assert s.get(Run, run_id).started_by == 77 and s.get(Run, run_id).sources_snapshot[str(sid)]["item_count"] == 2
 
 
-@pytest.mark.parametrize("status, has_index", [("ok", True), ("new", False)], ids=["good-index-is-reused", "no-index-fails-readably"])
-def test_run_sync_stage_during_listing_claim_reuses_good_index_or_fails_readably(session_factory, status, has_index):
+@pytest.mark.parametrize("status, has_index", [("ok", True), ("new", False)], ids=["with-index", "without-index"])
+def test_a_sharepoint_run_waits_for_a_live_claim_and_saves_the_decision_of_that_sync(session_factory, status, has_index):
     fake = _fake(tool_results={"get_files_list": FILES})
     sid = _sharepoint(session_factory, fake)
-    now = dt.datetime.now(dt.UTC)   # another sync lists the source; this run cannot check it
+    now = dt.datetime.now(dt.UTC)   # another sync lists the source; this run cannot check it, so it waits
+    _settle(session_factory, sid, sync_state="indexing", status=status, last_sync_at=now if has_index else None,
+            sync_lock_until=now + dt.timedelta(minutes=10))
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2, index_name=f"qsrc{sid}")]
+    waited = []
+
+    def the_other_sync_starts_its_index(_seconds):
+        assert _toolkit_calls(fake) == []   # the run starts nothing while the claim lives
+        waited.append(True)
+        assert len(waited) == 1
+        _settle(session_factory, sid, sync_state="idle", status="new", last_sync_at=None, sync_lock_until=None)
+        _sync(session_factory, fake, sid)
+
+    run_id, execute = _sync_stage_for(session_factory, fake, sid, sleep=the_other_sync_starts_its_index)
+    execute()
     with session_factory() as s:
-        src = s.get(Source, sid)
-        src.sync_state, src.status = "indexing", status
-        src.sync_lock_until = now + dt.timedelta(minutes=10)
-        src.last_sync_at = now if has_index else None
-        s.commit()
-    run_id, execute = _sync_stage_for(session_factory, fake, sid,
-                                      sleep=lambda _seconds: pytest.fail("a SharePoint run does not wait"))
-    if has_index:
-        execute()
-        with session_factory() as s:
-            run = s.get(Run, run_id)
-            assert run.sources_snapshot[str(sid)]["decision"] == "in_use" and run.stale_sources is True
-    else:
-        with pytest.raises(SyncFailed, match="a sync is already running for this source"):
-            execute()
-        with session_factory() as s:
-            assert s.get(Run, run_id).sources_snapshot == {}
-    assert not [c for c in fake.calls if c[0] in ("test_toolkit_tool", "index_meta")]
+        run = s.get(Run, run_id)
+        entry = run.sources_snapshot[str(sid)]
+        assert entry["decision"] == "clean_reindex" and run.stale_sources is False
+        assert entry["sync_id"] == s.query(SourceSync).one().id
+    assert len([task for task in fake.started_tasks if task[0] == "index_data"]) == 1
 
 
 @pytest.mark.parametrize("lock_minutes, polls", [
@@ -626,11 +639,8 @@ def test_run_sync_stage_does_not_reuse_a_confluence_or_jira_index_marked_as_list
 
     run_id, execute = _sync_stage_for(session_factory, fake, sid, sleep=expire_the_claim_on_the_second_poll)
     # the run's own listing is empty, so it ends here
-    with pytest.raises(SyncFailed, match="to index"):
-        execute()
-    with session_factory() as s:
-        assert s.get(Run, run_id).sources_snapshot == {}
-        messages = [e.message for e in s.query(RunEvent).filter_by(run_id=run_id)]
+    _stops_with(session_factory, run_id, execute, sid, "sync_failed")
+    messages = _run_events(session_factory, run_id)
     assert sum(m.endswith("waiting for the sync already running") for m in messages) == min(polls, 1)
     assert len(waited) == polls and len(_toolkit_calls(fake)) == 1
 
@@ -1957,17 +1967,15 @@ def test_a_run_syncs_a_new_confluence_or_jira_source_itself(session_factory, sou
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
-def test_a_run_that_must_sync_a_source_in_use_fails_and_names_the_other_run(session_factory, source_type):
+def test_a_run_that_must_sync_a_source_in_use_with_no_index_asks_the_user(session_factory, source_type):
     fake = _atlassian_fake()
     sid = _add(session_factory, fake, source_type)
     fake.calls.clear()
-    other = _run_holding(session_factory, P, lifecycle.PAUSED, sid)
+    _run_holding(session_factory, P, lifecycle.PAUSED, sid)
     run_id, execute = _sync_stage_for(session_factory, fake, sid)
-    with pytest.raises(SyncFailed, match=f"Listed: run #{other} is using this source"):
-        execute()
-    assert fake.calls == []
-    with session_factory() as s:
-        assert s.get(Run, run_id).sources_snapshot == {}
+    entry = _stops_with(session_factory, run_id, execute, sid, "in_use")
+    assert entry["reusable"] is False and fake.calls == []
+    assert not [m for m in _run_events(session_factory, run_id) if "#" in m]   # the other run is not named
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
@@ -2135,7 +2143,7 @@ def test_a_run_waits_when_a_listing_claims_the_source_after_the_run_read_it(
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
-def test_a_run_fails_with_the_source_error_when_the_listing_it_waits_for_fails(session_factory, source_type):
+def test_a_run_saves_the_failure_when_the_listing_it_waits_for_fails(session_factory, source_type):
     fake = _atlassian_fake()
     sid = _add(session_factory, fake, source_type)
     _list_again(session_factory, sid, status="new")
@@ -2148,11 +2156,9 @@ def test_a_run_fails_with_the_source_error_when_the_listing_it_waits_for_fails(s
         _settle(session_factory, sid, sync_state="error", status="error", error="remove_index refused")
 
     run_id, execute = _sync_stage_for(session_factory, fake, sid, sleep=fail_the_listing)
-    with pytest.raises(SyncFailed, match="Listed: sync failed: remove_index refused"):
-        execute()
-    assert fake.calls == []
-    with session_factory() as s:
-        assert s.get(Run, run_id).sources_snapshot == {}
+    entry = _stops_with(session_factory, run_id, execute, sid, "sync_failed")
+    assert fake.calls == [] and entry["reusable"] is False
+    assert not [m for m in _run_events(session_factory, run_id) if "remove_index" in m]   # the raw text stays out
 
 
 def test_a_cancel_request_ends_the_wait_for_a_listing(session_factory):
@@ -2201,12 +2207,9 @@ def test_a_run_does_not_repeat_a_failed_sync_that_the_sources_list_recorded_firs
         fake.index_states[1] = [IndexMeta(state="in_progress", indexed=0, total=1)]
 
     run_id, execute = _sync_stage_for(session_factory, fake, sid, sleep=record_the_failure_between_two_polls)
-    with pytest.raises(SyncFailed, match="Listed: sync failed: index failed"):
-        execute()
+    _stops_with(session_factory, run_id, execute, sid, "sync_failed")
     started = [_listing_tool(source_type), "remove_index", "index_data"] if own_sync else []
     assert [c["tool_name"] for c in _toolkit_calls(fake)] == started
-    with session_factory() as s:
-        assert s.get(Run, run_id).sources_snapshot == {}
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
@@ -2234,11 +2237,8 @@ def test_a_run_does_not_repeat_a_later_sync_that_failed_during_the_same_wait(ses
         fake.index_states[1] = [IndexMeta(state="in_progress", indexed=0, total=1)]
 
     run_id, execute = _sync_stage_for(session_factory, fake, sid, sleep=end_one_sync_then_fail_the_next)
-    with pytest.raises(SyncFailed, match="Listed: sync failed: index failed"):
-        execute()
+    _stops_with(session_factory, run_id, execute, sid, "sync_failed")
     assert _toolkit_calls(fake) == []
-    with session_factory() as s:
-        assert s.get(Run, run_id).sources_snapshot == {}
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
@@ -2975,18 +2975,18 @@ def test_a_run_whose_check_fails_uses_the_last_index_and_names_it_on_the_run(ses
     assert fake.started_tasks == []
 
 
-def test_a_run_fails_when_the_first_check_of_a_source_cannot_run(session_factory):
+def test_a_run_saves_a_failure_when_the_first_check_of_a_source_cannot_run(session_factory):
     def refuse(config, params):
         raise PlatformError("listing refused", kind="tool_failed")
 
     fake = _fake(tool_results={"get_files_list": refuse})
     sid = _sharepoint(session_factory, fake)
     run_id, execute = _sync_stage_for(session_factory, fake, sid)
-    with pytest.raises(SyncFailed, match="Team site"):
-        execute()
+    entry = _stops_with(session_factory, run_id, execute, sid, "sync_failed")
+    assert entry["reusable"] is False
     with session_factory() as s:
-        run = s.get(Run, run_id)
-        assert run.sources_snapshot == {} and run.stale_sources is False
+        assert s.get(Run, run_id).stale_sources is False
+    assert not [m for m in _run_events(session_factory, run_id) if "listing refused" in m]
 
 
 def test_a_run_uses_the_last_index_of_a_source_that_another_run_holds(session_factory):
@@ -3035,15 +3035,14 @@ def test_the_sync_stage_runs_at_most_the_set_number_of_syncs_at_once(session_fac
         assert {entry["decision"] for entry in snapshot.values()} == {"clean_reindex"}
 
 
-def test_a_sync_that_runs_too_long_fails_the_run(session_factory, monkeypatch):
+def test_a_sync_that_runs_too_long_is_saved_as_failed_with_the_timeout_text(session_factory, monkeypatch):
     monkeypatch.setattr("plugins.questionnaire_plugin.core.pipeline.sync.SYNC_TIMEOUT_SECONDS", -1.0)
     fake = _fake(tool_results={"get_files_list": FILES})
     sid = _sharepoint(session_factory, fake)
     run_id, execute = _sync_stage_for(session_factory, fake, sid)
-    with pytest.raises(SyncFailed, match="timed out"):
-        execute()
+    entry = _stops_with(session_factory, run_id, execute, sid, "timed_out")
+    assert entry["reusable"] is False      # a clean rebuild removed the old index first
     with session_factory() as s:
-        assert s.get(Run, run_id).sources_snapshot == {}
         assert s.get(Source, sid).status == "error"
 
 
@@ -3119,3 +3118,104 @@ def test_a_run_reuses_the_index_of_uploaded_files_when_the_platform_fails_at_its
     with session_factory() as s:
         run = s.get(Run, run_id)
         assert run.sources_snapshot[str(sid)]["decision"] == "check_failed" and run.stale_sources is True
+        details = [e.data for e in s.query(RunEvent).filter_by(run_id=run_id)]
+    assert not [d for d in details if "detail" in (d or {})]      # the platform text stays out of the events
+
+
+def test_one_failed_source_of_three_is_saved_and_the_others_keep_their_result(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    ids = [_sharepoint(session_factory, fake) for _ in range(3)]
+    with session_factory() as s:
+        s.get(Source, ids[1]).enabled = False
+        s.commit()
+    run_id, execute = _sync_stage_for(session_factory, fake, ids,
+                                      sleep=_count_open_syncs_then_finish_them(session_factory, fake, []))
+    entry = _stops_with(session_factory, run_id, execute, ids[1], "source_unavailable", count=1, total=3)
+    assert entry["reusable"] is False
+    with session_factory() as s:
+        snapshot = s.get(Run, run_id).sources_snapshot
+    assert [snapshot[str(i)]["decision"] for i in (ids[0], ids[2])] == ["clean_reindex"] * 2
+
+
+def test_a_source_that_needs_a_new_sign_in_gets_its_own_code(session_factory):
+    fake = _fake(tool_results={"get_files_list": ToolInvocation(success=False, requires_authorization=True)})
+    sid = _sharepoint(session_factory, fake)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    _stops_with(session_factory, run_id, execute, sid, "needs_sign_in")
+
+
+@pytest.mark.parametrize("sync_decision, last_sync, expected", [
+    ("add_only", True, True), ("clean_reindex", True, False), (None, True, False), ("add_only", False, False)])
+def test_an_index_is_reusable_after_a_failed_sync_row_only_when_the_sync_added_to_it(sync_decision, last_sync, expected):
+    from plugins.questionnaire_plugin.core.pipeline.sync import _reusable
+    source = Source(status="error", last_sync_at=dt.datetime.now(dt.UTC) if last_sync else None)
+    assert _reusable(source, after_sync_row=True, sync_decision=sync_decision) is expected
+
+
+@pytest.mark.parametrize("status, last_sync, expected", [("ok", True, True), ("partial", True, True),
+                                                          ("error", True, False), ("ok", False, False)])
+def test_an_index_is_reusable_after_a_refused_start_when_the_source_status_says_it_answers(status, last_sync, expected):
+    from plugins.questionnaire_plugin.core.pipeline.sync import _reusable
+    source = Source(status=status, last_sync_at=dt.datetime.now(dt.UTC) if last_sync else None)
+    assert _reusable(source, after_sync_row=False, sync_decision=None) is expected
+
+
+@pytest.mark.parametrize("error", [CredentialExpired("expired"), BudgetExceeded("budget")])
+def test_an_expired_sign_in_in_the_sync_stage_writes_no_failure_and_resume_skips_saved_sources(session_factory, error):
+    calls = []
+
+    def listing(config, params):
+        calls.append(1)
+        if len(calls) == 2:
+            raise error
+        return FILES
+
+    fake = _fake(tool_results={"get_files_list": listing})
+    ids = [_sharepoint(session_factory, fake) for _ in range(2)]
+    run_id, execute = _sync_stage_for(session_factory, fake, ids, overrides={"sync.parallel_sources": 1},
+                                      sleep=_count_open_syncs_then_finish_them(session_factory, fake, []))
+    with pytest.raises(type(error)):
+        execute()
+    with session_factory() as s:
+        assert sorted(s.get(Run, run_id).sources_snapshot) == [str(ids[0])]      # no entry for the refused source
+    execute()                                                                   # Resume: only the second source is left
+    with session_factory() as s:
+        assert sorted(s.get(Run, run_id).sources_snapshot) == sorted(str(i) for i in ids)
+
+
+def test_a_refused_index_start_of_uploaded_files_asks_the_user_and_keeps_the_index_usable(session_factory):
+    fake = _fake()
+    sid = _uploaded(session_factory, fake, ("a.pdf", b"x"))
+    _sync(session_factory, fake, sid)
+    _finish_sync_of(session_factory, fake, sid)
+    with session_factory() as s:
+        SourceService(fake).upload_file(P, s.get(Source, sid), "b.pdf", b"y", "application/pdf")
+    _refuse_index_start(fake)
+    run_id, execute = _sync_stage_for(session_factory, fake, sid)
+    entry = _stops_with(session_factory, run_id, execute, sid, "sync_failed")
+    assert entry["reusable"] is True
+    assert not [m for m in _run_events(session_factory, run_id) if "refused" in m]
+
+
+def test_a_run_waits_for_a_live_claim_on_uploaded_files_and_then_syncs(session_factory):
+    fake = _fake()
+    sid = _uploaded(session_factory, fake, ("a.pdf", b"x"))
+    _settle(session_factory, sid, sync_state="indexing", status="new", last_sync_at=None,
+            sync_lock_until=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=10))
+    waited = []
+    finish_syncs = _count_open_syncs_then_finish_them(session_factory, fake, [])
+
+    def the_other_start_ends(seconds):
+        waited.append(True)
+        assert len(waited) < 20      # a stuck wait fails here and does not poll for hours
+        if len(waited) == 1:
+            assert fake.started_tasks == []      # nothing starts while the claim lives
+            _settle(session_factory, sid, sync_state="idle", status="new", last_sync_at=None, sync_lock_until=None)
+        else:
+            finish_syncs(seconds)
+
+    run_id, execute = _sync_stage_for(session_factory, fake, sid, sleep=the_other_start_ends)
+    execute()
+    assert len(fake.started_tasks) == 1 and waited
+    with session_factory() as s:
+        assert s.get(Run, run_id).sources_snapshot[str(sid)]["decision"] == "clean_reindex"
