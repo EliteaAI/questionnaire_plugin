@@ -5,12 +5,15 @@ import os
 import threading
 
 import pytest
-
 from plugins.questionnaire_plugin.core.db.base import make_engine, make_session_factory
 from plugins.questionnaire_plugin.core.db.migrate import downgrade_base, upgrade_head
 from plugins.questionnaire_plugin.core.db.models import Source, SourceSync
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
-from plugins.questionnaire_plugin.core.sources.service import SourceService, SyncRunning, validate_new_source
+from plugins.questionnaire_plugin.core.sources.service import (
+    SourceService,
+    SyncRunning,
+    validate_new_source,
+)
 
 DB_URL = os.environ.get("QUESTIONNAIRE_TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.integration

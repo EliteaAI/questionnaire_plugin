@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from ..db.base import utcnow
 from ..db.models import Run, Source, SourceSync
 from ..db.scoped import scoped_get, scoped_query, scoped_select
+from ..platform.errors import PlatformError
 from ..runs import lifecycle
 from ..runs.leasing import fenced_update
 from ..runs.serialize import MAX_SOURCES_PER_RUN, UNCHANGED_DECISIONS
-from ..platform.errors import PlatformError
 from ..sources.service import (
     DECISION_ADD_ONLY,
     DECISION_CHECK_FAILED,
