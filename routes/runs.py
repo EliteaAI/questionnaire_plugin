@@ -28,6 +28,7 @@ from ..core.export.service import EXPORT_CONTENT_TYPE, build_workbook, create_ex
 from ..core.extraction.questions import LANG_CODE_RE
 from ..core.configs.service import config_labels
 from ..core.pipeline.answering import CONFIG_SETTING_KEYS, config_answer_settings
+from ..core.pipeline.config_check import REVIEW_HELD
 from ..core.pipeline.runtime import runs_bucket, settings_map
 from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
@@ -114,6 +115,35 @@ def _body(session, actor, run):
                        **config_labels(session, actor.project_id, [run]).get(run.id, {}))
     add_language_changed_at(session, actor.project_id, run.id, body)
     return body
+
+
+def _continue_after_clarification(module, session, actor, run):
+    """Continue of a run in ``waiting_clarification``; the row lock is held by the caller. The run pins the latest
+    version of its config (the answers live there) and goes back to the config check, which runs again and may ask
+    again. 409 for a cancel flag, a deleted config or context, or sources that differ from the run's own."""
+    if run.cancel_requested:
+        return _error(409, "a cancel was requested for this run")
+    config = get_live_config(session, actor.project_id, run.config_id) if run.config_id is not None else None
+    if config is None:
+        return _error(409, "the config of this run was deleted")
+    version = latest_config_version(session, actor.project_id, config)
+    if version is None:
+        return _error(409, "the config of this run has no version")
+    if version.sources and sorted(int(i) for i in version.sources) != sorted(int(i) for i in run.source_ids or []):
+        return _error(409, "the sources of the config changed; create a new run")
+    if config_deleted_contexts(session, actor.project_id, version):
+        return _error(409, "a context of the config was deleted; fix the config first")
+    _capture_credential(module, actor, run)
+    run.config_version_id = version.id
+    run.settings_snapshot = {**(run.settings_snapshot or {}), **config_answer_settings(version.answer_settings)}
+    run.status = lifecycle.CHECKING_CONFIG
+    run.stage = lifecycle.CHECKING_CONFIG
+    run.queued_at = utcnow()
+    run.error = None
+    _event(session, actor, run, "run continued after clarifications", config_version=version.version)
+    session.commit()
+    log.info("project %s: run %s continued after clarifications by user %s", actor.project_id, run.id, actor.user_id)
+    return _body(session, actor, run), 202
 
 
 class Route:
@@ -213,6 +243,9 @@ class Route:
                 # Both fields: the stage runner resumes at the stage named in run.stage, not at the status alone.
                 run.status = lifecycle.CHECKING_CONFIG
                 run.stage = lifecycle.CHECKING_CONFIG
+                # Confirm was given: the check lets the run through, also when the catalog changed since the hold.
+                # A new dict, so the JSON column sees the change.
+                run.progress = {**(run.progress or {}), REVIEW_HELD: True}
             else:
                 run.status = lifecycle.QUEUED
             run.queued_at = utcnow()
@@ -302,12 +335,16 @@ class Route:
     @web.route("/backend/runs/<int:run_id>/continue", methods=["POST"])
     def api_run_continue(self, run_id):
         """Go on after a source failed to sync: each failed source keeps its last index (``last_index``) or, with no
-        usable index, is left out (``left_out``), and the run answers from the rest. The run is marked stale."""
+        usable index, is left out (``left_out``), and the run answers from the rest. The run is marked stale.
+        A run that waits for clarification goes on at the config check with the latest version of its config, where
+        the answers are saved; the check runs again and may ask again."""
         actor = current_actor()
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)
             # The row lock orders Continue against a Cancel that arrives at the same moment.
             session.refresh(run, with_for_update=True)
+            if run.status == lifecycle.WAITING_CLARIFICATION:
+                return _continue_after_clarification(self, session, actor, run)
             if run.status != lifecycle.WAITING_USER:
                 return _error(409, f"run is {run.status}, only a run that waits for you continues")
             if run.cancel_requested:

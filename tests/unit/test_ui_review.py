@@ -178,14 +178,22 @@ const world = {
   status: 'review_pending', rows: [row(1), row(2)], total: 2, lock: mine, view: { editor_id: null, mine: false },
   groups: ['Security', 'constructor'], versionIds: { Security: [105, 106] }, contextIds: { Security: [31, 32] },
   refuse: {}, contexts: { items: [{ id: 31, name: 'Bank' }, { id: 32, name: 'Cloud' }], total: 2 }, revision: 4,
+  config: { id: 5, current_version: 1, exclusion_check: { open: 0, lines: [] } },
 }
 const scripted = (method, path) => {
   const route = path.split('?')[0]
   if (world.refuse[`${method} ${route}`]) return world.refuse[`${method} ${route}`]
   if (route === '/runs/7') return {
     id: 7, name: 'Run', status: world.status, language: 'hu', review_language: world.reviewLanguage ?? null,
-    progress: { total: 2 }, exports: [], files_count: world.filesCount ?? 0,
+    progress: { total: 2 }, exports: [], files_count: world.filesCount ?? 0, config_id: 5,
   }
+  // The config of a run that waits for clarification: its check says which lines are open.
+  if (route === '/configs/5' && method === 'GET') return world.config
+  if (route === '/configs/5/exclusions/answers') {
+    if (!world.refuse['POST /configs/5/exclusions/answers']) world.config = world.answered
+    return world.answered
+  }
+  if (route === '/runs/7/continue') return { id: 7, status: 'checking_config' }
   // The route of the review language stores the label only and answers with the run it changed.
   if (route === '/runs/7/language') {
     world.reviewLanguage = calls.at(-1).body.language
@@ -1660,16 +1668,121 @@ out({ start: button('Start run') === undefined, cancel: button('Cancel') !== und
     assert seen == {"start": True, "cancel": True}
 
 
-@pytest.mark.parametrize("status", ["waiting_user", "waiting_clarification"])
-def test_a_run_waiting_for_the_user_offers_one_cancel_to_an_editor_that_posts_it(bundle, status):
-    seen = bundle(f"""
-world.status = '{status}'
+def test_a_run_waiting_for_the_user_offers_one_cancel_to_an_editor_that_posts_it(bundle):
+    seen = bundle("""
+world.status = 'waiting_user'
 await open()
 const cancels = all('Button').filter(n => textOf(n.children) === 'Cancel').length
 await click('Cancel')
-out({{ cancels, posts: calls.filter(c => c.method === 'POST').map(c => c.path) }})
+out({ cancels, posts: calls.filter(c => c.method === 'POST').map(c => c.path) })
 """)
     assert seen == {"cancels": 1, "posts": ["/runs/7/cancel"]}
+
+
+# Scripts for the run that waits for clarification: the config of the run with two open lines, and the config after
+# the answers (one line left clear).
+CLARIFICATION_WORLD = """
+const doc = (key, name) => ({ kind: 'document', source_id: 3, key, name, score: 0.9 })
+const openLines = [
+  { position: 0, text: 'Statement of Applicability', outcome: 'clear', options: [doc('soa', 'SoA 2024')] },
+  { position: 1, text: 'policy', outcome: 'choose', options: [doc('p1', 'Policy A'), doc('p2', 'Policy B')] },
+  { position: 2, text: 'xyz', outcome: 'none', options: [] },
+]
+world.status = 'waiting_clarification'
+world.config = { id: 5, current_version: 2, exclusion_check: { open: 2, lines: openLines } }
+world.answered = { id: 5, current_version: 3, exclusion_check: { open: 0, lines: [
+  { position: 0, text: 'Statement of Applicability', outcome: 'clear', options: [doc('soa', 'SoA 2024')] },
+] } }
+const names = () => all('Button').map(n => textOf(n.children))
+const enabled = name => { const node = button(name); return Boolean(node) && !node.props.disabled }
+"""
+
+
+def test_a_waiting_run_shows_its_clear_line_with_the_match_and_asks_about_the_other_lines(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+await open()
+out({ text: textOf(), cancels: names().filter(t => t === 'Cancel').length, continues: names().filter(t => t === 'Continue').length })
+""")
+    assert "Waiting for clarification" in seen["text"]
+    assert "Statement of Applicability → SoA 2024" in seen["text"]
+    assert "Which documents does this line mean?" in seen["text"]
+    assert "Policy A" in seen["text"] and "Policy B" in seen["text"]
+    assert "No document matches this line." in seen["text"]
+    assert (seen["cancels"], seen["continues"]) == (1, 1)
+
+
+def test_continue_stays_off_while_a_line_is_open_and_posts_after_the_answers_are_saved(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+await open()
+const before = enabled('Continue')
+const picks = all('Checkbox').filter(n => n.props.size === 'small')
+await change(picks[0], true)
+const remove = all('FormControlLabel').filter(n => n.props.label === 'Remove the line')[1].children[0]
+await change(remove, true)
+await click('Save answers')
+const answer = calls.find(c => c.path === '/configs/5/exclusions/answers')
+const after = enabled('Continue')
+await click('Continue')
+out({ before, after, body: answer.body, posts: calls.filter(c => c.method === 'POST').map(c => c.path) })
+""")
+    assert seen["before"] is False and seen["after"] is True
+    assert seen["body"] == {"base_version": 2, "answers": [
+        {"position": 1, "text": "policy", "pick": [{"kind": "document", "source_id": 3, "key": "p1"}]},
+        {"position": 2, "text": "xyz", "remove": True},
+    ]}
+    assert seen["posts"] == ["/configs/5/exclusions/answers", "/runs/7/continue"]
+
+
+def test_a_line_without_a_match_can_be_written_again(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+await open()
+await change(field('check-rephrase-2'), '  Information Security Policy ')
+await click('Save answers')
+out(calls.find(c => c.path === '/configs/5/exclusions/answers').body)
+""")
+    assert seen["answers"] == [{"position": 2, "text": "xyz", "rephrase": "Information Security Policy"}]
+
+
+def test_save_answers_stays_off_with_no_choice_and_a_changed_catalog_shows_the_conflict_with_reload(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+await open()
+const idle = enabled('Save answers')
+await change(field('check-rephrase-2'), 'new text')
+world.refuse['POST /configs/5/exclusions/answers'] = { refused: 409, body: { error: 'the exclusions or the catalog changed, reload' } }
+await click('Save answers')
+out({ idle, text: textOf(), reload: enabled('Reload'), continues: enabled('Continue') })
+""")
+    assert seen["idle"] is False
+    assert "The exclusions or the catalog changed." in seen["text"]
+    assert seen["reload"] is True and seen["continues"] is False
+
+
+def test_a_waiting_run_whose_config_was_deleted_says_so_and_offers_cancel_only(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+world.refuse['GET /configs/5'] = { refused: 404, body: { error: 'config not found' } }
+await open()
+out({ text: textOf(), names: names().filter(t => t === 'Cancel' || t === 'Continue') })
+""")
+    assert "The config of this run was deleted." in seen["text"]
+    assert seen["names"] == ["Cancel"]
+
+
+def test_a_viewer_sees_the_questions_of_a_waiting_run_without_any_control(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+await open({ can_edit: false })
+out({ text: textOf(), names: names().filter(t => ['Cancel', 'Continue', 'Save answers'].includes(t)),
+  boxes: all('Checkbox').filter(n => !n.props.disabled).length, posts: calls.filter(c => c.method === 'POST').length })
+""")
+    assert "Which documents does this line mean?" in seen["text"]
+    assert (seen["names"], seen["boxes"], seen["posts"]) == ([], 0, 0)
+
+
+def test_a_waiting_run_is_not_polled(bundle):
+    seen = bundle(CLARIFICATION_WORLD + """
+await open()
+out({ timers: timers.size })
+""")
+    assert seen == {"timers": 0}
 
 
 @pytest.mark.parametrize("status", ["paused", "failed"])

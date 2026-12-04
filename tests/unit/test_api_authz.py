@@ -330,6 +330,20 @@ def test_config_routes_follow_the_access_policy(app):
     assert c.delete(base, headers=hdr(ADMIN)).status_code == 405
 
 
+def test_the_answer_route_is_for_editors_only(app):
+    c = app.test_client()
+    made = c.post("/backend/configs", json={"name": "Bank", "exclusions": [{"kind": "text", "text": "Quarterly Revenue Forecast"}]},
+                  headers=hdr(EDITOR))
+    path = f"/backend/configs/{made.get_json()['id']}/exclusions/answers"
+    body = {"base_version": 1, "answers": [{"position": 0, "text": "Quarterly Revenue Forecast", "remove": True}]}
+    assert c.post(path, json=body, headers=hdr(VIEWER)).status_code == 403
+    assert c.post(path, json=body, headers=hdr(STRANGER)).status_code == 403
+    assert c.post(path, json=body).status_code == 403
+    assert c.post(path, json=body, headers=hdr(ADMIN, project=P2)).status_code == 404
+    assert c.get(path, headers=hdr(EDITOR)).status_code == 405
+    assert c.post(path, json=body, headers=hdr(EDITOR)).status_code == 200
+
+
 def test_viewer_is_refused_to_set_a_category_column_or_file_types(app):
     c = app.test_client()
     settings = {"site_url": "https://example.sharepoint.com/sites/team", "credential": "sp-cred", "library": "Docs",

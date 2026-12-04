@@ -5,6 +5,7 @@ import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward'
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward'
 import CloseIcon from '@mui/icons-material/Close'
 import DragIndicatorIcon from '@mui/icons-material/DragIndicator'
+import ExclusionCheck from './ExclusionCheck.jsx'
 import Field from './Field.jsx'
 import { CatalogSearch } from './SourceDetail.jsx'
 import { apiPost, apiPut } from '../lib/api.js'
@@ -229,11 +230,18 @@ export default function ConfigEditor({ config, defaults, sources, contexts, canE
       <Field id="config-exclusions" label="Exclusions, one per line">
         <TextField
           id="config-exclusions" multiline minRows={3} fullWidth value={form.exclusionsText} onChange={event => set('exclusionsText', event.target.value)}
-          InputProps={{ readOnly }} placeholder="Text to keep with this config. It is stored for later use and does not change answers yet."
+          InputProps={{ readOnly }} placeholder="Name a document or a category to leave out. After you save, each line is matched against the catalogs of the sources."
           helperText={`Each line is at most ${MAX_EXCLUSION_CHARS.toLocaleString('en-US')} characters.`}
           sx={{ '& .MuiOutlinedInput-root': { height: 'auto', alignItems: 'flex-start' } }}
         />
       </Field>
+
+      {!create && (
+        <ExclusionCheck
+          configId={config.id} baseVersion={config.current_version} check={config.exclusion_check} canEdit={canEdit}
+          onAnswered={onSaved} onConflict={onConflict}
+        />
+      )}
 
       <Box sx={{ display: 'grid', gap: 1.5 }}>
         <Typography component="h2" variant="h2">Exclusions from the catalog</Typography>

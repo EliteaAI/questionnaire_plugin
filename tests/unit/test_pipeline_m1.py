@@ -9,9 +9,10 @@ from sqlalchemy import event
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
-    CatalogItem, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync,
+    CatalogItem, Config, ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync,
 )
 from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage
+from plugins.questionnaire_plugin.core.pipeline.config_check import ConfigCheckStage, RunWaitsForClarification
 from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, stage_set_by_name,
 )
@@ -476,11 +477,227 @@ def test_a_cancel_asked_during_extraction_wins_over_the_hold(session_factory):
     run_id, srv = _review_run(session_factory)
     with session_factory() as s:
         claim_run(s, "w1", lease_seconds=60, installation_max_runs=4)
-    runner = StageRunner([_CancelsDuringExtraction("extracting", lifecycle.EXTRACTING)], session_factory)
+    runner = StageRunner([_CancelsDuringExtraction("extracting", lifecycle.EXTRACTING), ConfigCheckStage()],
+                         session_factory)
     ctx = RunContext(run_id=run_id, project_id=P, session_factory=session_factory, lease=LeaseHandle("w1"), services=srv)
     assert runner.run(ctx) == lifecycle.CANCELLED
     with session_factory() as s:
         assert s.get(Run, run_id).status == lifecycle.CANCELLED
+
+
+# ------------------------------------------------------------ config check before the hold
+
+SOA = "Statement of Applicability"
+
+
+def _with_version(session_factory, run_id, src_id, exclusions, catalog=()):
+    """Pin a config version with ``exclusions`` to the run; ``catalog`` is a list of (key, name) rows of the source."""
+    with session_factory() as s:
+        config = Config(project_id=P, name="Standard", current_version=1)
+        s.add(config)
+        s.flush()
+        version = ConfigVersion(project_id=P, config_id=config.id, version=1, sources=[src_id], created_at=utcnow(),
+                                exclusions=exclusions)
+        s.add(version)
+        s.add_all(CatalogItem(project_id=P, source_id=src_id, item_key=key, kind="file", name=name)
+                  for key, name in catalog)
+        s.flush()
+        run = s.get(Run, run_id)
+        run.config_id, run.config_version_id = config.id, version.id
+        s.commit()
+        return version.id
+
+
+def _text(line=SOA):
+    return {"kind": "text", "text": line}
+
+
+def _run_events(session_factory, run_id):
+    with session_factory() as s:
+        return [(e.level, e.message) for e in s.query(RunEvent).filter_by(run_id=run_id).order_by(RunEvent.id)]
+
+
+def test_an_open_question_stops_the_run_before_answering(session_factory):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2)
+    srv = services(xlsx=xlsx)
+    run_id, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, run_id, src_id, [_text(), _text("Incident Plan")])
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert (run.status, run.stage) == (lifecycle.WAITING_CLARIFICATION, lifecycle.CHECKING_CONFIG)
+        assert run.worker_credential is None and run.lease_owner is None and run.finished_at is None
+        assert run.error == "2 exclusions of the config need an answer."
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0 and s.query(RunExport).count() == 0
+    assert _run_events(session_factory, run_id)[-1] == ("warning","2 exclusions of the config need an answer.")
+    assert _answer_calls(srv) == []
+
+
+def test_a_run_with_no_config_or_only_picks_finishes(session_factory):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2)
+    srv = services(xlsx=xlsx)
+    plain, _ = _run(session_factory, srv, xlsx)
+    assert _drive(session_factory, plain, srv) == lifecycle.FINISHED
+    srv = services(xlsx=xlsx)
+    picked, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, picked, src_id, [{"kind": "document", "source_id": src_id, "key": "a.pdf"},
+                                                    {"kind": "category", "source_id": src_id, "category": "Templates"}])
+    assert _drive(session_factory, picked, srv) == lifecycle.FINISHED
+
+
+def test_a_question_with_a_clear_match_does_not_stop_the_run(session_factory):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2)
+    srv = services(xlsx=xlsx)
+    run_id, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, run_id, src_id, [_text()], catalog=[("soa", f"Org_{SOA.replace(' ', '')}Global.pdf")])
+    runner_stages = [ConfigCheckStage(), NoopStage("answering", lifecycle.ANSWERING)]
+    assert _drive(session_factory, run_id, srv, runner_stages) == lifecycle.FINISHED
+
+
+def test_a_review_run_waits_for_the_answer_then_holds_once_and_confirm_answers_with_no_second_hold(session_factory):
+    run_id, srv = _review_run(session_factory)
+    with session_factory() as s:
+        src_id = s.get(Run, run_id).source_ids[0]
+    _with_version(session_factory, run_id, src_id, [_text()])
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    with session_factory() as s:
+        assert s.query(RunQuestion).filter_by(run_id=run_id).count() == 4
+        assert "review_held" not in s.get(Run, run_id).progress
+    # the answers live in a new version; Continue pins it and goes back to the check
+    answered = _with_version(session_factory, run_id, src_id, [{"kind": "document", "source_id": src_id, "key": "a"}])
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        assert run.config_version_id == answered
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.progress["review_held"] is True and run.progress["review_questions"] is True
+        assert run.progress["total"] == 4 and run.stage is None and run.worker_credential is None
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0
+    with session_factory() as s:
+        _confirm(s)
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    messages = [m for _, m in _run_events(session_factory, run_id)]
+    assert messages.count("questions ready for review") == 1
+
+
+def test_a_run_held_before_the_marker_existed_holds_no_second_time_after_confirm(session_factory):
+    run_id, srv = _review_run(session_factory)
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.progress = {k: v for k, v in run.progress.items() if k != "review_held"}    # held by the old code
+        s.commit()
+        _confirm(s)
+        run = s.get(Run, run_id)
+        run.progress = {**run.progress, "review_held": True}     # what the start route writes
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    assert [m for _, m in _run_events(session_factory, run_id)].count("questions ready for review") == 1
+
+
+def test_a_catalog_change_after_the_hold_does_not_stop_the_run_after_confirm(session_factory):
+    run_id, srv = _review_run(session_factory)
+    with session_factory() as s:
+        src_id = s.get(Run, run_id).source_ids[0]
+    _with_version(session_factory, run_id, src_id, [_text()], catalog=[("soa", f"{SOA}.pdf")])
+    stages = [ConfigCheckStage(), NoopStage("answering", lifecycle.ANSWERING)]
+    assert _drive(session_factory, run_id, srv, stages) == lifecycle.REVIEW_PENDING
+    with session_factory() as s:
+        s.add(CatalogItem(project_id=P, source_id=src_id, item_key="soa2", kind="file", name=f"{SOA} 2013.docx"))
+        s.commit()
+        _confirm(s)
+        run = s.get(Run, run_id)
+        run.progress = {**run.progress, "review_held": True}
+        s.commit()
+    assert _drive(session_factory, run_id, srv, stages) == lifecycle.FINISHED
+    # the same catalog without the marker is a question: the marker is what lets the run through
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        run.progress = {k: v for k, v in run.progress.items() if k not in ("review_held",)}
+        run.finished_at = None
+        s.commit()
+    with session_factory() as s:
+        s.execute(Run.__table__.update().where(Run.id == run_id).values(lease_owner=None))
+        s.commit()
+    assert _drive(session_factory, run_id, srv, [ConfigCheckStage()]) == lifecycle.WAITING_CLARIFICATION
+
+
+class _CancelsThenWaits(NoopStage):
+    def execute(self, ctx):
+        with ctx.session_factory() as s:
+            s.get(Run, ctx.run_id).cancel_requested = True
+            s.commit()
+        raise RunWaitsForClarification(1)
+
+
+def test_a_cancel_asked_during_the_check_ends_the_run_not_the_wait(session_factory):
+    run_id, srv = _review_run(session_factory)
+    stages = [_CancelsThenWaits("checking_config", lifecycle.CHECKING_CONFIG)]
+    assert _drive(session_factory, run_id, srv, stages) == lifecycle.CANCELLED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.CANCELLED and run.worker_credential is None
+
+
+def test_a_second_run_of_the_answered_config_does_not_wait(session_factory):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=1)
+    srv = services(xlsx=xlsx)
+    first, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, first, src_id, [_text()])
+    assert _drive(session_factory, first, srv) == lifecycle.WAITING_CLARIFICATION
+    srv = services(xlsx=xlsx)
+    second, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, second, src_id, [{"kind": "document", "source_id": src_id, "key": "soa"}])
+    assert _drive(session_factory, second, srv) == lifecycle.FINISHED
+
+
+def test_a_failing_check_fails_the_run_in_its_stage_and_resume_runs_it_again(session_factory, monkeypatch):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=1)
+    srv = services(xlsx=xlsx)
+    run_id, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, run_id, src_id, [_text()])
+    from plugins.questionnaire_plugin.core.pipeline import config_check
+
+    real = config_check.check_exclusions
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("catalog unreadable")
+
+    monkeypatch.setattr(config_check, "check_exclusions", broken)
+    assert _drive(session_factory, run_id, srv) == lifecycle.FAILED
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.stage == lifecycle.CHECKING_CONFIG and "unreadable" in run.error
+        run.status, run.worker_credential = lifecycle.CHECKING_CONFIG, b"fake"       # what Resume writes
+        s.commit()
+    monkeypatch.setattr(config_check, "check_exclusions", real)
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+
+
+def test_a_pause_asked_during_the_check_pauses_the_run_in_the_next_stage(session_factory):
+    class _PausesDuringCheck(ConfigCheckStage):
+        def execute(self, ctx):
+            super().execute(ctx)
+            with ctx.session_factory() as s:
+                s.get(Run, ctx.run_id).pause_reason = "user"
+                s.commit()
+
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=1)
+    srv = services(xlsx=xlsx)
+    run_id, src_id = _run(session_factory, srv, xlsx)
+    _with_version(session_factory, run_id, src_id, [{"kind": "document", "source_id": src_id, "key": "soa"}])
+    stages = stage_set_by_name("m1")
+    stages[2] = _PausesDuringCheck()
+    assert _drive(session_factory, run_id, srv, stages) == lifecycle.PAUSED
+    assert "stage checking_config finished" in [m for _, m in _run_events(session_factory, run_id)]
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.PAUSED and run.pause_reason == "user" and run.stage == "answering"
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0
 
 
 # ------------------------------------------------------------ Word questions and skipped rows

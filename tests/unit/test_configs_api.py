@@ -908,3 +908,218 @@ def test_a_new_run_takes_the_config_sources_in_the_saved_order(env):
     save(c, config_id, 1, sources=[1, two])
     again = c.post("/backend/runs", json={"name": "r", "config_id": config_id}, headers=hdr(EDITOR))
     assert again.get_json()["source_ids"] == [1, two]
+
+
+# ------------------------------------------------------------------ exclusion check and answers
+
+SOA = "Statement of Applicability"
+OFFERED = "the exclusions or the catalog changed, reload"
+
+
+def text(value):
+    return {"kind": "text", "text": value}
+
+
+def answer_call(c, config_id, base, *answers, headers=None, **extra):
+    return c.post(f"/backend/configs/{config_id}/exclusions/answers", json={"base_version": base, "answers": list(answers), **extra},
+                  headers=headers or hdr(EDITOR))
+
+
+def pick_of(source_id, key):
+    return {"kind": "document", "source_id": source_id, "key": key}
+
+
+def checked(c, config_id):
+    return config_of(c, config_id)["exclusion_check"]
+
+
+def test_a_config_read_shows_clear_choose_and_none_lines(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="soa.pdf", name="Org_StatementOfApplicabilityGlobal.pdf")
+    add_catalog(sf, 1, key="ir1.docx", name="Incident Response Plan 2013.docx")
+    add_catalog(sf, 1, key="ir2.docx", name="Incident Response Plan 2014.docx")
+    config_id = make(c, exclusions=[text(SOA), text("Incident Response Plan"), text("Quarterly Revenue Forecast")])["id"]
+    check = checked(c, config_id)
+    assert [(line["position"], line["outcome"]) for line in check["lines"]] == [(0, "clear"), (1, "choose"), (2, "none")]
+    assert check["open"] == 2 and check["lines"][0]["options"][0]["name"] == "Org_StatementOfApplicabilityGlobal.pdf"
+    assert len(check["lines"][1]["options"]) == 2 and check["lines"][2]["options"] == []
+    assert version_count(sf) == 1
+
+
+def test_a_config_with_no_version_or_no_text_line_has_no_question(env):
+    c, _, sf = env
+    empty = c.post("/backend/configs", json={"name": "Empty"}, headers=hdr(EDITOR)).get_json()
+    assert empty["exclusion_check"] == {"lines": [], "open": 0}
+    add_catalog(sf, 1, category="Policy")
+    picks = make(c, exclusions=[category()])
+    assert picks["exclusion_check"] == {"lines": [], "open": 0}
+
+
+def test_the_save_answer_carries_the_check_of_the_new_version(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="soa.pdf", name="Org_StatementOfApplicabilityGlobal.pdf")
+    config_id = make(c)["id"]
+    assert checked(c, config_id)["lines"][0]["outcome"] == "none"
+    saved = save(c, config_id, 1, exclusions=[text(SOA)]).get_json()
+    assert saved["exclusion_check"]["lines"][0]["outcome"] == "clear" and saved["exclusion_check"]["open"] == 0
+
+
+def test_a_pick_answer_writes_one_version_and_the_question_is_not_asked_again(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="a.docx", name="Statement of Applicability 2013.docx")
+    add_catalog(sf, 1, key="b.docx", name="Statement of Applicability 2014.docx")
+    add_catalog(sf, 1, key="keep.pdf", name="Keep.pdf")
+    config_id = make(c, exclusions=[pick_of(1, "keep.pdf"), text(SOA)])["id"]
+    assert checked(c, config_id)["open"] == 1
+    response = answer_call(c, config_id, 1, {"position": 1, "text": SOA, "pick": [pick_of(1, "a.docx"), pick_of(1, "b.docx")]})
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert body["current_version"] == 2 and body["latest"]["change_note"] == "clarifications answered"
+    assert body["latest"]["exclusions"] == [{**pick_of(1, "keep.pdf"), "name": "Keep.pdf"},
+                                            {**pick_of(1, "a.docx"), "name": "Statement of Applicability 2013.docx"},
+                                            {**pick_of(1, "b.docx"), "name": "Statement of Applicability 2014.docx"}]
+    assert body["exclusion_check"] == {"lines": [], "open": 0} and version_count(sf) == 2
+    assert checked(c, config_id) == {"lines": [], "open": 0}
+    assert c.get(f"/backend/configs/{config_id}/versions/1", headers=hdr(VIEWER)).get_json()["exclusions"] == [
+        {**pick_of(1, "keep.pdf"), "name": "Keep.pdf"}, text(SOA)]
+
+
+def test_a_pick_for_a_clear_line_and_a_repeated_pick_are_kept_once(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="soa.pdf", name="Statement of Applicability.pdf")
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf"), text(SOA)])["id"]
+    body = answer_call(c, config_id, 1, {"position": 1, "text": SOA, "pick": [pick_of(1, "soa.pdf")]}).get_json()
+    assert [e["key"] for e in body["latest"]["exclusions"]] == ["soa.pdf"]
+
+
+def test_a_remove_answer_drops_the_line_and_a_rephrase_is_checked_again(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="soa.pdf", name="Statement of Applicability.pdf")
+    config_id = make(c, exclusions=[text("Quarterly Revenue Forecast"), text("Unknown Thing"), EXCLUSION])["id"]
+    assert checked(c, config_id)["open"] == 3
+    body = answer_call(c, config_id, 1, {"position": 0, "text": "Quarterly Revenue Forecast", "remove": True},
+                       {"position": 1, "text": "Unknown Thing", "rephrase": "Statement of Applicability"}).get_json()
+    assert body["latest"]["exclusions"] == [text("Statement of Applicability"), EXCLUSION]
+    assert [(line["position"], line["outcome"]) for line in body["exclusion_check"]["lines"]] == [(0, "clear"), (1, "none")]
+    again = answer_call(c, config_id, 2, {"position": 1, "text": "skip the HR section", "rephrase": "Nonsense Topic"})
+    assert again.status_code == 200 and again.get_json()["current_version"] == 3
+
+
+@pytest.mark.parametrize("answers,extra", [
+    ([{"position": 0, "text": SOA}], {}),
+    ([{"position": 0, "text": SOA, "remove": True, "rephrase": "x"}], {}),
+    ([{"position": 0, "text": SOA, "remove": False}], {}),
+    ([{"position": 0, "text": SOA, "pick": []}], {}),
+    ([{"position": 0, "text": SOA, "pick": [{"kind": "text", "text": "x"}]}], {}),
+    ([{"position": 0, "text": SOA, "pick": [{"kind": "document", "source_id": 1, "key": "a", "name": "n"}]}], {}),
+    ([{"position": 0, "text": SOA, "pick": [pick_of(1, "k")] * 11}], {}),
+    ([{"position": 0, "text": SOA, "rephrase": "  "}], {}),
+    ([{"position": 0, "text": SOA, "rephrase": "a" * 2001}], {}),
+    ([{"position": 0, "text": SOA, "rephrase": "a\x00b"}], {}),
+    ([{"position": 0, "text": SOA, "rephrase": ["a"]}], {}),
+    ([{"position": 0, "text": SOA, "remove": True, "zebra": 1}], {}),
+    ([{"position": True, "text": SOA, "remove": True}], {}),
+    ([{"position": -1, "text": SOA, "remove": True}], {}),
+    ([{"position": "0", "text": SOA, "remove": True}], {}),
+    ([{"position": 0, "text": None, "remove": True}], {}),
+    ([{"position": 0, "text": SOA, "remove": True}, {"position": 0, "text": SOA, "remove": True}], {}),
+    ([], {}), ("x", {}), ([{"position": i, "text": "t", "remove": True} for i in range(201)], {}),
+    ([{"position": 0, "text": SOA, "remove": True}], {"zebra": 1}),
+    ([{"position": 0, "text": SOA, "remove": True}], {"base_version": "1"}),
+])
+def test_a_malformed_answer_is_refused_and_writes_no_version(env, answers, extra):
+    c, _, sf = env
+    config_id = make(c, exclusions=[text(SOA)])["id"]
+    body = {"base_version": 1, "answers": answers, **extra}
+    response = c.post(f"/backend/configs/{config_id}/exclusions/answers", json=body, headers=hdr(EDITOR))
+    assert response.status_code == 400, response.get_json()
+    assert version_count(sf) == 1
+
+
+def test_an_answer_that_is_not_an_object_or_has_no_body_is_refused(env):
+    c, _, _ = env
+    config_id = make(c)["id"]
+    url = f"/backend/configs/{config_id}/exclusions/answers"
+    assert c.post(url, json=[1], headers=hdr(EDITOR)).status_code == 400
+    assert c.post(url, headers=hdr(EDITOR)).status_code == 400
+
+
+def test_a_stale_base_a_changed_text_and_a_pick_no_longer_offered_are_refused(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="a.docx", name="Statement of Applicability 2013.docx")
+    add_catalog(sf, 1, key="b.docx", name="Statement of Applicability 2014.docx")
+    config_id = make(c, exclusions=[text(SOA)])["id"]
+    line = {"position": 0, "text": SOA, "pick": [pick_of(1, "a.docx")]}
+    stale = answer_call(c, config_id, 0, line)
+    assert stale.status_code == 409 and stale.get_json()["error"] == CONFLICT
+    changed = answer_call(c, config_id, 1, {**line, "text": "Statement of Applicability "})
+    assert changed.status_code == 409 and changed.get_json()["error"] == OFFERED
+    assert answer_call(c, config_id, 1, {**line, "position": 5}).status_code == 409
+    assert answer_call(c, config_id, 1, {**line, "pick": [pick_of(1, "elsewhere.docx")]}).status_code == 409
+    assert answer_call(c, config_id, 1, {**line, "pick": [{"kind": "category", "source_id": 1, "category": "Nope"}]}).status_code == 409
+    with sf() as s:
+        s.query(CatalogItem).filter(CatalogItem.item_key == "a.docx").update({"removed_at": utcnow()})
+        s.commit()
+    assert answer_call(c, config_id, 1, line).status_code == 409
+    assert version_count(sf) == 1
+
+
+def test_a_second_answer_on_the_same_base_answers_conflict(env):
+    c, _, sf = env
+    config_id = make(c, exclusions=[text("Quarterly Revenue Forecast")])["id"]
+    line = {"position": 0, "text": "Quarterly Revenue Forecast", "remove": True}
+    assert answer_call(c, config_id, 1, line).status_code == 200
+    again = answer_call(c, config_id, 1, line)
+    assert again.status_code == 409 and again.get_json()["error"] == CONFLICT and version_count(sf) == 2
+
+
+def test_an_answer_that_makes_the_list_longer_than_200_is_refused_and_writes_nothing(env):
+    c, _, sf = env
+    with sf() as s:
+        for n in range(10):
+            s.add(CatalogItem(project_id=P1, source_id=1, item_key=f"soa{n}", kind="file", name=f"Statement of Applicability {n}",
+                              metadata_={}))
+        for n in range(199):
+            s.add(CatalogItem(project_id=P1, source_id=1, item_key=f"other{n}", kind="file", name=f"Quarterly Report {n}", metadata_={}))
+        s.commit()
+    config_id = make(c, exclusions=[text(SOA)] + [document(key=f"other{n}") for n in range(199)])["id"]
+    picks = [pick_of(1, f"soa{n}") for n in range(10)]
+    response = answer_call(c, config_id, 1, {"position": 0, "text": SOA, "pick": picks})
+    assert response.status_code == 400 and response.get_json()["error"] == "exclusions must be a list of at most 200 items"
+    assert version_count(sf) == 1
+    one = answer_call(c, config_id, 1, {"position": 0, "text": SOA, "pick": picks[:1]})
+    assert one.status_code == 200 and len(one.get_json()["latest"]["exclusions"]) == 200
+
+
+def test_the_answer_route_answers_not_found_for_a_foreign_or_deleted_config(env):
+    c, _, sf = env
+    config_id = make(c, exclusions=[text("Quarterly Revenue Forecast")])["id"]
+    line = {"position": 0, "text": "Quarterly Revenue Forecast", "remove": True}
+    assert answer_call(c, 999, 1, line).status_code == 404
+    assert answer_call(c, config_id, 1, line, headers=hdr(ADMIN, project=P2)).status_code == 404
+    with sf() as s:
+        s.get(Config, config_id).is_deleted = True
+        s.commit()
+    assert answer_call(c, config_id, 1, line).status_code == 404
+    assert version_count(sf) == 1
+
+
+def test_the_text_of_another_project_catalog_is_not_offered(env):
+    c, _, sf = env
+    add_catalog(sf, 1, key="soa.pdf", name="Statement of Applicability.pdf", project=P2)
+    config_id = make(c, exclusions=[text(SOA)])["id"]
+    assert checked(c, config_id)["lines"][0]["outcome"] == "none"
+    assert answer_call(c, config_id, 1, {"position": 0, "text": SOA, "pick": [pick_of(1, "soa.pdf")]}).status_code == 409
+
+
+def test_a_deleted_source_gives_no_match_and_its_picks_stay_marked(env):
+    c, _, sf = env
+    two = add_source(sf)
+    add_catalog(sf, two, key="soa.pdf", name="Statement of Applicability.pdf")
+    config_id = make(c, sources=[1, two], exclusions=[text(SOA)])["id"]
+    assert checked(c, config_id)["open"] == 0
+    with sf() as s:
+        s.get(Source, two).is_deleted = True
+        s.commit()
+    assert checked(c, config_id)["open"] == 1
+

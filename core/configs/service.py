@@ -36,6 +36,7 @@ from ..runs import lifecycle
 from ..runs.serialize import MAX_SOURCES_PER_RUN
 from ..runs.settings_store import effective_settings
 from ..sources.service import MAX_CATEGORY_VALUE, MAX_ID
+from .check import MAX_OPTIONS, check_exclusions
 
 MAX_EXCLUSIONS = 200
 MAX_EXCLUSION_CHARS = 2000
@@ -106,12 +107,20 @@ def _exclusions(value: Any) -> list[dict[str, Any]]:
     """The exclusions of a body in their order; a catalog pick that repeats stays once, at its first place."""
     if not isinstance(value, list) or len(value) > MAX_EXCLUSIONS:
         raise ConfigError(f"exclusions must be a list of at most {MAX_EXCLUSIONS} items")
+    return _without_repeated_picks([_exclusion(entry) for entry in value])
+
+
+def _pick_identity(entry: dict[str, Any]) -> tuple[Any, ...]:
+    return (entry["kind"], entry["source_id"], entry.get("key") or entry["category"])
+
+
+def _without_repeated_picks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A catalog pick that repeats stays once, at its first place; a text entry always stays."""
     out: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
-    for entry in value:
-        item = _exclusion(entry)
+    for item in entries:
         if item["kind"] != "text":
-            ident = (item["kind"], item["source_id"], item.get("key") or item["category"])
+            ident = _pick_identity(item)
             if ident in seen:
                 continue
             seen.add(ident)
@@ -304,6 +313,116 @@ def save_config(session: Session, project_id: int, user_id: int | None, config: 
     return _write_version(session, project_id, user_id, config, values)
 
 
+MAX_ANSWER_PICKS = MAX_OPTIONS
+ANSWER_ACTIONS = ("pick", "remove", "rephrase")
+ANSWER_KEYS = frozenset({"position", "text", *ANSWER_ACTIONS})
+ANSWER_NOTE = "clarifications answered"
+ANSWER_CONFLICT_MESSAGE = "the exclusions or the catalog changed, reload"
+
+
+class AnswerConflict(Exception):
+    """An answer does not fit the current check: the line has another text, or an option is no longer offered."""
+
+
+def _answer_pick(option: Any) -> dict[str, Any]:
+    """One option by its identity: ``{kind, source_id, key}`` or ``{kind, source_id, category}``, and nothing else."""
+    bad = ConfigError("each pick is {kind: document, source_id, key} or {kind: category, source_id, category}")
+    if not isinstance(option, dict) or option.get("kind") not in ("document", "category") or "name" in option:
+        raise bad
+    try:
+        return _exclusion(option)
+    except ConfigError:
+        raise bad from None
+
+
+def _answer(entry: Any) -> dict[str, Any]:
+    """One answer with its checked action: ``pick`` a list of identities, ``remove`` true, or ``rephrase`` a new text."""
+    bad = ConfigError("each answer is {position, text} with one of pick, remove or rephrase")
+    if not isinstance(entry, dict) or set(entry) - ANSWER_KEYS:
+        raise bad
+    position, text = entry.get("position"), entry.get("text")
+    if isinstance(position, bool) or not isinstance(position, int) or not 0 <= position < MAX_EXCLUSIONS:
+        raise bad
+    if not isinstance(text, str) or len(text) > MAX_EXCLUSION_CHARS or "\x00" in text:
+        raise bad
+    actions = [name for name in ANSWER_ACTIONS if name in entry]
+    if len(actions) != 1:
+        raise bad
+    action, value = actions[0], entry[actions[0]]
+    if action == "pick":
+        if not isinstance(value, list) or not 1 <= len(value) <= MAX_ANSWER_PICKS:
+            raise ConfigError(f"pick is a list of 1 to {MAX_ANSWER_PICKS} options")
+        value = [_answer_pick(option) for option in value]
+    elif action == "remove":
+        if value is not True:
+            raise ConfigError("remove is true")
+    else:
+        value = _text(value, "rephrase", MAX_EXCLUSION_CHARS)
+        if value is None:
+            raise ConfigError(f"rephrase is text of 1 to {MAX_EXCLUSION_CHARS} characters")
+    return {"position": position, "text": text, "action": action, "value": value}
+
+
+def validate_answers(payload: Any) -> dict[str, Any]:
+    """Body of ``POST /backend/configs/<id>/exclusions/answers``: ``base_version`` and 1 to ``MAX_EXCLUSIONS`` answers,
+    each position once. The result has ``base_version`` and ``answers`` (position, text, action, value)."""
+    if not isinstance(payload, dict):
+        raise ConfigError("body must be a JSON object")
+    unknown = sorted(str(key)[:50] for key in set(payload) - {"base_version", "answers"})
+    if unknown:
+        raise ConfigError(f"unknown field in the body: {', '.join(unknown[:10])}")
+    base = payload.get("base_version")
+    if isinstance(base, bool) or not isinstance(base, int) or base < 0:
+        raise ConfigError("base_version is required: the version number the form was loaded from")
+    raw = payload.get("answers")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_EXCLUSIONS:
+        raise ConfigError(f"answers must be a list of 1 to {MAX_EXCLUSIONS} answers")
+    answers = [_answer(entry) for entry in raw]
+    if len({a["position"] for a in answers}) != len(answers):
+        raise ConfigError("each position is answered once")
+    return {"base_version": base, "answers": answers}
+
+
+def answer_exclusions(session: Session, project_id: int, user_id: int | None, config: Config, data: dict[str, Any]
+                      ) -> ConfigVersion:
+    """Write one version of the latest one with the answers laid over its exclusions.
+
+    A pick replaces the line with the picked catalog entries, a removal drops the line and a rephrase replaces its text
+    (the next check reads the new text). ``VersionConflict`` when ``base_version`` is not the current one;
+    ``AnswerConflict`` when a line has another text now or an option is not offered by the check of the current catalog;
+    ``ConfigError`` when the new list is longer than ``MAX_EXCLUSIONS``. No row is written in any of these cases.
+    """
+    latest = latest_config_version(session, project_id, config)
+    if latest is None or data["base_version"] != config.current_version:
+        raise VersionConflict
+    exclusions = list(latest.exclusions or [])
+    lines = {line["position"]: line for line in check_exclusions(session, project_id, latest)["lines"]}
+    replaced: dict[int, list[dict[str, Any]]] = {}
+    for answer in data["answers"]:
+        line = lines.get(answer["position"])
+        if line is None or line["text"] != answer["text"]:
+            raise AnswerConflict
+        if answer["action"] == "pick":
+            offered = {_pick_identity(option) for option in line["options"]}
+            if any(_pick_identity(pick) not in offered for pick in answer["value"]):
+                raise AnswerConflict
+            replaced[answer["position"]] = _checked_exclusions(session, project_id, version_source_ids(latest), answer["value"])
+        elif answer["action"] == "remove":
+            replaced[answer["position"]] = []
+        else:
+            replaced[answer["position"]] = [{"kind": "text", "text": answer["value"]}]
+    new: list[dict[str, Any]] = []
+    for position, entry in enumerate(exclusions):
+        new.extend(replaced.get(position, [entry]))
+    new = _without_repeated_picks(new)
+    if len(new) > MAX_EXCLUSIONS:
+        raise ConfigError(f"exclusions must be a list of at most {MAX_EXCLUSIONS} items")
+    values = {field: deepcopy(getattr(latest, field)) for field in COPIED_FIELDS}
+    values["exclusions"] = new
+    values["change_note"] = ANSWER_NOTE
+    return _write_version(session, project_id, user_id, config, values)
+
+
 def copy_config(session: Session, project_id: int, user_id: int | None, source: Config) -> Config:
     """A new config named ``Copy of <name>`` with the latest version of the original as its version 1 (none when it has none)."""
     copy = create_config(session, project_id, user_id, {"name": (COPY_PREFIX + source.name)[:MAX_NAME_CHARS],
@@ -344,7 +463,8 @@ def remove_source_from_configs(session: Session, project_id: int, user_id: int |
                                config_ids: list[int]) -> None:
     """Give each named config a new version that is a copy of its current one without the source.
 
-    The other sources keep their order. Exclusions are copied as they are: they hold text only and name no source.
+    The other sources keep their order. Exclusions are copied as they are: a catalog pick names its source and stays
+    in the list, and the check of the text lines never reads the rows of a deleted source.
     Raises ``VersionConflict`` when a save of the same config wins the race; the session is rolled back then.
     """
     configs = session.execute(scoped_select(Config, project_id, Config.id.in_(config_ids), Config.is_deleted.is_(False))
@@ -395,10 +515,13 @@ def version_contexts(session: Session, project_id: int, version: ConfigVersion |
 
 
 def config_detail(session: Session, project_id: int, config: Config) -> dict[str, Any]:
+    """The config with its latest version, the names of its contexts, ``missing_exclusions`` and ``exclusion_check``
+    (the lines of the text exclusions with their outcome, and the number of open questions)."""
     latest = latest_config_version(session, project_id, config)
     return {**config_to_dict(config), "latest": version_to_dict(latest) if latest else None,
             "contexts": version_contexts(session, project_id, latest),
-            "missing_exclusions": missing_exclusions(session, project_id, latest.exclusions if latest else None)}
+            "missing_exclusions": missing_exclusions(session, project_id, latest.exclusions if latest else None),
+            "exclusion_check": check_exclusions(session, project_id, latest)}
 
 
 def version_detail(session: Session, project_id: int, version: ConfigVersion) -> dict[str, Any]:

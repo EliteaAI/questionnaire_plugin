@@ -69,6 +69,35 @@ def test_only_editors_get_save_copy_and_start_run(configs):
     assert configs["actions"][1:] == [{"save": False, "copy": False, "startRun": False}] * 4
 
 
+def test_the_check_labels_a_clear_line_with_its_match_and_asks_about_the_others(configs):
+    check = configs["check"]
+    assert check["labels"] == [
+        "SoA → Statement of Applicability",
+        "P → Category: Policies (1 document), Category: Policies (12 documents)",
+        "policy", "", "no outcome",
+    ]
+    assert check["optionLabels"] == ["Category: Policies (1 document)", "Category: Policies (0 documents)", "k"]
+    assert check["questions"] == [
+        None, "Which documents does this line mean?", "No document matches this line. Remove it or write it again.",
+        "Which documents does this line mean?", None,
+    ]
+
+
+def test_the_answers_hold_one_entry_per_open_line_with_a_choice_and_the_match_identity_only(configs):
+    check = configs["check"]
+    empty = {"base_version": 4, "answers": []}
+    assert check["nothing"] == [empty] * 5
+    assert check["pickEmpty"] == check["rephraseBlank"] == check["clearIgnored"] == empty
+    assert check["pick"]["answers"] == [{"position": 2, "text": "policy", "pick": [{"kind": "document", "source_id": 3, "key": "p2"}]}]
+    assert check["category"]["answers"] == [
+        {"position": 5, "text": "Ünï", "pick": [{"kind": "category", "source_id": 4, "category": "Policies"}]}]
+    assert check["remove"]["answers"] == [{"position": 3, "text": "xyz", "remove": True}]
+    assert check["rephrase"]["answers"] == [{"position": 3, "text": "xyz", "rephrase": "Information Security Policy"}]
+    # a removal wins over a new text and a pick; the answers follow the order of the lines
+    assert check["removeWins"]["answers"] == [{"position": 3, "text": "xyz", "remove": True}]
+    assert check["order"] == [2, 3, 5]
+
+
 def test_exclusions_become_one_text_entry_per_line_and_back(configs):
     exclusions = configs["exclusions"]
     assert exclusions["split"] == [{"kind": "text", "text": text} for text in ("a", "b", "Ünï — 日本語")]

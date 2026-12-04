@@ -12,6 +12,7 @@ GET  /backend/configs/<id>/versions/<n>            one version, with ``missing_e
 GET  /backend/configs/<id>/compare?from=<n>&to=<n> the fields that differ between two versions; a context saved at
                                                    another version is "updated", not added and removed
 POST /backend/configs/<id>/copy                    copy as a new config
+POST /backend/configs/<id>/exclusions/answers      answers to the open questions of the exclusion check: a new version
 
 A version is never edited, so there is no write route on ``/versions``. The contexts of a config
 (``/backend/configs/<id>/contexts``) are in ``routes/contexts.py``. Access is decided by ``core/access.py``:
@@ -23,6 +24,9 @@ from pylon.core.tools import log, web
 
 from ..core.configs.compare import compare_versions, context_version_ids
 from ..core.configs.service import (
+    ANSWER_CONFLICT_MESSAGE,
+    AnswerConflict,
+    answer_exclusions,
     config_detail,
     copy_config,
     create_full_config,
@@ -31,6 +35,7 @@ from ..core.configs.service import (
     list_configs,
     list_versions,
     save_config,
+    validate_answers,
     validate_config_body,
     version_detail,
     version_to_dict,
@@ -131,6 +136,35 @@ class Route:
                      body["current_version"], actor.user_id)
         else:
             log.info("project %s: config %s renamed by user %s", actor.project_id, config_id, actor.user_id)
+        return body
+
+    @web.route("/backend/configs/<int:config_id>/exclusions/answers", methods=["POST"])
+    def api_config_answers(self, config_id):
+        """Answers to the open questions of the latest version: one new version where each answered line is replaced by
+        catalog picks, removed or rephrased. 409 when the base version, the text of a line or an offered option changed."""
+        actor = current_actor()
+        try:
+            data = validate_answers(_json_body())
+        except ContextError as exc:
+            return _error(400, str(exc))
+        with self.session_factory() as session:
+            config = get_live_config(session, actor.project_id, config_id)
+            if config is None:
+                return _error(404, "not found")
+            try:
+                answer_exclusions(session, actor.project_id, actor.user_id, config, data)
+            except VersionConflict:
+                return _error(409, CONFLICT_MESSAGE)
+            except AnswerConflict:
+                session.rollback()
+                return _error(409, ANSWER_CONFLICT_MESSAGE)
+            except ContextError as exc:
+                session.rollback()
+                return _error(400, str(exc))
+            session.commit()
+            body = config_detail(session, actor.project_id, config)
+        log.info("project %s: config %s answered %s clarifications as version %s by user %s", actor.project_id, config_id,
+                 len(data["answers"]), body["current_version"], actor.user_id)
         return body
 
     @web.route("/backend/configs/<int:config_id>/versions", methods=["GET"])
