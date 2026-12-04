@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import threading
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -64,6 +65,11 @@ def config_answer_settings(answer_settings: Any) -> dict[str, Any]:
     if isinstance(answer_settings.get("show_suggestions"), bool):
         out["run.show_suggestions"] = answer_settings["show_suggestions"]
     return out
+
+
+def _composed(value: object) -> str:
+    """One Unicode form: a catalog can list a name composed and the index hold it decomposed, or the reverse."""
+    return unicodedata.normalize("NFC", str(value))
 
 
 class AnsweringMisconfigured(RuntimeError):
@@ -245,13 +251,13 @@ class AnsweringStage:
         removed: dict[str, set[str]] = {}
         for source_id, key, name in scoped_query(session, CatalogItem, project_id, CatalogItem.source_id.in_(source_ids),
                                                  CatalogItem.removed_at.is_not(None)).with_entities(*columns):
-            removed.setdefault(str(source_id), set()).update((key, name))
+            removed.setdefault(str(source_id), set()).update((_composed(key), _composed(name)))
         if not removed:
             return {}
         for source_id, key, name in scoped_query(session, CatalogItem, project_id,
                                                  CatalogItem.source_id.in_([int(s) for s in removed]),
                                                  CatalogItem.removed_at.is_(None)).with_entities(*columns):
-            removed[str(source_id)].difference_update((key, name))
+            removed[str(source_id)].difference_update((_composed(key), _composed(name)))
         return {source_id: frozenset(values) for source_id, values in removed.items() if values}
 
     @staticmethod
@@ -275,19 +281,21 @@ class AnsweringStage:
         for entry in [*(frozen or []), *fresh]:
             named = entry["category"] if entry["kind"] == "category" else entry["key"]
             entries[(entry["kind"], entry["source_id"], named, entry["only"], tuple(entry["except"]))] = entry
-        categories = [e["category"] for e in entries.values() if e["kind"] == "category"]
+        by_category = [e for e in entries.values() if e["kind"] == "category"]
         members: dict[tuple[int, str], set[str]] = {}
-        if categories:
+        if by_category:
             # Removed rows count too: the index can still hold their chunks.
             category_of = CatalogItem.metadata_["category"].as_string()
-            rows = scoped_query(session, CatalogItem, project_id, category_of.in_(categories)).with_entities(
+            rows = scoped_query(session, CatalogItem, project_id,
+                                CatalogItem.source_id.in_({e["source_id"] for e in by_category}),
+                                category_of.in_({e["category"] for e in by_category})).with_entities(
                 CatalogItem.source_id, CatalogItem.item_key, CatalogItem.name, category_of)
             for source_id, key, name, category in rows:
-                members.setdefault((source_id, category), set()).update((key, name))
+                members.setdefault((source_id, category), set()).update((_composed(key), _composed(name)))
         out: dict[str, list[Excluded]] = {}
         for entry in entries.values():
             values = (members.get((entry["source_id"], entry["category"]), set()) if entry["kind"] == "category"
-                      else {value for value in (entry["key"], entry["name"]) if value})
+                      else {_composed(value) for value in (entry["key"], entry["name"]) if value})
             out.setdefault(str(entry["source_id"]), []).append(
                 Excluded(frozenset(values), entry["only"], tuple(entry["except"])))
         return out, len(entries)
@@ -317,10 +325,10 @@ class AnsweringStage:
         def document_values(hit: SearchHit, source_id: str) -> set[str]:
             """Every key and name under which a hit can be listed, with the name a reference would cite."""
             meta = hit.metadata or {}
-            values = {str(meta[name]) for name in HIT_ITEM_FIELDS if isinstance(meta.get(name), (str, int))}
+            values = {_composed(meta[name]) for name in HIT_ITEM_FIELDS if isinstance(meta.get(name), (str, int))}
             if isinstance(meta.get("source"), str):
-                values.add(meta["source"].rsplit("/", 1)[-1])
-            values.add(reference_from_hit(hit, 0, issue_names=issue_names, source_id=source_id).name)
+                values.add(_composed(meta["source"].rsplit("/", 1)[-1]))
+            values.add(_composed(reference_from_hit(hit, 0, issue_names=issue_names, source_id=source_id).name))
             return values
 
         def find(config: dict, index: str, query: str, source_id: str, held_back: set[str]) -> list[SearchHit]:

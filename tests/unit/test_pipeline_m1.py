@@ -1789,6 +1789,27 @@ def test_a_frozen_limit_stays_limited(session_factory):
     assert count == 1 and held == {"1": [_held("z", "Zeta.pdf", only="Legacy", lifted=["Policies"])]}
 
 
+COMPOSED, DECOMPOSED = "Résumé.pdf", "Résumé.pdf"
+
+
+@pytest.mark.parametrize("listed, found", [(DECOMPOSED, COMPOSED), (COMPOSED, DECOMPOSED)],
+                         ids=["listed-decomposed", "listed-composed"])
+def test_an_excluded_document_is_matched_in_either_unicode_form(session_factory, listed, found):
+    held, _ = _excluded_of(session_factory, [{"kind": "document", "source_id": 1, "key": "r", "name": listed}], [])
+    assert _filtered(_Index([_hit(name=found)]), held)("q") == []
+
+
+@pytest.mark.parametrize("meta", [{"name": DECOMPOSED}, {"source": f"https://files.example.com/{DECOMPOSED}"}],
+                         ids=["name", "source-path"])
+def test_a_removed_item_is_matched_in_either_unicode_form(session_factory, meta):
+    assert _search(session_factory, [_hit(**meta)], [_item(1, "/a/r", COMPOSED, removed=True)]) == []
+
+
+def test_a_removed_item_listed_again_in_another_unicode_form_does_not_hide_its_hit(session_factory):
+    items = [_item(1, "/old/r", COMPOSED, removed=True), _item(1, "/new/r", DECOMPOSED)]
+    assert len(_search(session_factory, [_hit(name=COMPOSED)], items)) == 1
+
+
 def test_batches_are_cut_per_sheet_only_when_asked(session_factory):
     run_id, _, _ = _check_only(session_factory, [("a.xlsx", "A"), ("a.xlsx", "A"), ("a.xlsx", "B"), ("a.xlsx", "B")],
                                lambda src: [])
