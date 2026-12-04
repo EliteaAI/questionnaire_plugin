@@ -484,7 +484,8 @@ def _match_choices(found: list[dict[str, Any]], pieces: list[GuidanceLine], excl
                    data: dict[str, Any]) -> None:
     """Refuse choices that do not fit the fresh check. Each conflict choice names one of its conflicts. Each limit
     choice names a written sheet as it is. No other choice changes a guidance text line that gets a new limit. A
-    guidance limit needs a conflict whose line can lift the exclusion. An exclusion limit names a new sheet."""
+    guidance limit needs a conflict whose line can lift the exclusion. An exclusion limit must not name the sheet
+    that its guidance line has after the ``limits`` of the body, because the conflict would stay."""
     fresh = {(c["guidance_line"], c["position"]): c for c in found}
     if any(fresh.get((c["guidance_line"], c["position"]), {}).get("guidance_text") != c["text"] for c in data["conflicts"]):
         raise AnswerConflict
@@ -496,15 +497,16 @@ def _match_choices(found: list[dict[str, Any]], pieces: list[GuidanceLine], excl
             written = entry_sheet(exclusions[index]) if index < len(exclusions) else None
         if written != limit["sheet"]:
             raise AnswerConflict
-    relimited = [pieces[limit["guidance_line"]].line for limit in data["limits"] if limit["target"] == "guidance"]
+    relimited = [(pieces[limit["guidance_line"]].line, limit["to"]) for limit in data["limits"] if limit["target"] == "guidance"]
+    new_sheets = dict(relimited)       # guidance text line -> its sheet after the limits, None for no limit
     changed = {pieces[c["guidance_line"]].line for c in data["conflicts"] if c["keep"] in ("exclusion", "limit_guidance")}
-    if len(set(relimited)) != len(relimited) or changed.intersection(relimited):
+    if len(new_sheets) != len(relimited) or changed.intersection(new_sheets):
         raise ConfigError(OVERLAP_MESSAGE)
     for choice in data["conflicts"]:
-        conflict = fresh[(choice["guidance_line"], choice["position"])]
-        if choice["keep"] == "limit_guidance" and not conflict["lifts"]:
+        if choice["keep"] == "limit_guidance" and not fresh[(choice["guidance_line"], choice["position"])]["lifts"]:
             raise ConfigError("this guidance line lifts no exclusion; keep the exclusion, keep the guidance or limit the exclusion")
-        held = conflict["sheet"]
+        piece = pieces[choice["guidance_line"]]
+        held = new_sheets.get(piece.line, piece.sheet)
         if choice["keep"] == "limit_exclusion" and held is not None and same_sheet(held, choice["sheet"]):
             raise ConfigError("the item is already limited to that sheet; name another sheet")
 
@@ -584,8 +586,8 @@ def answer_exclusions(session: Session, project_id: int, user_id: int | None, co
     exclusion, or limits one of the two to a sheet. A limit choice replaces or removes a written sheet.
     ``VersionConflict`` when ``base_version`` is not the current one; ``AnswerConflict`` when a text, a written sheet,
     a conflict or an offered option differs in the check of the current catalog. ``ConfigError`` when two choices
-    disagree or a new value is too long. Also when a guidance limit would lift nothing, or an exclusion limit keeps
-    the sheet of the exclusion. No row is written in any of these cases.
+    disagree or a new value is too long. Also when a guidance limit would lift nothing, or an exclusion limit names
+    the sheet that its guidance line has after the limits. No row is written in any of these cases.
     """
     latest = latest_config_version(session, project_id, config)
     if latest is None or data["base_version"] != config.current_version:

@@ -1226,12 +1226,14 @@ def test_limiting_the_guidance_gives_the_sentence_its_own_line(env):
     (pick_of(1, "soa.pdf"), CITE, CITE),
     (category(value="Templates"), "Use the templates.", "Use the templates."),
     (pick_of(1, "soa.pdf"), f"[Sheet: Ops] {CITE}", CITE),
-    ({**pick_of(1, "soa.pdf"), "sheet": "Ops"}, f"[Sheet: Ops] {FULL}", FULL)],
-    ids=["partial-name", "category", "limited-line-partial-name", "limited-exclusion"])
+    ({**pick_of(1, "soa.pdf"), "sheet": "Ops"}, f"[Sheet: Ops] {FULL}", FULL),
+    (category(value="Templates"), "Use the Salary Table.", "Use the Salary Table.")],
+    ids=["partial-name", "category", "limited-line-partial-name", "limited-exclusion", "document-of-the-category"])
 def test_a_guidance_limit_that_would_lift_nothing_is_shown_and_refused(env, entry, guidance, line):
     c, _, sf = env
     two_documents(sf)
     add_catalog(sf, 1, key="rules.docx", name="Access Rules.docx", category="Templates")
+    add_catalog(sf, 1, key="salary.pdf", name="Salary Table.pdf", category="Templates")
     config_id = make(c, exclusions=[entry], guidance=guidance)["id"]
     assert [(found["guidance_text"], found["lifts"]) for found in checked(c, config_id)["conflicts"]] == [(line, False)]
     refused(decide(c, config_id, 1, conflicts=[choice(0, 0, line, "limit_guidance", sheet="Legacy")]), LIFTS_NOTHING)
@@ -1329,6 +1331,42 @@ def test_a_limit_to_the_sheet_the_item_already_has_is_refused_and_writes_no_vers
     two_documents(sf)
     config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}], guidance=f"[Sheet: Ops] {CITE}")["id"]
     refused(decide(c, config_id, 1, conflicts=[choice(0, 0, CITE, keep, sheet=sheet)]), message)
+    assert version_count(sf) == 1
+
+
+@pytest.mark.parametrize(("to", "sheet", "prefix"), [("HR", " ops ", "[Sheet: HR] "), (None, "Ops", "")],
+                         ids=["moved-line", "unlimited-line"])
+def test_an_exclusion_can_take_the_sheet_that_the_guidance_line_leaves_in_the_same_body(env, to, sheet, prefix):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}], guidance=f"[Sheet: Ops] Be brief. {CITE}")["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "limit_exclusion", sheet=sheet)],
+                   limits=[limit_of("guidance", 0, "Ops", to)])
+    assert body["latest"]["guidance"] == f"{prefix}Be brief. {CITE}"
+    assert body["latest"]["exclusions"] == [stored(sheet=sheet.strip())] and version_count(sf) == 2
+    assert checked(c, config_id)["conflicts"] == []
+
+
+@pytest.mark.parametrize(("held", "limits", "sheet"), [
+    ({"sheet": "Ops"}, [limit_of("guidance", 0, "Ops", "HR")], "hr"),
+    ({}, [], "ops"),
+    ({}, [limit_of("guidance", 0, "Ops", "HR")], "HR")],
+    ids=["both-limited-moved-line", "unlimited-exclusion", "unlimited-exclusion-moved-line"])
+def test_an_exclusion_limit_to_the_sheet_the_guidance_line_will_have_is_refused(env, held, limits, sheet):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), **held}], guidance=f"[Sheet: Ops] Be brief. {CITE}")["id"]
+    refused(decide(c, config_id, 1, conflicts=[choice(1, 0, CITE, "limit_exclusion", sheet=sheet)], limits=limits),
+            "the item is already limited to that sheet")
+    assert version_count(sf) == 1
+
+
+def test_a_guidance_limit_to_the_new_sheet_of_a_limited_exclusion_is_refused(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}], guidance=f"[Sheet: Ops] {FULL}")["id"]
+    refused(decide(c, config_id, 1, conflicts=[choice(0, 0, FULL, "limit_guidance", sheet="HR")],
+                   limits=[limit_of("exclusion", 0, "Ops", "HR")]), LIFTS_NOTHING)
     assert version_count(sf) == 1
 
 
