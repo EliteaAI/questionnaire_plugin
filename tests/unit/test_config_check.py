@@ -3,6 +3,7 @@
 import random
 import string
 import time
+import tracemalloc
 
 import pytest
 from plugins.questionnaire_plugin.core.configs import check as check_module
@@ -270,6 +271,19 @@ def test_200_lines_that_repeat_a_common_word_against_50000_rows_are_under_2_seco
     result = check_lines([(position, text.strip()) for position in range(200)], rows)
     assert time.perf_counter() - started < 2.0
     assert len(result) == 200
+
+
+def test_many_distinct_lines_with_many_matches_do_not_hold_every_ranking_in_memory():
+    rows = [row(f"Policy Report Annex{n}.docx", key=f"k{n}") for n in range(20000)]
+    wanted = [(position, f"policy qx{chr(97 + position // 26)}{chr(97 + position % 26)}vz") for position in range(60)]
+    tracemalloc.start()
+    try:
+        result = check_lines(wanted, rows)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert all(line["outcome"] == "choose" and len(line["options"]) == 10 for line in result)
+    assert peak < 40_000_000
 
 
 def test_a_repeated_word_gives_the_outcome_and_score_of_the_line_with_each_word_once():

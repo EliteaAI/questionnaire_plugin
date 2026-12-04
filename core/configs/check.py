@@ -8,6 +8,7 @@ is read, so a sync that changes a catalog changes the result.
 
 from __future__ import annotations
 
+import heapq
 import re
 import unicodedata
 from bisect import bisect_right
@@ -219,12 +220,13 @@ def check_lines(lines: list[tuple[int, str]], rows: list[CatalogRow]) -> list[di
     """The outcome of each ``(position, text)`` line against the live catalog ``rows``, in the order of ``lines``.
 
     A category match wins over document matches and is clear, with a pick per source and its document count.
-    Lines with equal words share one ranking inside a call.
+    Lines with equal words share one ranking inside a call; the call keeps only the best ``MAX_OPTIONS`` matches and
+    the match count of each distinct word list, never the full ranking.
     """
     index = _Index(rows)
     groups = _category_groups(rows)
     out = []
-    ranked: dict[tuple[str, ...], list[tuple[float, CatalogRow]]] = {}
+    ranked: dict[tuple[str, ...], tuple[list[tuple[float, CatalogRow]], int]] = {}
     for position, text in lines:
         # A line loses its ending only when a live name has that extension: "ASP.NET" keeps its "NET".
         ending = _EXTENSION.search(unicodedata.normalize("NFKC", text))
@@ -237,13 +239,15 @@ def check_lines(lines: list[tuple[int, str]], rows: list[CatalogRow]) -> list[di
             continue
         key = tuple(words)
         if key not in ranked:       # an equal word list is ranked once per call
-            ranked[key] = sorted(((score, rows[i]) for i, score in index.scores(words).items() if score >= NEAR_SCORE - _EPSILON),
-                                 key=lambda pair: (-pair[0], pair[1].name.casefold(), pair[1].source_id, pair[1].key))
-        scored = ranked[key]
-        options = [_document_option(row, score) for score, row in scored[:MAX_OPTIONS]]
-        if not scored:
+            matches = [(score, rows[i]) for i, score in index.scores(words).items() if score >= NEAR_SCORE - _EPSILON]
+            best = heapq.nsmallest(MAX_OPTIONS, matches,
+                                   key=lambda pair: (-pair[0], pair[1].name.casefold(), pair[1].source_id, pair[1].key))
+            ranked[key] = (best, len(matches))
+        scored, total = ranked[key]
+        options = [_document_option(row, score) for score, row in scored]
+        if not total:
             out.append(_line(position, text, "none", []))
-        elif len(scored) == 1 and scored[0][0] >= HIGH_SCORE - _EPSILON:
+        elif total == 1 and scored[0][0] >= HIGH_SCORE - _EPSILON:
             out.append(_line(position, text, "clear", options))
         else:
             out.append(_line(position, text, "choose", options))
