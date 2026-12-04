@@ -125,6 +125,44 @@ def test_a_source_that_is_being_refreshed_is_left_alone_and_another_source_is_ta
     assert [state for state, _ in _states(session_factory)] == ["running", "due", "running"]
 
 
+@pytest.mark.parametrize("map_state", ["due", "running"])
+@pytest.mark.parametrize("opened", ["running", "finalising", "listing"])
+def test_a_source_with_an_open_sync_is_not_claimed_until_the_sync_ends(session_factory, opened, map_state):
+    lapsed = utcnow() - dt.timedelta(seconds=MAP_LEASE_SECONDS + 1)
+    with session_factory() as s:
+        syncing, free = _source(s, "syncing"), _source(s, "free")
+        waiting = _row(s, syncing, map_state, lapsed if map_state == "running" else None)
+        other = _row(s, free)
+        if opened == "listing":
+            source = s.get(Source, syncing)
+            source.sync_state, source.sync_lock_until = "indexing", utcnow() + dt.timedelta(minutes=5)
+        else:
+            s.add(SourceSync(project_id=P, source_id=syncing, trigger="manual", status=opened, started_at=utcnow()))
+        s.commit()
+    assert _claim(session_factory).sync_id == other
+    assert _claim(session_factory) is None
+    assert _states(session_factory)[0] == (map_state, b"sealed")
+    with session_factory() as s:
+        # A listing whose lock ran out and a sync that failed are over, although the source did not return to idle.
+        if opened == "listing":
+            s.get(Source, syncing).sync_lock_until = utcnow() - dt.timedelta(seconds=1)
+        else:
+            s.query(SourceSync).filter_by(status=opened, source_id=syncing, map_state=None).one().status = "failed"
+            s.get(Source, syncing).sync_state = "error"
+        s.commit()
+    assert _claim(session_factory).sync_id == waiting
+
+
+def test_a_deleted_source_is_claimed_although_a_sync_of_it_never_ended(session_factory):
+    with session_factory() as s:
+        sid = _source(s)
+        due = _row(s, sid)
+        s.add(SourceSync(project_id=P, source_id=sid, trigger="manual", status="running", started_at=utcnow()))
+        s.get(Source, sid).is_deleted = True
+        s.commit()
+    assert _claim(session_factory).sync_id == due
+
+
 def test_a_refresh_whose_worker_stopped_renewing_is_claimed_again(session_factory):
     with session_factory() as s:
         stale = _row(s, _source(s), "running", utcnow() - dt.timedelta(seconds=MAP_LEASE_SECONDS + 1))

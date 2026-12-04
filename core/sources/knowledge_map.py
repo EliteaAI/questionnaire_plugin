@@ -32,7 +32,7 @@ from ..db.models import (
     Topic,
     TopicChunk,
 )
-from ..db.scoped import new_scoped, scoped_get, scoped_query
+from ..db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..pipeline.stages import RunPaused
 from ..platform.client import SearchHit
 from ..platform.errors import CredentialExpired, PlatformError
@@ -52,6 +52,7 @@ from .service import (
     SOURCE_TYPE_JIRA,
     SOURCE_TYPE_SHAREPOINT,
     SOURCE_TYPE_UPLOADED_FILES,
+    is_syncing,
     toolkit_config_for,
 )
 
@@ -182,9 +183,12 @@ def _claimed_sync(session: Session, claim: MapClaim) -> SourceSync:
     return sync
 
 
-def _renew(session: Session, claim: MapClaim) -> None:
+def _renew(session: Session, claim: MapClaim) -> dt.datetime:
+    """Move the lease of the claimed row on and return the new time. The caller copies it to the claim only after
+    its commit: after a rollback the claim must still match the row, or the refresh cannot end it."""
     sync = _claimed_sync(session, claim)
-    claim.claimed_at = sync.map_claimed_at = utcnow()
+    sync.map_claimed_at = renewed = utcnow()
+    return renewed
 
 
 def _drop_topics(session: Session, project_id: int, item_ids: Sequence[int]) -> None:
@@ -194,8 +198,9 @@ def _drop_topics(session: Session, project_id: int, item_ids: Sequence[int]) -> 
 
 
 def _forget_removed_items(session: Session, project_id: int, source_id: int) -> None:
+    # Locked until the commit: the rewrite below must not replace metadata that a sync writes in the meantime.
     removed = scoped_query(session, CatalogItem, project_id, CatalogItem.source_id == source_id,
-                           CatalogItem.removed_at.is_not(None)).all()
+                           CatalogItem.removed_at.is_not(None)).with_for_update().all()
     ids = [item.id for item in removed]
     if not ids:
         return
@@ -215,11 +220,16 @@ def _is_current(item: CatalogItem, version: int) -> bool:
 
 
 def _write_item(session: Session, claim: MapClaim, read: CatalogItem, topics: Sequence[ExtractedTopic],
-                relations: Mapping[tuple[int, str], float], built: dict[str, Any]) -> None:
+                relations: Mapping[tuple[int, str], float], built: dict[str, Any]) -> bool:
+    """Replace the topics and links of the item. ``False``, with nothing written, if it has another version by now."""
     project_id = claim.project_id
-    item = scoped_get(session, CatalogItem, project_id, read.id)
+    # Locked until the commit: the map key is merged into the metadata, and a sync rewrites the same column.
+    item = session.execute(scoped_select(CatalogItem, project_id, CatalogItem.id == read.id)
+                           .with_for_update()).scalar_one_or_none()
     if item is None or item.removed_at is not None:
-        return
+        return True
+    if item.version != read.version:
+        return False
     _drop_topics(session, project_id, [item.id])
     for found in topics:
         topic = new_scoped(Topic, project_id, item_id=item.id, label=found.label, summary=found.summary,
@@ -235,6 +245,7 @@ def _write_item(session: Session, claim: MapClaim, read: CatalogItem, topics: Se
                                confidence=confidence, source_sync_id=claim.sync_id)
                     for (target, kind), confidence in relations.items())
     item.metadata_ = {**(item.metadata_ or {}), "map": built}
+    return True
 
 
 def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> tuple[str, str | None]:
@@ -250,6 +261,10 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
         settings = {row["key"]: row["value"] for row in effective_settings(session, project_id)}
         items = scoped_query(session, CatalogItem, project_id, CatalogItem.source_id == source.id,
                              CatalogItem.removed_at.is_(None)).order_by(CatalogItem.id).all()
+        # Asked after the items are read: a sync that wrote one of these versions is already visible as open.
+        if is_syncing(source) or scoped_query(session, SourceSync, project_id, SourceSync.source_id == source.id,
+                                              SourceSync.status.in_(("running", "finalising"))).first() is not None:
+            return MAP_SKIPPED, "a newer sync of the source is running"
         session.expunge_all()        # read once; each write loads its own rows again
     prompt = settings["prompt.topics"]
     tally.prompt_version = version = prompt_version(prompt)
@@ -284,11 +299,10 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
             extraction = extract_topics(llm, model, prompt, usable, max_topics, name=item.name)
             tally.cost.add(extraction.cost)
         with session_factory() as session:
-            _renew(session, claim)
+            renewed = _renew(session, claim)
+            failure = None
             if extraction is None or extraction.error:
-                tally.items_failed += 1       # left as it was, so the next refresh reads it again
-                log.warning("map refresh of sync %s: item %s was not refreshed: %s", claim.sync_id, item.id,
-                            extraction.error if extraction else NO_CHUNKS)
+                failure = extraction.error if extraction else NO_CHUNKS
             else:
                 metadata = item.metadata_ or {}
                 labels = {key: metadata[key] for key in ("parent_id", "parent", "components") if metadata.get(key)}
@@ -296,10 +310,16 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
                 if section:
                     labels["section_path"] = section
                 relations = build_relations(item.id, metadata, chunks, by_key, by_doc_id, by_url)
-                _write_item(session, claim, item, extraction.topics, relations,
-                            {"version": item.version, "prompt_version": version, **labels})
-                tally.items_refreshed += 1
+                if not _write_item(session, claim, item, extraction.topics, relations,
+                                   {"version": item.version, "prompt_version": version, **labels}):
+                    failure = "it got another version while it was read"
             session.commit()
+        claim.claimed_at = renewed
+        if failure is None:
+            tally.items_refreshed += 1
+        else:
+            tally.items_failed += 1       # left as it was, so the next refresh reads it again
+            log.warning("map refresh of sync %s: item %s was not refreshed: %s", claim.sync_id, item.id, failure)
     return MAP_DONE, None
 
 
@@ -347,7 +367,8 @@ def refresh_source_map(session_factory, claim: MapClaim, platform, llm) -> dict[
     """Bring the map of the claimed source up to date and write the report; ``None`` if the claim was taken over.
 
     Only items whose version or topic prompt differs from what the map was built from are read and sent to the
-    model. A sign-in that ends or a source that asks for its own sign-in leaves the refresh ``waiting``.
+    model. A sign-in that ends or a source that asks for its own sign-in leaves the refresh ``waiting``. A sync of
+    the source that is open when the items are read leaves it ``skipped``.
     """
     tally = _Tally()
     try:
@@ -392,7 +413,9 @@ def claim_map_refresh(session: Session, *, now: dt.datetime | None = None) -> Ma
     """Claim the newest due refresh of one source, or one whose worker stopped renewing it. Caller commits.
 
     The source row is locked first, so two workers never claim two refreshes of one source. Older due rows of the
-    source are marked ``skipped``: the newest one covers them.
+    source are marked ``skipped``: the newest one covers them. A source with an open sync (a listing, or a sync that
+    is not finalised) is left alone and its rows stay as they are. A deleted source is claimed all the same, so its
+    refresh ends and drops the sign-in.
     """
     now = now or utcnow()
     expired = now - dt.timedelta(seconds=MAP_LEASE_SECONDS)
@@ -401,9 +424,16 @@ def claim_map_refresh(session: Session, *, now: dt.datetime | None = None) -> Ma
     waiting = session.execute(select(SourceSync.source_id).where(claimable)
                               .group_by(SourceSync.source_id).order_by(func.min(SourceSync.id))).scalars().all()
     for source_id in waiting:
-        locked = session.execute(select(Source.id).where(Source.id == source_id)
-                                 .with_for_update(skip_locked=True, key_share=True)).scalar_one_or_none()
-        if locked is None:
+        source = session.execute(select(Source).where(Source.id == source_id)
+                                 .with_for_update(skip_locked=True, key_share=True)
+                                 .execution_options(populate_existing=True)).scalar_one_or_none()
+        if source is None:
+            continue
+        # A sync writes the new versions to the catalog before the index has them: a refresh now would read the old
+        # chunks and record them as the new versions.
+        if not source.is_deleted and (is_syncing(source) or scoped_query(
+                session, SourceSync, source.project_id, SourceSync.source_id == source_id,
+                SourceSync.status.in_(("running", "finalising"))).first() is not None):
             continue
         # Read without a lock: a running row that its worker is renewing right now is missing from the locked rows.
         running = session.execute(select(SourceSync.id).where(

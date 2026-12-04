@@ -22,6 +22,7 @@ from plugins.questionnaire_plugin.core.platform.errors import (
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient
 from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
+from plugins.questionnaire_plugin.core.sources import knowledge_map
 from plugins.questionnaire_plugin.core.sources.knowledge_map import (
     EXPIRED_SIGN_IN,
     MAX_CHUNK_ID,
@@ -357,6 +358,59 @@ def test_the_claim_is_renewed_after_each_item(session_factory):
 
     _refresh(session_factory, platform, source_id, _llm(answer))
     assert seen[0] < seen[1] < seen[2]
+
+
+def test_an_item_the_database_refuses_ends_the_refresh_as_failed_and_drops_the_sign_in(session_factory, monkeypatch):
+    platform = MapPlatform()
+    source_id = _source(session_factory, platform, {"a.txt": {}})
+    # A relation with no kind is refused when the item is committed, after the claim was renewed in that transaction.
+    monkeypatch.setattr(knowledge_map, "build_relations", lambda item_id, *_: {(item_id, None): 1.0})
+    claim, report = _refresh(session_factory, platform, source_id)
+    assert report is not None and (report["state"], report["topics"], report["items_refreshed"]) == ("failed", 0, 0)
+    with session_factory() as s:
+        sync = s.get(SourceSync, claim.sync_id)
+        assert (sync.map_state, sync.map_credential) == ("failed", None)
+
+
+def test_an_item_that_got_another_version_while_it_was_read_is_not_written(session_factory):
+    platform = MapPlatform()
+    source_id = _source(session_factory, platform, {"a.txt": {}, "b.txt": {}})
+
+    def answer(messages):
+        if "a.txt" in messages[1]["content"]:
+            with session_factory() as s:
+                item = _item(s, "a.txt")
+                item.version, item.metadata_ = "v2", {"doc_id": "new"}
+                s.commit()
+        return _answer(messages)
+
+    _, report = _refresh(session_factory, platform, source_id, _llm(answer))
+    # Counted as left out, so a later sync marks a refresh as due even when it changes nothing itself.
+    assert (report["state"], report["items_refreshed"], report["items_failed"], report["topics"]) == ("done", 1, 1, 1)
+    with session_factory() as s:
+        assert _topics(s, "a.txt") == [] and _item(s, "a.txt").metadata_ == {"doc_id": "new"}
+
+
+@pytest.mark.parametrize("opened", ["running", "finalising", "listing"])
+def test_a_sync_that_opens_after_the_claim_leaves_the_refresh_skipped(session_factory, opened):
+    platform, llm = MapPlatform(), _llm()
+    source_id = _source(session_factory, platform, {"a.txt": {}})
+    claim = _due(session_factory, source_id)
+    with session_factory() as s:
+        if opened == "listing":
+            source = s.get(Source, source_id)
+            source.sync_state, source.sync_lock_until = "indexing", utcnow() + dt.timedelta(minutes=5)
+        else:
+            s.add(SourceSync(project_id=P, source_id=source_id, trigger="manual", status=opened, started_at=utcnow()))
+        s.commit()
+    platform.calls.clear()
+    report = refresh_source_map(session_factory, claim, platform, llm)
+    assert (report["state"], report["reason"]) == ("skipped", "a newer sync of the source is running")
+    assert platform.calls == [] and llm.calls == []
+    with session_factory() as s:
+        sync = s.get(SourceSync, claim.sync_id)
+        assert (sync.map_state, sync.map_credential) == ("skipped", None)
+        assert s.get(Source, source_id).last_sync_report["map"]["state"] == "skipped"
 
 
 def test_a_refresh_that_was_taken_over_writes_nothing(session_factory):
