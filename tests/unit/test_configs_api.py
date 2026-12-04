@@ -914,6 +914,7 @@ def test_a_new_run_takes_the_config_sources_in_the_saved_order(env):
 
 SOA = "Statement of Applicability"
 OFFERED = "the exclusions or the catalog changed, reload"
+NOTHING_OPEN = {"lines": [], "conflicts": [], "limits": [], "open": 0}
 
 
 def text(value):
@@ -949,10 +950,10 @@ def test_a_config_read_shows_clear_choose_and_none_lines(env):
 def test_a_config_with_no_version_or_no_text_line_has_no_question(env):
     c, _, sf = env
     empty = c.post("/backend/configs", json={"name": "Empty"}, headers=hdr(EDITOR)).get_json()
-    assert empty["exclusion_check"] == {"lines": [], "open": 0}
+    assert empty["exclusion_check"] == NOTHING_OPEN
     add_catalog(sf, 1, category="Policy")
     picks = make(c, exclusions=[category()])
-    assert picks["exclusion_check"] == {"lines": [], "open": 0}
+    assert picks["exclusion_check"] == NOTHING_OPEN
 
 
 def test_the_save_answer_carries_the_check_of_the_new_version(env):
@@ -978,8 +979,8 @@ def test_a_pick_answer_writes_one_version_and_the_question_is_not_asked_again(en
     assert body["latest"]["exclusions"] == [{**pick_of(1, "keep.pdf"), "name": "Keep.pdf"},
                                             {**pick_of(1, "a.docx"), "name": "Statement of Applicability 2013.docx"},
                                             {**pick_of(1, "b.docx"), "name": "Statement of Applicability 2014.docx"}]
-    assert body["exclusion_check"] == {"lines": [], "open": 0} and version_count(sf) == 2
-    assert checked(c, config_id) == {"lines": [], "open": 0}
+    assert body["exclusion_check"] == NOTHING_OPEN and version_count(sf) == 2
+    assert checked(c, config_id) == NOTHING_OPEN
     assert c.get(f"/backend/configs/{config_id}/versions/1", headers=hdr(VIEWER)).get_json()["exclusions"] == [
         {**pick_of(1, "keep.pdf"), "name": "Keep.pdf"}, text(SOA)]
 
@@ -1122,4 +1123,292 @@ def test_a_deleted_source_gives_no_match_and_its_picks_stay_marked(env):
         s.get(Source, two).is_deleted = True
         s.commit()
     assert checked(c, config_id)["open"] == 1
+
+
+# ------------------------------------------------------------------ guidance conflicts and sheet limits
+
+PLAN = "Incident Response Plan.docx"
+CITE = "Use the Statement of Applicability."
+OVERLAP = "two choices of the body change the same item"
+
+
+def two_documents(sf):
+    add_catalog(sf, 1, key="soa.pdf", name="Org_StatementOfApplicabilityGlobal.pdf")
+    add_catalog(sf, 1, key="ir.docx", name=PLAN)
+
+
+def stored(key="soa.pdf", **extra):
+    name = {"soa.pdf": "Org_StatementOfApplicabilityGlobal.pdf", "ir.docx": PLAN}[key]
+    return {**pick_of(1, key), "name": name, **extra}
+
+
+def choice(line, position, text_, keep, **extra):
+    return {"guidance_line": line, "position": position, "text": text_, "keep": keep, **extra}
+
+
+def limit_of(target, index, sheet, to):
+    return {"target": target, ("guidance_line" if target == "guidance" else "position"): index, "sheet": sheet, "to": to}
+
+
+def decide(c, config_id, base, **lists):
+    return c.post(f"/backend/configs/{config_id}/exclusions/answers", json={"base_version": base, **lists}, headers=hdr(EDITOR))
+
+
+def decided(c, config_id, base, **lists):
+    response = decide(c, config_id, base, **lists)
+    assert response.status_code == 200, response.get_json()
+    return response.get_json()
+
+
+def test_a_config_read_shows_a_guidance_conflict(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=f"Answer briefly. {CITE}")["id"]
+    check = checked(c, config_id)
+    assert check["limits"] == [] and check["lines"] == [] and check["open"] == 1
+    assert check["conflicts"] == [{"guidance_line": 1, "guidance_text": CITE, "position": 0,
+                                   "exclusion": "Org_StatementOfApplicabilityGlobal.pdf",
+                                   "name": "Org_StatementOfApplicabilityGlobal.pdf", "sheet": None}]
+
+
+def test_keeping_the_exclusion_cuts_the_guidance_sentence(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=f"Answer briefly.  {CITE} Be exact.\nStay polite.")["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "exclusion")])
+    assert body["latest"]["guidance"] == "Answer briefly. Be exact.\nStay polite."
+    assert body["latest"]["exclusions"] == [stored()] and body["latest"]["change_note"] == "clarifications answered"
+    assert checked(c, config_id)["open"] == 0 and version_count(sf) == 2
+
+
+def test_keeping_the_guidance_removes_the_exclusion(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf"), EXCLUSION], guidance=CITE)["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(0, 0, CITE, "guidance")])
+    assert body["latest"]["exclusions"] == [EXCLUSION] and body["latest"]["guidance"] == CITE
+    assert body["exclusion_check"]["conflicts"] == [] and version_count(sf) == 2
+
+
+def test_cutting_the_only_guidance_line_stores_no_guidance(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=CITE)["id"]
+    assert decided(c, config_id, 1, conflicts=[choice(0, 0, CITE, "exclusion")])["latest"]["guidance"] is None
+
+
+@pytest.mark.parametrize(("entry", "expected"), [
+    (text(SOA), text(f"[Sheet: Legacy] {SOA}")),
+    (text(f"[sheet:  ] {SOA}"), text(f"[Sheet: Legacy] [sheet:  ] {SOA}")),
+    (pick_of(1, "soa.pdf"), stored(sheet="Legacy"))])
+def test_limiting_the_exclusion_writes_the_sheet_on_it(env, entry, expected):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[entry], guidance=CITE)["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(0, 0, CITE, "limit_exclusion", sheet=" Legacy ")])
+    assert body["latest"]["exclusions"] == [expected] and body["latest"]["guidance"] == CITE
+    assert checked(c, config_id)["conflicts"] == []
+
+
+def test_limiting_the_guidance_gives_the_sentence_its_own_line(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=f"Be brief. {CITE} Cite sources.\nKeep it short.")["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "limit_guidance", sheet="Legacy")])
+    assert body["latest"]["guidance"] == f"Be brief.\n[Sheet: Legacy] {CITE}\nCite sources.\nKeep it short."
+    assert body["latest"]["exclusions"] == [stored()] and body["exclusion_check"]["conflicts"] == []
+
+
+def test_the_rest_of_a_limited_guidance_line_keeps_its_old_sheet(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}],
+                     guidance=f"[Sheet: Ops] Be brief. {CITE} Cite sources.")["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "limit_guidance", sheet="Legacy")])
+    assert body["latest"]["guidance"] == f"[Sheet: Ops] Be brief.\n[Sheet: Legacy] {CITE}\n[Sheet: Ops] Cite sources."
+    assert body["exclusion_check"]["conflicts"] == []
+
+
+def test_a_limits_answer_replaces_or_removes_a_written_sheet(env):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Legacy"}, text("[Sheet: Old] Unknown Thing"),
+                                    text("[Sheet: Alone]")], guidance="[Sheet: Gone] Be brief.\n[Sheet: Ops] Be exact.")["id"]
+    wrong = decide(c, config_id, 1, limits=[limit_of("exclusion", 0, "legacy", None)])
+    assert wrong.status_code == 409 and wrong.get_json()["error"] == OFFERED
+    for target, index in (("exclusion", 7), ("guidance", 7)):
+        assert decide(c, config_id, 1, limits=[limit_of(target, index, "Legacy", None)]).status_code == 409
+    assert version_count(sf) == 1
+    body = decided(c, config_id, 1, limits=[
+        limit_of("guidance", 0, "Gone", "Access Control"), limit_of("guidance", 1, "Ops", None),
+        limit_of("exclusion", 0, "Legacy", None), limit_of("exclusion", 1, "Old", "New"), limit_of("exclusion", 2, "Alone", None)])
+    assert body["latest"]["guidance"] == "[Sheet: Access Control] Be brief.\nBe exact."
+    assert body["latest"]["exclusions"] == [stored(), text("[Sheet: New] Unknown Thing")]
+
+
+@pytest.mark.parametrize(("base", "lists"), [
+    (0, {"conflicts": [choice(0, 0, CITE, "exclusion")]}),
+    (1, {"conflicts": [choice(0, 0, "Use the Statement.", "exclusion")]}),
+    (1, {"conflicts": [choice(1, 0, CITE, "exclusion")]}),
+    (1, {"conflicts": [choice(0, 5, CITE, "guidance")]})])
+def test_a_stale_base_or_a_conflict_that_is_not_there_answers_conflict(env, base, lists):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=CITE)["id"]
+    response = decide(c, config_id, base, **lists)
+    assert response.status_code == 409 and response.get_json()["error"] == (CONFLICT if base == 0 else OFFERED)
+    assert version_count(sf) == 1
+
+
+@pytest.mark.parametrize("lists", [
+    {}, {"answers": [], "conflicts": [], "limits": []}, {"conflicts": "x"}, {"limits": None}, {"conflicts": ["x"]}, {"limits": [[1]]},
+    {"conflicts": [choice(0, 0, CITE, "exclusion")] * 2},
+    {"conflicts": [choice(0, i, CITE, "exclusion") for i in range(201)]},
+    {"conflicts": [choice(0, 0, CITE, "both")]}, {"conflicts": [choice(0, 0, CITE, ["exclusion"])]},
+    {"conflicts": [choice(0, 0, CITE, "limit_exclusion")]},
+    {"conflicts": [choice(0, 0, CITE, "exclusion", sheet="Legacy")]},
+    {"conflicts": [choice(True, 0, CITE, "exclusion")]}, {"conflicts": [choice(0, -1, CITE, "exclusion")]},
+    {"conflicts": [choice(0, 0, None, "exclusion")]}, {"conflicts": [choice(0, 0, CITE, "exclusion", zebra=1)]},
+    *({"conflicts": [choice(0, 0, CITE, "limit_guidance", sheet=sheet)]}
+      for sheet in ("", "  ", "x" * 256, "a]b", "a\nb", "a\x00b", None, 7)),
+    {"answers": [{"position": 0, "text": SOA, "pick": [{**pick_of(1, "soa.pdf"), "sheet": "Legacy"}]}]},
+    {"limits": [limit_of("other", 0, "Legacy", None)]}, {"limits": [limit_of(["guidance"], 0, "Legacy", None)]},
+    {"limits": [{"target": "guidance", "guidance_line": 0, "sheet": "Legacy"}]},
+    {"limits": [limit_of("exclusion", 0, "", None)]}, {"limits": [limit_of("exclusion", 0, "Legacy", "a]b")]},
+    {"limits": [limit_of("exclusion", 0, "Legacy", None)] * 2}])
+def test_a_malformed_conflict_or_limit_choice_is_refused_and_writes_no_version(env, lists):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=CITE)["id"]
+    response = decide(c, config_id, 1, **lists)
+    assert response.status_code == 400, response.get_json()
+    assert "unknown field" not in response.get_json()["error"] and version_count(sf) == 1
+
+
+@pytest.mark.parametrize("answer", [
+    {"position": 0, "text": SOA, "pick": [pick_of(1, "soa.pdf"), pick_of(1, "keep.pdf")]},
+    {"position": 0, "text": SOA, "remove": True}])
+def test_answers_and_conflict_choices_name_the_positions_of_the_base_version(env, answer):
+    c, _, sf = env
+    add_catalog(sf, 1, key="soa.pdf", name="Statement of Applicability 2013.docx")
+    add_catalog(sf, 1, key="keep.pdf", name="Statement of Applicability 2014.docx")
+    add_catalog(sf, 1, key="other.pdf", name="Quarterly Numbers.pdf")
+    add_catalog(sf, 1, key="ir.docx", name=PLAN)
+    config_id = make(c, exclusions=[text(SOA), pick_of(1, "other.pdf"), pick_of(1, "ir.docx")],
+                     guidance="Use the Incident Response Plan.")["id"]
+    body = decided(c, config_id, 1, answers=[answer],
+                   conflicts=[choice(0, 2, "Use the Incident Response Plan.", "guidance")])
+    picked = [e["key"] for e in body["latest"]["exclusions"]]
+    assert picked == (["soa.pdf", "keep.pdf", "other.pdf"] if "pick" in answer else ["other.pdf"])
+    assert version_count(sf) == 2
+
+
+def test_a_save_keeps_the_sheet_of_a_pick(env):
+    c, _, sf = env
+    add_catalog(sf, 1, category="Policy")
+    config = make(c, exclusions=[document(sheet=" Legacy "), document(sheet="Ops"), document(sheet="LEGACY"), document(),
+                                 {**category(), "sheet": "Ops"}, category()])
+    assert [e.get("sheet") for e in config["latest"]["exclusions"]] == ["Legacy", "Ops", None, "Ops", None]
+    again = save(c, config["id"], 1, exclusions=config["latest"]["exclusions"])
+    assert again.get_json()["latest"]["exclusions"] == config["latest"]["exclusions"]
+    for bad in (None, "", "a]b", "x" * 256, 3):
+        refused(save(c, config["id"], 2, exclusions=[document(sheet=bad)]), "a sheet name is")
+    refused(save(c, config["id"], 2, exclusions=[{**text("x"), "sheet": "Ops"}]), "each exclusion is")
+
+
+def test_a_pick_answer_and_a_rephrase_keep_the_sheet_of_their_line(env):
+    c, _, sf = env
+    two_documents(sf)
+    lines = [f"[Sheet: Legacy] {SOA}", "[Sheet: Ops] Unknown Thing", "[Sheet: Ops] Other Matter"]
+    config_id = make(c, exclusions=[text(line) for line in lines])["id"]
+    body = decided(c, config_id, 1, answers=[
+        {"position": 0, "text": lines[0], "pick": [pick_of(1, "soa.pdf")]},
+        {"position": 1, "text": lines[1], "rephrase": "Nonsense Topic"},
+        {"position": 2, "text": lines[2], "rephrase": "[Sheet: New] Another Topic"}])
+    assert body["latest"]["exclusions"] == [stored(sheet="Legacy"), text("[Sheet: Ops] Nonsense Topic"),
+                                            text("[Sheet: New] Another Topic")]
+    long = decide(c, config_id, 2, answers=[{"position": 1, "text": "[Sheet: Ops] Nonsense Topic", "rephrase": "a" * 2000}])
+    assert long.status_code == 400 and version_count(sf) == 2
+
+
+def test_a_limits_answer_and_an_answer_on_one_line_both_apply(env):
+    c, _, sf = env
+    two_documents(sf)
+    line = f"[Sheet: Legacy] {SOA}"
+    config_id = make(c, exclusions=[text(line)])["id"]
+    body = decided(c, config_id, 1, answers=[{"position": 0, "text": line, "pick": [pick_of(1, "soa.pdf")]}],
+                   limits=[limit_of("exclusion", 0, "Legacy", "Ops")])
+    assert body["latest"]["exclusions"] == [stored(sheet="Ops")]
+
+
+def test_a_limit_that_makes_the_guidance_too_long_is_refused(env):
+    c, _, sf = env
+    two_documents(sf)
+    guidance = f"{CITE}\n" + "a" * (20000 - len(CITE) - 1)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=guidance)["id"]
+    response = decide(c, config_id, 1, conflicts=[choice(0, 0, CITE, "limit_guidance", sheet="Legacy")])
+    assert response.status_code == 400 and "guidance" in response.get_json()["error"] and version_count(sf) == 1
+
+
+BOTH = "Use the Statement of Applicability and the Incident Response Plan."
+
+
+@pytest.mark.parametrize(("guidance", "lists", "exclusions", "new_guidance"), [
+    (f"{BOTH} Be brief.", {"conflicts": [choice(0, 0, BOTH, "exclusion"), choice(0, 1, BOTH, "exclusion")]},
+     [stored(), stored("ir.docx")], "Be brief."),
+    (f"{CITE}\n{CITE}", {"conflicts": [choice(0, 0, CITE, "guidance"), choice(1, 0, CITE, "guidance")]},
+     [stored("ir.docx")], f"{CITE}\n{CITE}"),
+    (f"{CITE}\n{CITE}", {"conflicts": [choice(0, 0, CITE, "limit_exclusion", sheet="Legacy"),
+                                       choice(1, 0, CITE, "limit_exclusion", sheet="Legacy")]},
+     [stored(sheet="Legacy"), stored("ir.docx")], f"{CITE}\n{CITE}"),
+    (BOTH, {"conflicts": [choice(0, 0, BOTH, "limit_guidance", sheet="Legacy"),
+                          choice(0, 1, BOTH, "limit_guidance", sheet="Legacy")]},
+     [stored(), stored("ir.docx")], f"[Sheet: Legacy] {BOTH}")])
+def test_choices_that_agree_are_applied_once(env, guidance, lists, exclusions, new_guidance):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf"), pick_of(1, "ir.docx")], guidance=guidance)["id"]
+    body = decided(c, config_id, 1, **lists)
+    assert body["latest"]["exclusions"] == exclusions and body["latest"]["guidance"] == new_guidance
+    assert version_count(sf) == 2
+
+
+def test_an_answer_and_a_cut_on_one_unclear_line_both_apply(env):
+    c, _, sf = env
+    unclear, named = "Penetration test report", "Use the penetration test report."
+    config_id = make(c, exclusions=[text(unclear)], guidance=named)["id"]
+    body = decided(c, config_id, 1, answers=[{"position": 0, "text": unclear, "rephrase": "Nonsense Topic"}],
+                   conflicts=[choice(0, 0, named, "exclusion")])
+    assert body["latest"]["exclusions"] == [text("Nonsense Topic")] and body["latest"]["guidance"] is None
+
+
+GONE = "[Sheet: Gone] " + CITE + " Be brief."
+
+
+@pytest.mark.parametrize("lists", [
+    {"conflicts": [choice(0, 0, CITE, "limit_exclusion", sheet="A"), choice(2, 0, CITE, "limit_exclusion", sheet="B")]},
+    {"conflicts": [choice(0, 0, CITE, "guidance"), choice(2, 0, CITE, "limit_exclusion", sheet="A")]},
+    {"conflicts": [choice(0, 0, CITE, "exclusion"), choice(0, 1, CITE, "limit_guidance", sheet="A")]},
+    {"conflicts": [choice(0, 0, CITE, "guidance")], "answers": [{"position": 0, "text": SOA, "remove": True}]},
+    {"conflicts": [choice(0, 0, CITE, "limit_exclusion", sheet="A")], "answers": [{"position": 0, "text": SOA, "remove": True}]},
+    {"conflicts": [choice(0, 0, CITE, "guidance")], "limits": [limit_of("exclusion", 0, "Gone", None)]},
+    {"conflicts": [choice(0, 0, CITE, "limit_exclusion", sheet="A")], "limits": [limit_of("exclusion", 0, "Gone", None)]}])
+def test_choices_that_disagree_are_refused_and_write_no_version(env, lists):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf"), pick_of(1, "ir.docx")], guidance=f"{CITE}\n{CITE}\n{CITE}")["id"]
+    refused(decide(c, config_id, 1, **lists), OVERLAP)
+    assert version_count(sf) == 1
+
+
+@pytest.mark.parametrize("lists", [
+    {"conflicts": [choice(0, 0, CITE, "exclusion")], "limits": [limit_of("guidance", 1, "Gone", None)]},
+    {"conflicts": [choice(0, 0, CITE, "limit_guidance", sheet="A")], "limits": [limit_of("guidance", 0, "Gone", None)]},
+    {"limits": [limit_of("guidance", 0, "Gone", "A"), limit_of("guidance", 1, "Gone", "A")]}])
+def test_a_guidance_limit_and_another_change_of_its_line_are_refused(env, lists):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Gone"}], guidance=GONE)["id"]
+    refused(decide(c, config_id, 1, **lists), OVERLAP)
+    assert version_count(sf) == 1
 

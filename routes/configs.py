@@ -141,7 +141,9 @@ class Route:
     @web.route("/backend/configs/<int:config_id>/exclusions/answers", methods=["POST"])
     def api_config_answers(self, config_id):
         """Answers to the open questions of the latest version: one new version where each answered line is replaced by
-        catalog picks, removed or rephrased. 409 when the base version, the text of a line or an offered option changed."""
+        catalog picks, removed or rephrased (``answers``), each chosen conflict with the guidance is resolved
+        (``conflicts``) and each chosen sheet limit is replaced or removed (``limits``). 409 when the base version, a
+        text, a written sheet, a conflict or an offered option changed."""
         actor = current_actor()
         try:
             data = validate_answers(_json_body())
@@ -163,8 +165,9 @@ class Route:
                 return _error(400, str(exc))
             session.commit()
             body = config_detail(session, actor.project_id, config)
-        log.info("project %s: config %s answered %s clarifications as version %s by user %s", actor.project_id, config_id,
-                 len(data["answers"]), body["current_version"], actor.user_id)
+        log.info("project %s: config %s answered %s lines, %s conflicts and %s sheet limits as version %s by user %s",
+                 actor.project_id, config_id, len(data["answers"]), len(data["conflicts"]), len(data["limits"]),
+                 body["current_version"], actor.user_id)
         return body
 
     @web.route("/backend/configs/<int:config_id>/versions", methods=["GET"])
