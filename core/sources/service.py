@@ -44,7 +44,16 @@ from sqlalchemy import distinct, func, insert, literal, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from ..db.base import as_utc, utcnow
-from ..db.models import MAP_DONE, MAP_DUE, MAP_UNCHANGED, CatalogItem, Run, Source, SourceSync, SourceSyncItem
+from ..db.models import (
+    MAP_DONE,
+    MAP_DUE,
+    MAP_UNCHANGED,
+    CatalogItem,
+    Run,
+    Source,
+    SourceSync,
+    SourceSyncItem,
+)
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name

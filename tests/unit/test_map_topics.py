@@ -3,12 +3,23 @@
 import json
 
 import pytest
-
-from plugins.questionnaire_plugin.core.defaults import default_for, default_settings, is_known_key
-from plugins.questionnaire_plugin.core.platform.errors import CredentialExpired, PlatformUnavailable
+from plugins.questionnaire_plugin.core.defaults import (
+    default_for,
+    default_settings,
+    is_known_key,
+)
+from plugins.questionnaire_plugin.core.platform.errors import (
+    CredentialExpired,
+    PlatformUnavailable,
+)
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient
 from plugins.questionnaire_plugin.core.sources.map_topics import (
-    MAX_TOPIC_LABEL, NO_USABLE_TOPIC, MapChunk, TopicCost, extract_topics, prompt_version,
+    MAX_TOPIC_LABEL,
+    NO_USABLE_TOPIC,
+    MapChunk,
+    TopicCost,
+    extract_topics,
+    prompt_version,
 )
 
 CHUNKS = [MapChunk("c1", "Backups run nightly.", page_number=3, section_number="2.1"),

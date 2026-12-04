@@ -5,7 +5,11 @@ import datetime as dt
 import os
 
 import pytest
-from plugins.questionnaire_plugin.core.db.base import make_engine, make_session_factory, utcnow
+from plugins.questionnaire_plugin.core.db.base import (
+    make_engine,
+    make_session_factory,
+    utcnow,
+)
 from plugins.questionnaire_plugin.core.db.migrate import downgrade_base, upgrade_head
 from plugins.questionnaire_plugin.core.db.models import Source, SourceSync
 from plugins.questionnaire_plugin.core.sources.knowledge_map import claim_map_refresh

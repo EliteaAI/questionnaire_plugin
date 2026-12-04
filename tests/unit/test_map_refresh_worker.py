@@ -6,21 +6,37 @@ import time
 
 import pytest
 from cryptography.fernet import Fernet
-
 from plugins.questionnaire_plugin.core.crypto import CredentialBox, SessionMaterial
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync, Topic
-from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices, RunServices
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem,
+    Run,
+    Source,
+    SourceSync,
+    Topic,
+)
+from plugins.questionnaire_plugin.core.pipeline.runtime import (
+    FakeRunServices,
+    RunServices,
+)
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.runs import lifecycle
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.core.sources.knowledge_map import (
-    MAP_LEASE_SECONDS, NO_SIGN_IN, claim_map_refresh, run_map_refresh,
+    MAP_LEASE_SECONDS,
+    NO_SIGN_IN,
+    claim_map_refresh,
+    run_map_refresh,
 )
 from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
-from plugins.questionnaire_plugin.tests.unit.test_api_authz import EDITOR, P1, SECRET, hdr
+from plugins.questionnaire_plugin.tests.unit.test_api_authz import (
+    EDITOR,
+    P1,
+    SECRET,
+    hdr,
+)
 from plugins.questionnaire_plugin.worker.main import Worker
 
 P = 1

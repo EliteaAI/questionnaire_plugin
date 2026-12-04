@@ -1059,14 +1059,14 @@ def test_a_sync_with_no_change_marks_nothing_and_reports_the_carried_counts(sess
     None, _mapped(state="waiting"), _mapped(state="failed"), _mapped(items_failed=1), _mapped(prompt_version=1),
 ], ids=["no-map", "waiting", "failed", "items-failed", "other-prompt"])
 def test_a_sync_with_no_change_marks_the_map_again_when_the_last_refresh_did_not_settle(session_factory, mapped):
-    fake, service, sid = _synced_uploads(session_factory)
+    _, service, sid = _synced_uploads(session_factory)
     sync, source = _resync(session_factory, service, sid, mapped)
     assert (sync.map_state, sync.map_credential) == ("due", SEALED)
     assert "map" not in sync.report and source.last_sync_report.get("map") == mapped
 
 
 def test_a_new_topic_prompt_of_the_project_marks_the_map_as_due(session_factory):
-    fake, service, sid = _synced_uploads(session_factory)
+    _, service, sid = _synced_uploads(session_factory)
     with session_factory() as s:
         set_setting(s, P, "prompt.topics", "Name the subjects as JSON.", 1)
         s.commit()
@@ -1086,7 +1086,7 @@ def test_a_sync_that_changes_items_marks_the_map_as_due(session_factory, change)
 
 
 def test_a_catalog_rewrite_keeps_the_map_key_of_an_item(session_factory):
-    fake, service, sid = _synced_uploads(session_factory)
+    _, service, sid = _synced_uploads(session_factory)
     with session_factory() as s:
         item = s.query(CatalogItem).filter_by(item_key="a.pdf").one()
         item.metadata_ = {**item.metadata_, "map": {"version": "4"}}
@@ -1111,10 +1111,10 @@ def test_a_failed_sync_drops_the_sealed_credential(session_factory):
 
 
 def test_a_sync_that_stopped_loses_its_sealed_credential_when_the_next_one_claims(session_factory):
-    fake, service, sid = _synced_uploads(session_factory)
+    _, service, sid = _synced_uploads(session_factory)
     with session_factory() as s:
         stopped = SourceSync(project_id=P, source_id=sid, trigger="manual", status="running",
-                             started_at=dt.datetime.now(dt.timezone.utc), map_credential=SEALED)
+                             started_at=dt.datetime.now(dt.UTC), map_credential=SEALED)
         s.add(stopped)
         s.commit()
         stopped_id = stopped.id

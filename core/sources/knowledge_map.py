@@ -19,17 +19,39 @@ from sqlalchemy.orm import Session
 from ..answering.engine import MAX_SECTION_NUMBER_CHARS, reference_from_hit
 from ..db.base import as_utc, utcnow
 from ..db.models import (
-    MAP_DONE, MAP_DUE, MAP_FAILED, MAP_RUNNING, MAP_SKIPPED, MAP_WAITING, CatalogItem, CatalogRelation, Source,
-    SourceSync, Topic, TopicChunk,
+    MAP_DONE,
+    MAP_DUE,
+    MAP_FAILED,
+    MAP_RUNNING,
+    MAP_SKIPPED,
+    MAP_WAITING,
+    CatalogItem,
+    CatalogRelation,
+    Source,
+    SourceSync,
+    Topic,
+    TopicChunk,
 )
 from ..db.scoped import new_scoped, scoped_get, scoped_query
 from ..pipeline.stages import RunPaused
 from ..platform.client import SearchHit
 from ..platform.errors import CredentialExpired, PlatformError
 from ..runs.settings_store import effective_settings
-from .map_topics import ExtractedTopic, MapChunk, TopicCost, clean_text, extract_topics, prompt_version
+from .map_topics import (
+    ExtractedTopic,
+    MapChunk,
+    TopicCost,
+    clean_text,
+    extract_topics,
+    prompt_version,
+)
 from .service import (
-    MAX_ID, SIGN_IN_HINT, SOURCE_TYPE_CONFLUENCE, SOURCE_TYPE_JIRA, SOURCE_TYPE_SHAREPOINT, SOURCE_TYPE_UPLOADED_FILES,
+    MAX_ID,
+    SIGN_IN_HINT,
+    SOURCE_TYPE_CONFLUENCE,
+    SOURCE_TYPE_JIRA,
+    SOURCE_TYPE_SHAREPOINT,
+    SOURCE_TYPE_UPLOADED_FILES,
     toolkit_config_for,
 )
 

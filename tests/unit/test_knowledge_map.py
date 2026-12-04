@@ -4,17 +4,33 @@ import datetime as dt
 import json
 
 import pytest
-
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
-    CatalogItem, CatalogRelation, Community, CommunityMember, Source, SourceSync, Topic, TopicChunk,
+    CatalogItem,
+    CatalogRelation,
+    Community,
+    CommunityMember,
+    Source,
+    SourceSync,
+    Topic,
+    TopicChunk,
 )
-from plugins.questionnaire_plugin.core.platform.errors import CredentialExpired, PlatformError
+from plugins.questionnaire_plugin.core.platform.errors import (
+    CredentialExpired,
+    PlatformError,
+)
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.llm import FakeLlmClient
 from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
 from plugins.questionnaire_plugin.core.sources.knowledge_map import (
-    EXPIRED_SIGN_IN, MAX_CHUNK_ID, NO_MODEL, ChunkFacts, build_relations, chunk_facts, claim_map_refresh, item_chunks,
+    EXPIRED_SIGN_IN,
+    MAX_CHUNK_ID,
+    NO_MODEL,
+    ChunkFacts,
+    build_relations,
+    chunk_facts,
+    claim_map_refresh,
+    item_chunks,
     refresh_source_map,
 )
 from plugins.questionnaire_plugin.core.sources.map_queries import neighbours

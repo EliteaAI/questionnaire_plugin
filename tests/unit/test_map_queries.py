@@ -3,10 +3,19 @@
 import datetime as dt
 
 import pytest
-
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, CatalogRelation, Source, Topic, TopicChunk
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem,
+    CatalogRelation,
+    Source,
+    Topic,
+    TopicChunk,
+)
 from plugins.questionnaire_plugin.core.sources.map_queries import (
-    MAX_NEIGHBOURS, MAX_TOPIC_MATCHES, ChunkRef, neighbours, topic_matches,
+    MAX_NEIGHBOURS,
+    MAX_TOPIC_MATCHES,
+    ChunkRef,
+    neighbours,
+    topic_matches,
 )
 
 P, OTHER = 1, 2
@@ -20,7 +29,7 @@ def _item(s, key, *, project=P, source=None, removed=False):
         s.add(source)
         s.flush()
     item = CatalogItem(project_id=project, source_id=source.id, item_key=key, kind="file", name=key, metadata_={},
-                       removed_at=dt.datetime.now(dt.timezone.utc) if removed else None)
+                       removed_at=dt.datetime.now(dt.UTC) if removed else None)
     s.add(item)
     s.flush()
     return item
