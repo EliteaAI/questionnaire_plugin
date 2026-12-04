@@ -1,9 +1,11 @@
 """Exclusion check: each text exclusion of a config version is matched against the live catalogs of its sources.
 
 A line is ``clear`` (one catalog row or one category names it), ``choose`` (more than one close row, or one weak
-row) or ``none`` (nothing is close). The matcher is code only (``difflib`` and ``unicodedata``), so the result is the
-same for the same catalog and no model call sits inside a request. Nothing is stored: the check is computed when it
-is read, so a sync that changes a catalog changes the result.
+row) or ``none`` (nothing is close). A guidance line that mentions an excluded name, for the same questions, is a
+conflict; a ``[Sheet: <name>]`` prefix or the ``sheet`` of a catalog pick limits an item to one sheet. The matcher is
+code only (``difflib`` and ``unicodedata``), so the result is the same for the same catalog and no model call sits
+inside a request. Nothing is stored: the check is computed when it is read, so a sync that changes a catalog changes
+the result.
 """
 
 from __future__ import annotations
@@ -30,6 +32,9 @@ MAX_OPTIONS = 10
 # lean: only the first 24 distinct words of a line, by position, take the fuzzy path; the rest match an equal word only.
 # Upgrade to a ranking by word length or rarity when a long line with late typos is a real case.
 MAX_FUZZY_WORDS = 24
+MAX_CONFLICTS = 200
+MAX_SHEET_CHARS = 255       # the width of run_question.group_name
+PARTIAL_PERCENT = 60        # the share of the letters of a name that a run of its words needs to mention it
 _EPSILON = 1e-9
 
 STOP_WORDS = frozenset({"of", "the", "and", "for", "a", "an", "to", "in"})
@@ -39,6 +44,9 @@ CATEGORY_TAIL = frozenset({"documents", "document", "docs", "files", "file", "pa
 _CAMEL = ((re.compile(r"([a-z0-9])([A-Z])"), r"\1 \2"), (re.compile(r"([A-Z]+)([A-Z][a-z])"), r"\1 \2"))
 _EXTENSION = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,4}$")
 _SEPARATORS = re.compile(r"[\W_]+")
+_SHEET = re.compile(r"\s*\[sheet:([^\]\r\n\x00]*)\]\s*", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_ISSUE_KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
 
 
 class CatalogRow(NamedTuple):
@@ -228,9 +236,10 @@ def check_lines(lines: list[tuple[int, str]], rows: list[CatalogRow]) -> list[di
     out = []
     ranked: dict[tuple[str, ...], tuple[list[tuple[float, CatalogRow]], int]] = {}
     for position, text in lines:
+        body = sheet_limit(text)[1]     # a sheet limit never changes the outcome of a line
         # A line loses its ending only when a live name has that extension: "ASP.NET" keeps its "NET".
-        ending = _EXTENSION.search(unicodedata.normalize("NFKC", text))
-        words = tokens(text, name=bool(ending) and ending.group().casefold() in index.extensions)
+        ending = _EXTENSION.search(unicodedata.normalize("NFKC", body))
+        words = tokens(body, name=bool(ending) and ending.group().casefold() in index.extensions)
         picks = _category_picks(_line_category_key(words), groups)
         if picks:
             options = [{"kind": "category", "source_id": source_id, "category": category, "count": count}
@@ -266,12 +275,253 @@ def live_catalog_rows(session: Session, project_id: int, source_ids: list[int]) 
     return [CatalogRow(*row) for row in session.execute(query)]
 
 
-def check_exclusions(session: Session, project_id: int, version: ConfigVersion | None) -> dict[str, Any]:
-    """``{"lines": [...], "open": n}``: one entry per text exclusion of the version, with its position in the stored
-    list. ``open`` counts the lines that are not clear. No version, or a version with no text line, reads no catalog row."""
+def _version_catalog(session: Session, project_id: int, version: ConfigVersion) -> tuple[list[CatalogRow], list[dict[str, Any]]]:
+    """The live rows of the sources of the version, and the outcome of each of its text exclusions against them."""
+    rows = live_catalog_rows(session, project_id, [int(i) for i in version.sources or []]) if version.exclusions else []
+    texts = _text_lines(version.exclusions or [])
+    return rows, check_lines(texts, rows) if texts else []
+
+
+def _text_lines(exclusions: list[dict[str, Any]]) -> list[tuple[int, str]]:
+    return [(position, entry["text"]) for position, entry in enumerate(exclusions) if entry.get("kind") == "text"]
+
+
+def check_exclusions(session: Session, project_id: int, version: ConfigVersion | None,
+                     sheets: list[str] | None = None) -> dict[str, Any]:
+    """``{"lines": [...], "conflicts": [...], "limits": [...], "open": n}`` of a version.
+
+    ``lines`` holds one entry per text exclusion, with its position in the stored list. With ``sheets`` (the sheet
+    names of a run) ``limits`` holds each sheet limit that names none of them; without it no limit is checked.
+    ``open`` counts the lines that are not clear, the conflicts and the unmatched limits. No version, or a version
+    with no text line, no guidance and no sheet limit, reads no catalog row."""
     exclusions = (version.exclusions if version else None) or []
-    lines = [(position, entry["text"]) for position, entry in enumerate(exclusions) if entry.get("kind") == "text"]
-    if not lines:
-        return {"lines": [], "open": 0}
-    result = check_lines(lines, live_catalog_rows(session, project_id, [int(i) for i in version.sources or []]))
-    return {"lines": result, "open": sum(1 for line in result if line["outcome"] != "clear")}
+    guidance = version.guidance if version else None
+    written = _written_limits(guidance, exclusions)
+    if not _text_lines(exclusions) and not guidance and not written:
+        return {"lines": [], "conflicts": [], "limits": [], "open": 0}
+    rows, lines = _version_catalog(session, project_id, version)
+    conflicts = find_conflicts(guidance, exclusions, rows, lines)
+    known = None if sheets is None else {sheet_key(sheet) for sheet in sheets}
+    limits = [] if known is None else [limit for limit in written if sheet_key(limit["sheet"]) not in known]
+    unclear = sum(1 for line in lines if line["outcome"] != "clear")
+    return {"lines": lines, "conflicts": conflicts, "limits": limits, "open": unclear + len(conflicts) + len(limits)}
+
+
+# ------------------------------------------------------------------ sheet limits and guidance conflicts
+
+
+def sheet_limit(text: str) -> tuple[str | None, str]:
+    """``(sheet, rest)`` of a text line that starts with ``[Sheet: <name>]``, else ``(None, text)``. Only the full
+    shape with a usable name counts, so a prefix that a user broke by hand stays plain text."""
+    match = _SHEET.match(text)
+    if match is None:
+        return None, text
+    name = match.group(1).strip()
+    if not 0 < len(name) <= MAX_SHEET_CHARS:
+        return None, text
+    return name, text[match.end():]
+
+
+def sheet_key(name: str) -> str:
+    """The form in which two sheet names are compared."""
+    return unicodedata.normalize("NFKC", name).strip().casefold()
+
+
+def same_sheet(first: str, second: str) -> bool:
+    return sheet_key(first) == sheet_key(second)
+
+
+def entry_sheet(entry: dict[str, Any]) -> str | None:
+    """The sheet an exclusion is limited to: the prefix of a text line, or the ``sheet`` field of a catalog pick."""
+    return sheet_limit(entry["text"])[0] if entry.get("kind") == "text" else entry.get("sheet")
+
+
+class GuidanceLine(NamedTuple):
+    index: int
+    start: int          # of the piece in the stored guidance
+    end: int
+    text: str
+    sheet: str | None   # the limit of the text line that holds the piece
+    line: int           # the index of that text line
+
+
+def guidance_lines(guidance: str | None) -> list[GuidanceLine]:
+    """The guidance cut at each new line and after each ``.``, ``!`` or ``?`` that white space follows. A sheet
+    prefix of a text line is not part of a piece and covers all of them. Blank pieces are left out."""
+    out: list[GuidanceLine] = []
+    offset = 0
+    for number, text_line in enumerate((guidance or "").split("\n")):
+        sheet, rest = sheet_limit(text_line)
+        base = offset + len(text_line) - len(rest)
+        ends = list(_SENTENCE_END.finditer(rest))
+        for start, end in zip([0, *(m.end() for m in ends)], [*(m.start() for m in ends), len(rest)]):
+            piece = rest[start:end]
+            text = piece.strip()
+            if text:
+                at = base + start + len(piece) - len(piece.lstrip())
+                out.append(GuidanceLine(len(out), at, at + len(text), text, sheet, number))
+        offset += len(text_line) + 1
+    return out
+
+
+def _written_limits(guidance: str | None, exclusions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every sheet limit as written: one per limited guidance text line (named by its first piece), then one per
+    limited exclusion."""
+    first: dict[int, GuidanceLine] = {}
+    for piece in guidance_lines(guidance):
+        if piece.sheet is not None:
+            first.setdefault(piece.line, piece)
+    out: list[dict[str, Any]] = [{"target": "guidance", "guidance_line": p.index, "sheet": p.sheet} for p in first.values()]
+    out.extend({"target": "exclusion", "position": position, "sheet": entry_sheet(entry)}
+               for position, entry in enumerate(exclusions) if entry_sheet(entry) is not None)
+    return out
+
+
+def _words(text: str, *, name: bool = False) -> list[str]:
+    """The words of a mention match: ``tokens``, and a longer word loses a plural ``s``."""
+    return [w[:-1] if len(w) > MIN_FUZZY_CHARS and w.endswith("s") else w for w in tokens(text, name=name)]
+
+
+def exclusion_names(exclusions: list[dict[str, Any]], rows: list[CatalogRow],
+                    lines: list[dict[str, Any]] | None = None) -> list[list[str]]:
+    """The names of each exclusion, by its position. A document gives its catalog name, and its key when that is an
+    issue key; a category gives its name and the names of its live rows; a text line gives its text and, when it is
+    clear, the names of its options. A path or a page id is never a name."""
+    if lines is None:
+        lines = check_lines(_text_lines(exclusions), rows)
+    clear = {line["position"]: line["options"] for line in lines if line["outcome"] == "clear"}
+    members: dict[tuple[int, str], list[str]] = defaultdict(list)
+    for row in rows:
+        if row.category:
+            members[(row.source_id, row.category)].append(row.name)
+
+    def of_pick(pick: dict[str, Any]) -> list[str]:
+        if pick["kind"] == "category":
+            return [pick["category"], *members.get((pick["source_id"], pick["category"]), ())]
+        key = pick.get("key") or ""
+        return [pick.get("name") or "", *([key] if _ISSUE_KEY.fullmatch(key) else [])]
+
+    out = []
+    for position, entry in enumerate(exclusions):
+        if entry.get("kind") == "text":
+            out.append([sheet_limit(entry["text"])[1], *(n for option in clear.get(position, ()) for n in of_pick(option))])
+        else:
+            out.append(of_pick(entry))
+    return out
+
+
+class _Mentions:
+    """The word runs that mention an exclusion: the whole name, or at least 2 of its neighbouring words that hold
+    most of its letters. Runs are found by their first word, so a large category costs nothing for other words."""
+
+    def __init__(self, names: list[list[str]]) -> None:
+        self.runs: dict[tuple[str, ...], dict[int, tuple[str, bool]]] = {}
+        self.lengths: dict[str, set[int]] = defaultdict(set)
+        for position, own in enumerate(names):
+            for name in own:
+                self._add_name(position, name)
+
+    def _add_name(self, position: int, name: str) -> None:
+        words = _words(name, name=True)
+        total = sum(len(word) for word in words)
+        if total < MIN_FUZZY_CHARS or all(word in STOP_WORDS for word in words):
+            return
+        self._add(words, position, name, True)
+        end = held = 0
+        for start in range(len(words)):     # the shortest run from each start finds every longer one too
+            while end < len(words) and (end - start < 2 or held * 100 < total * PARTIAL_PERCENT):
+                held += len(words[end])
+                end += 1
+            if end - start < 2 or held * 100 < total * PARTIAL_PERCENT:
+                break
+            self._add(words[start:end], position, name, end - start == len(words))
+            held -= len(words[start])
+
+    def _add(self, run: list[str], position: int, name: str, full: bool) -> None:
+        slot = self.runs.setdefault(tuple(run), {})
+        if position not in slot or (full and not slot[position][1]):
+            slot[position] = (name, full)
+        self.lengths[run[0]].add(len(run))
+
+    def find(self, text: str) -> dict[int, tuple[str, bool]]:
+        """``{position: (name, full)}`` of the exclusions that the text mentions; ``full`` when it holds a whole name."""
+        words = _words(text)
+        found: dict[int, tuple[str, bool]] = {}
+        seen: set[tuple[str, ...]] = set()
+        for start, word in enumerate(words):
+            for length in self.lengths.get(word, ()):
+                run = tuple(words[start:start + length])
+                if run in seen:
+                    continue
+                seen.add(run)
+                for position, hit in self.runs.get(run, {}).items():
+                    if position not in found or (hit[1] and not found[position][1]):
+                        found[position] = hit
+        return found
+
+
+def _same_questions(first: str | None, second: str | None) -> bool:
+    """Two items are for the same questions when both have no limit or both name one sheet."""
+    if first is None or second is None:
+        return first is second
+    return same_sheet(first, second)
+
+
+def find_conflicts(guidance: str | None, exclusions: list[dict[str, Any]], rows: list[CatalogRow],
+                   lines: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """One conflict per pair of a guidance line and an exclusion that it mentions, for the same questions; ordered by
+    line, then position, at most ``MAX_CONFLICTS``. ``lines`` are the ``check_lines`` results when the caller has them."""
+    pieces = guidance_lines(guidance)
+    if not pieces or not exclusions:
+        return []
+    mentions = _Mentions(exclusion_names(exclusions, rows, lines))
+    sheets = [entry_sheet(entry) for entry in exclusions]
+    out: list[dict[str, Any]] = []
+    for piece in pieces:
+        for position, (name, _) in sorted(mentions.find(piece.text).items()):
+            if not _same_questions(piece.sheet, sheets[position]):
+                continue
+            entry = exclusions[position]
+            label = entry.get("text") or entry.get("name") or entry.get("category") or entry.get("key")
+            out.append({"guidance_line": piece.index, "guidance_text": piece.text, "position": position,
+                        "exclusion": label, "name": name, "sheet": sheets[position]})
+            if len(out) == MAX_CONFLICTS:
+                return out
+    return out
+
+
+def exclusion_scopes(guidance: str | None, exclusions: list[dict[str, Any]], rows: list[CatalogRow],
+                     lines: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Per exclusion position ``{"only": sheet or None, "except": [sheets]}``. A limited guidance line lifts an
+    unlimited exclusion on its sheet, and only when it holds a whole name: a loose match must not let a document in."""
+    scopes: list[dict[str, Any]] = [{"only": entry_sheet(entry), "except": []} for entry in exclusions]
+    limited = [piece for piece in guidance_lines(guidance) if piece.sheet is not None]
+    if not limited or not exclusions:
+        return scopes
+    mentions = _Mentions(exclusion_names(exclusions, rows, lines))
+    for piece in limited:
+        for position, (_, full) in mentions.find(piece.text).items():
+            scope = scopes[position]
+            if full and scope["only"] is None and not any(same_sheet(piece.sheet, s) for s in scope["except"]):
+                scope["except"].append(piece.sheet)
+    return scopes
+
+
+def resolve_exclusions(session: Session, project_id: int, version: ConfigVersion | None, *, picks: bool = True,
+                       outcomes: tuple[str, ...] = ("clear",)) -> list[dict[str, Any]]:
+    """The catalog entries that the exclusions of a version name now, each with its ``only`` and ``except`` sheets:
+    the catalog picks (unless ``picks`` is false) and the options of each text line whose outcome is in ``outcomes``."""
+    if version is None or not version.exclusions:
+        return []
+    exclusions = version.exclusions
+    rows, lines = _version_catalog(session, project_id, version)
+    scopes = exclusion_scopes(version.guidance, exclusions, rows, lines)
+    options = {line["position"]: line["options"] for line in lines if line["outcome"] in outcomes}
+    out = []
+    for position, entry in enumerate(exclusions):
+        chosen = options.get(position, []) if entry.get("kind") == "text" else [entry] if picks else []
+        for pick in chosen:
+            fields = ("category",) if pick["kind"] == "category" else ("key", "name")
+            out.append({"kind": pick["kind"], "source_id": pick["source_id"], **{f: pick.get(f) for f in fields},
+                        **scopes[position]})
+    return out

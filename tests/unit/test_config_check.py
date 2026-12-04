@@ -11,7 +11,11 @@ from plugins.questionnaire_plugin.core.configs.check import (
     CatalogRow,
     check_exclusions,
     check_lines,
+    exclusion_scopes,
+    find_conflicts,
+    guidance_lines,
     live_catalog_rows,
+    sheet_limit,
     tokens,
 )
 from plugins.questionnaire_plugin.core.db.base import utcnow
@@ -168,9 +172,9 @@ def add_item(s, source_id, name, key=None, removed=False, project=P1, category=N
                       metadata_={"category": category} if category else {}, removed_at=utcnow() if removed else None))
 
 
-def version(sources, *texts):
-    return ConfigVersion(project_id=P1, config_id=1, version=1, sources=sources, created_at=utcnow(),
-                         exclusions=[{"kind": "text", "text": t} for t in texts])
+def version(sources, *texts, entries=None, guidance=None):
+    return ConfigVersion(project_id=P1, config_id=1, version=1, sources=sources, created_at=utcnow(), guidance=guidance,
+                         exclusions=entries if entries is not None else [{"kind": "text", "text": t} for t in texts])
 
 
 def test_removed_rows_a_deleted_source_and_a_row_of_another_project_give_no_match(session_factory):
@@ -199,10 +203,11 @@ def test_only_the_sources_of_the_version_are_read(session_factory):
 
 def test_a_version_with_no_text_line_or_no_version_has_no_question(session_factory):
     with session_factory() as s:
-        assert check_exclusions(s, P1, None) == {"lines": [], "open": 0}
+        empty = {"lines": [], "conflicts": [], "limits": [], "open": 0}
+        assert check_exclusions(s, P1, None) == empty
         picks = ConfigVersion(project_id=P1, config_id=1, version=1, sources=[], created_at=utcnow(),
                               exclusions=[{"kind": "category", "source_id": 1, "category": "Policy"}])
-        assert check_exclusions(s, P1, picks) == {"lines": [], "open": 0}
+        assert check_exclusions(s, P1, picks) == empty
 
 
 def test_the_position_is_the_index_in_the_stored_list(session_factory):
@@ -325,3 +330,159 @@ def test_a_line_ending_that_a_name_has_as_extension_is_dropped_from_the_line():
 def test_a_line_of_signs_only_matches_no_name():
     assert check("---", row("___.pdf"))["outcome"] == "none"
     assert check("", row("___.pdf"))["outcome"] == "none"
+
+
+# ------------------------------------------------------------------ conflicts and sheet limits
+
+
+STORED = "Org_StatementOfApplicabilityGlobal.pdf"
+
+
+def pick(name=STORED, key=None, source_id=1, **extra):
+    return {"kind": "document", "source_id": source_id, "key": key or name, "name": name, **extra}
+
+
+def line_of(text):
+    return {"kind": "text", "text": text}
+
+
+def category(name="Templates", source_id=1):
+    return {"kind": "category", "source_id": source_id, "category": name}
+
+
+def found(guidance, exclusions, *rows):
+    return find_conflicts(guidance, exclusions, list(rows))
+
+
+@pytest.mark.parametrize("guidance", [f"Use {STORED} for scope.", "Use the Org Statement Of Applicability Global pdf for scope.",
+                                      "Use the Statement of Applicability."])
+def test_a_guidance_line_that_names_an_excluded_document_is_a_conflict(guidance):
+    assert found(guidance, [pick()]) == [{"guidance_line": 0, "guidance_text": guidance, "position": 0, "exclusion": STORED,
+                                          "name": STORED, "sheet": None}]
+
+
+def test_sentences_and_new_lines_are_separate_guidance_lines():
+    text = "Answer briefly. Use the Statement of Applicability!\nKeep v1.2 terms.\n\n  "
+    pieces = guidance_lines(text)
+    assert [(p.index, p.text) for p in pieces] == [
+        (0, "Answer briefly."), (1, "Use the Statement of Applicability!"), (2, "Keep v1.2 terms.")]
+    assert all(text[p.start:p.end] == p.text and p.sheet is None for p in pieces)
+    assert [(c["guidance_line"], c["guidance_text"]) for c in found(text, [pick()])] == [(1, "Use the Statement of Applicability!")]
+    assert guidance_lines(None) == [] and guidance_lines("") == []
+
+
+def test_a_guidance_line_that_names_nothing_raises_no_conflict():
+    assert found("Answer briefly and cite the source.", [pick()]) == []
+
+
+@pytest.mark.parametrize("guidance", ["Use the templates.", "Use the Incident Response Plan."])
+def test_a_category_pick_conflicts_with_its_name_and_the_names_of_its_documents(guidance):
+    rows = (row("Incident Response Plan.docx", category="Templates"), row("Other Notes.docx", category="Notes"))
+    assert [c["exclusion"] for c in found(guidance, [category()], *rows)] == ["Templates"]
+    assert found("Use the Other Notes.", [category()], *rows) == []
+
+
+@pytest.mark.parametrize(("text", "guidance"), [("Statment of Aplicability", f"Use {STORED}."),
+                                                ("Statment of Aplicability", "Skip the Statment of Aplicability.")])
+def test_a_clear_text_line_conflicts_with_its_file_and_with_its_own_words(text, guidance):
+    assert [c["position"] for c in found(guidance, [line_of(text)], row(STORED))] == [0]
+
+
+@pytest.mark.parametrize(("name", "key"), [("of the", "x"), ("abc", "y"), ("Zzz.pdf", "/sites/Share Point/page"), ("q", "AB-1")])
+def test_short_stop_word_and_path_names_never_match(name, key):
+    guidance = "Use of the abc zzz and /sites/Share Point/page and AB-1. See ABC-12."
+    conflicts = found(guidance, [pick(name, key), pick("Unrelated title", "ABC-12")])
+    assert [(c["position"], c["guidance_line"]) for c in conflicts] == [(1, 1)]
+
+
+def test_each_pair_of_guidance_line_and_exclusion_is_one_conflict():
+    plan = "Incident Response Plan.docx"
+    two = found("Use the Statement of Applicability and the Incident Response Plan.", [pick(), pick(plan)])
+    assert [(c["guidance_line"], c["position"]) for c in two] == [(0, 0), (0, 1)]
+    both = found("Use the Incident Response Plan.", [pick(plan), category()], row(plan, category="Templates"))
+    assert [c["position"] for c in both] == [0, 1]
+
+
+def test_the_conflicts_are_capped():
+    names = [pick(f"Quarterly Report {n}001.pdf") for n in range(3)]
+    guidance = "\n".join(["Use Quarterly Report 0001, Quarterly Report 1001 and Quarterly Report 2001."] * 100)
+    assert len(found(guidance, names)) == 200
+
+
+def test_long_guidance_against_a_large_category_is_checked_under_200_ms():
+    rows = [row(f"Policy Report {n} Annex.docx", category="Templates") for n in range(5000)]
+    exclusions = [category(), *(pick(f"Security Standard {n}.pdf") for n in range(199))]
+    guidance = ("Please review every policy report and security standard carefully. " * 400)[:20000]
+    started = time.perf_counter()
+    find_conflicts(guidance, exclusions, rows)
+    assert time.perf_counter() - started < 0.2
+
+
+@pytest.mark.parametrize(("guidance_sheet", "exclusion_sheet", "conflicts"), [
+    (None, None, 1), ("access control", "Access Control ", 1), ("Legacy", "Access Control", 0), ("Legacy", None, 0),
+    (None, "Legacy", 0), ("ＬＥＧＡＣＹ", "legacy", 1), ("Straße", "STRASSE", 1)])
+def test_items_conflict_only_for_the_same_questions(guidance_sheet, exclusion_sheet, conflicts):
+    prefix = f"[Sheet: {guidance_sheet}] " if guidance_sheet else ""
+    entry = pick(sheet=exclusion_sheet) if exclusion_sheet else pick()
+    assert len(found(f"{prefix}Use the Statement of Applicability.", [entry])) == conflicts
+    text = line_of((f"[Sheet: {exclusion_sheet}] " if exclusion_sheet else "") + SOA)
+    assert len(found(f"{prefix}Use the Statement of Applicability.", [text])) == conflicts
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("[Sheet: Legacy] Plan", ("Legacy", "Plan")), ("  [sheet:  Access Control ]Plan", ("Access Control", "Plan")),
+    ("[Sheet: ] Plan", (None, "[Sheet: ] Plan")), ("Plan [Sheet: Legacy]", (None, "Plan [Sheet: Legacy]")),
+    ("[Sheet: " + "x" * 256 + "] Plan", (None, "[Sheet: " + "x" * 256 + "] Plan")),
+    ("[Sheet: " + "x" * 255 + "] Plan", ("x" * 255, "Plan")),
+    ("[Sheet: a\x00b] Plan", (None, "[Sheet: a\x00b] Plan")), ("[Sheet: Legacy]", ("Legacy", ""))])
+def test_a_sheet_limit_is_read_only_from_the_full_shape(text, expected):
+    assert sheet_limit(text) == expected
+
+
+def test_scopes_hold_the_own_sheet_and_the_sheets_a_limited_guidance_line_lifts():
+    guidance = "[Sheet: Legacy] Answer briefly. Use the Org Statement Of Applicability Global."
+    scopes = exclusion_scopes(guidance, [pick(), pick(sheet="Policies"), line_of("[Sheet: Ops] Incident Plan")], [])
+    assert scopes == [{"only": None, "except": ["Legacy"]}, {"only": "Policies", "except": []},
+                      {"only": "Ops", "except": []}]
+
+
+def test_only_a_full_name_lifts_an_exclusion():
+    partial = "[Sheet: Policies] Use the Statement of Applicability."
+    full = "[Sheet: Policies] Use the Org Statement of Applicability Global."
+    assert len(find_conflicts(partial, [pick(sheet="Policies")], [])) == 1
+    assert exclusion_scopes(partial, [pick()], []) == [{"only": None, "except": []}]
+    assert exclusion_scopes(full, [pick()], []) == [{"only": None, "except": ["Policies"]}]
+
+
+def test_a_limited_text_line_is_still_clear_and_keeps_its_prefix():
+    line = check(f"[Sheet: Legacy] {SOA}", row(STORED))
+    assert line["outcome"] == "clear" and line["text"] == f"[Sheet: Legacy] {SOA}"
+
+
+def test_a_limit_that_names_no_sheet_of_the_run_is_open(session_factory):
+    with session_factory() as s:
+        source_id = add_source(s)
+        entries = [pick(source_id=source_id, sheet="Legacy"), pick("Other file.pdf", source_id=source_id, sheet="ACCESS control")]
+        stored = version([source_id], entries=entries, guidance="[Sheet: Gone] Be short. Be exact.")
+        result = check_exclusions(s, P1, stored, ["Access Control", "Policies"])
+        assert result["limits"] == [{"target": "guidance", "guidance_line": 0, "sheet": "Gone"},
+                                    {"target": "exclusion", "position": 0, "sheet": "Legacy"}]
+        assert result["open"] == 2 and result["conflicts"] == []
+        unchecked = check_exclusions(s, P1, stored)
+    assert unchecked["limits"] == [] and unchecked["open"] == 0
+
+
+def test_picks_with_guidance_and_no_text_line_are_checked(session_factory):
+    with session_factory() as s:
+        source_id = add_source(s)
+        result = check_exclusions(s, P1, version([source_id], entries=[pick(source_id=source_id)],
+                                                 guidance="Use the Statement of Applicability."))
+    assert result["open"] == 1 and result["lines"] == [] and len(result["conflicts"]) == 1
+
+
+def test_an_unclear_line_named_in_guidance_counts_as_a_line_and_a_conflict(session_factory):
+    with session_factory() as s:
+        source_id = add_source(s)
+        result = check_exclusions(s, P1, version([source_id], entries=[line_of("Penetration test report")],
+                                                 guidance="Use the penetration test report."))
+    assert result["lines"][0]["outcome"] == "none" and len(result["conflicts"]) == 1 and result["open"] == 2
