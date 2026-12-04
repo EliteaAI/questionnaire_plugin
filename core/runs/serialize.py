@@ -15,6 +15,7 @@ from ..sources.service import (
     DECISION_SYNC_FAILED,
     DECISION_TOOLKIT_INDEX,
     DECISION_UP_TO_DATE,
+    MAX_ID,
 )
 
 MAX_PAGE_SIZE = 200
@@ -96,6 +97,9 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
         "config_name": config_name,
         "config_version": config_version,
         "parent_run_id": run.parent_run_id,
+        "cloned_from_id": run.cloned_from_id,
+        # The delete of the original sets parent_run_id to null; cloned_from_id stays, so this tells a deleted original.
+        "parent_deleted": run.cloned_from_id is not None and run.parent_run_id is None,
         "relation": run.relation,
         "files": [{"name": f.get("name"), "size": f.get("size")} for f in (run.files or [])],
         "files_count": len(run.files or []),
@@ -109,6 +113,7 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
                    "path": f"/api/v2/artifacts/artifacts/default/{run.project_id}/questionnaire-{run.project_id}-runs",
                    "prefix": f"runs/{run.id}/input/", "field": "file"},
         "started_by": run.started_by,
+        "started_by_name": run.started_by_name,
         "created_at": _iso(run.created_at),
         "started_at": _iso(run.started_at),
         "finished_at": _iso(run.finished_at),
@@ -145,10 +150,11 @@ MAX_SOURCES_PER_RUN = 10
 
 def validate_new_run(payload: Any) -> dict[str, Any]:
     """Strict body for ``POST /backend/runs``: ``{"name", "source_ids", "extra_context"?, "config_id"?,
-    "review_questions"?}``, unknown keys refused."""
+    "config_version"?, "review_questions"?}``, unknown keys refused. ``config_version`` is a whole number from 1 to
+    ``MAX_ID`` and needs ``config_id``; the route checks that the version exists."""
     if not isinstance(payload, dict):
         raise ValidationFailure("body must be a JSON object")
-    unknown = set(payload) - {"name", "extra_context", "source_ids", "config_id", "review_questions"}
+    unknown = set(payload) - {"name", "extra_context", "source_ids", "config_id", "config_version", "review_questions"}
     if unknown:
         raise ValidationFailure(f"unknown fields: {sorted(unknown)}")
     name = payload.get("name")
@@ -166,8 +172,14 @@ def validate_new_run(payload: Any) -> dict[str, Any]:
     config_id = payload.get("config_id")
     if config_id is not None and (isinstance(config_id, bool) or not isinstance(config_id, int) or config_id <= 0):
         raise ValidationFailure("config_id must be a positive integer")
-    review = payload.get("review_questions", False)
+    config_version = payload.get("config_version")
+    if config_version is not None:
+        if isinstance(config_version, bool) or not isinstance(config_version, int) or not 1 <= config_version <= MAX_ID:
+            raise ValidationFailure(f"config_version must be a whole number from 1 to {MAX_ID}")
+        if config_id is None:
+            raise ValidationFailure("config_version needs config_id")
+    review =payload.get("review_questions", False)
     if not isinstance(review, bool):
         raise ValidationFailure("review_questions must be true or false")
     return {"name": name.strip(), "extra_context": extra, "source_ids": list(dict.fromkeys(source_ids)),
-            "config_id": config_id, "review_questions": review}
+            "config_id": config_id, "config_version": config_version, "review_questions": review}

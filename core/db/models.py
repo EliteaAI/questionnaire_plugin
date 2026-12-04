@@ -338,6 +338,13 @@ class Run(ProjectScoped, Timestamped, Base):
     # The answer language that the review shows after the editor changed it. Only the label reads it: the Excel and the
     # answering keep reading `language`, so a change in review cannot reach them.
     review_language: Mapped[str | None] = mapped_column(String(16))
+    # The original of a clone. No foreign key on purpose: deleting the original sets `parent_run_id` to null, and this
+    # number stays so that the clone can still say it was cloned from run #<id>, now deleted.
+    cloned_from_id: Mapped[int | None] = mapped_column(PkType)
+    # The display name of `started_by` at the start, so the runs list needs no platform call; null when the lookup failed.
+    started_by_name: Mapped[str | None] = mapped_column(String(255))
+    # The input file names in lower case, one per line, for the search of the runs list (see core/runs/history.py).
+    file_names: Mapped[str | None] = mapped_column(Text)
 
     questions: Mapped[list["RunQuestion"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)
     events: Mapped[list["RunEvent"]] = relationship(back_populates="run", cascade="all, delete-orphan", passive_deletes=True)
