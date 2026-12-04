@@ -298,7 +298,7 @@ def test_a_line_that_ends_in_a_dotted_word_keeps_it_when_no_name_has_that_extens
 
 def test_a_line_ending_that_no_name_has_as_extension_stays_a_word_of_the_line():
     line = check("Policy.Draft", row("Policy Annex.docx"), row("Policy Draft.docx"))
-    assert [(o["name"], o["score"]) for o in line["options"]][0] == ("Policy Draft.docx", 1.0)
+    assert (line["options"][0]["name"], line["options"][0]["score"]) == ("Policy Draft.docx", 1.0)
     line = check("Data.Policy", row("Data Policy.docx"), row("Database Guide.docx"))
     assert line["outcome"] == "clear" and [o["name"] for o in line["options"]] == ["Data Policy.docx"]
 
