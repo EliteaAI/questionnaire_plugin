@@ -11,6 +11,7 @@ from plugins.questionnaire_plugin.core.db.models import (
     Source,
     SourceSync,
     SourceSyncItem,
+    Topic,
 )
 from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices
 from plugins.questionnaire_plugin.core.pipeline.stages import (
@@ -44,6 +45,7 @@ from plugins.questionnaire_plugin.core.sources.service import (
     validate_new_source,
     validate_source_patch,
 )
+from plugins.questionnaire_plugin.tests.unit.test_sources import _mapped
 
 P = 1
 SITE = "https://example.sharepoint.com/sites/team"
@@ -1589,6 +1591,41 @@ def test_a_newly_restricted_confluence_page_leaves_the_items_whatever_happens_ne
             assert source.status not in INDEX_OK_STATUSES and source.sync_lock_until is None
         else:
             assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().removed == 2
+
+
+def test_a_removal_committed_before_a_refused_index_start_marks_the_map_at_the_next_sync(session_factory):
+    fake = _atlassian_fake(tool_results={"search_using_jql": [_issue(1), _issue(2)]})
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2, indexed_chunks=2)]
+    sid = _add(session_factory, fake, "jira")
+    service = SourceService(fake)
+
+    def poll():
+        with session_factory() as s:
+            assert service.refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+            s.commit()
+
+    _sync(session_factory, fake, sid)
+    poll()
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        source.last_sync_report = {**source.last_sync_report, "map": _mapped()}
+        s.query(SourceSync).update({"map_state": None})
+        gone = s.query(CatalogItem).filter_by(item_key="OPS-2").one()
+        s.add(Topic(project_id=P, item_id=gone.id, label="old"))
+        s.commit()
+    fake.tool_results["search_using_jql"] = [_issue(1)]
+    run_tool = fake.test_toolkit_tool
+    _refuse_index_start(fake)
+    with pytest.raises(PlatformError):
+        _sync(session_factory, fake, sid)
+    fake.test_toolkit_tool = run_tool
+    third = _sync(session_factory, fake, sid)
+    poll()
+    with session_factory() as s:
+        sync = s.get(SourceSync, third.sync_id)
+        # The refused start left no sync row, so neither the counts nor an earlier status show the removal.
+        assert [row.status for row in s.query(SourceSync).order_by(SourceSync.id)] == ["finished", "finished"]
+        assert (sync.added, sync.changed, sync.removed, sync.map_state) == (0, 0, 0, "due")
 
 
 def test_confluence_page_restricted_after_a_sync_leaves_the_items(session_factory):

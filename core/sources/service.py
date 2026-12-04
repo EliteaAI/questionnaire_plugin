@@ -49,10 +49,12 @@ from ..db.models import (
     MAP_DUE,
     MAP_UNCHANGED,
     CatalogItem,
+    CatalogRelation,
     Run,
     Source,
     SourceSync,
     SourceSyncItem,
+    Topic,
 )
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
@@ -1204,7 +1206,8 @@ class SourceService:
 
         A refresh is due when the sync changed items, when the sync of the source before it did not finish, when
         the last refresh did not end well or left items out, and when the topic prompt is not the one the map was
-        built with. It reads only the database. An Other toolkit source has no catalog and so no map.
+        built with. It is also due while a removed item still has a topic or a link. It reads only the database.
+        An Other toolkit source has no catalog and so no map.
         """
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             sync.map_credential = None
@@ -1215,9 +1218,18 @@ class SourceService:
                                   .where(SourceSync.project_id == project_id, SourceSync.source_id == source.id,
                                          SourceSync.id < sync.id)
                                   .order_by(SourceSync.id.desc()).limit(1)).scalar_one_or_none()
+        # A start can commit removals and then fail with no sync row. Only the map data of those items shows it.
+        has_topic = select(Topic.id).where(Topic.project_id == project_id, Topic.item_id == CatalogItem.id)
+        has_link = select(CatalogRelation.id).where(
+            CatalogRelation.project_id == project_id,
+            or_(CatalogRelation.from_item_id == CatalogItem.id, CatalogRelation.to_item_id == CatalogItem.id))
+        left_over = (scoped_select(CatalogItem, project_id, CatalogItem.source_id == source.id,
+                                   CatalogItem.removed_at.is_not(None), or_(has_topic.exists(), has_link.exists()))
+                     .with_only_columns(CatalogItem.id).limit(1))
         if (sync.added + sync.changed + sync.removed > 0 or earlier not in (None, "finished") or not settled
                 or mapped.get("items_failed")
-                or mapped.get("prompt_version") != _topic_prompt_version(session, project_id)):
+                or mapped.get("prompt_version") != _topic_prompt_version(session, project_id)
+                or session.execute(left_over).first() is not None):
             sync.map_state = MAP_DUE
             return
         unchanged = {**mapped, "state": MAP_UNCHANGED, "items_refreshed": 0, "items_failed": 0,

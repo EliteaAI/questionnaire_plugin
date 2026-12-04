@@ -6,7 +6,15 @@ import json
 
 import pytest
 
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem,
+    CatalogRelation,
+    Run,
+    Source,
+    SourceSync,
+    SourceSyncItem,
+    Topic,
+)
 from plugins.questionnaire_plugin.core.defaults import default_for
 from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
 from plugins.questionnaire_plugin.core.sources.map_topics import prompt_version
@@ -1134,6 +1142,34 @@ def test_a_sync_with_no_change_marks_the_map_after_a_sync_that_failed(session_fa
     # Only the sync of this source right before counts: that one finished.
     settled, _ = _resync(session_factory, service, sid, _mapped())
     assert settled.map_state is None
+
+
+@pytest.mark.parametrize("left, marked", [
+    ("topic", "due"), ("link from it", "due"), ("link to it", "due"), ("nothing", None),
+    ("topic in another source", None),
+], ids=["topic", "link-from", "link-to", "no-map-data", "another-source"])
+def test_map_data_of_a_removed_item_marks_the_map_as_due(session_factory, left, marked):
+    _, service, sid = _synced_uploads(session_factory)
+    owner = _source(session_factory, name="Other") if left == "topic in another source" else sid
+    with session_factory() as s:
+        first, second = s.query(CatalogItem).filter_by(source_id=sid).order_by(CatalogItem.item_key).all()
+        gone = CatalogItem(project_id=P, source_id=owner, item_key="gone.pdf", kind="file", name="gone.pdf",
+                           removed_at=dt.datetime.now(dt.UTC))
+        s.add(gone)
+        s.flush()
+        # The map data of live items asks for nothing.
+        s.add(Topic(project_id=P, item_id=first.id, label="live"))
+        s.add(CatalogRelation(project_id=P, from_item_id=first.id, to_item_id=second.id, kind="parent"))
+        if left.startswith("topic"):
+            s.add(Topic(project_id=P, item_id=gone.id, label="old"))
+        elif left == "link from it":
+            s.add(CatalogRelation(project_id=P, from_item_id=gone.id, to_item_id=first.id, kind="parent"))
+        elif left == "link to it":
+            s.add(CatalogRelation(project_id=P, from_item_id=first.id, to_item_id=gone.id, kind="issue_link"))
+        s.commit()
+    sync, _ = _resync(session_factory, service, sid, _mapped())
+    assert (sync.added, sync.changed, sync.removed) == (0, 0, 0)
+    assert (sync.map_state, sync.map_credential) == (marked, SEALED if marked else None)
 
 
 def test_a_new_topic_prompt_of_the_project_marks_the_map_as_due(session_factory):
