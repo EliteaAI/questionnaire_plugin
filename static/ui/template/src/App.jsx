@@ -30,7 +30,9 @@ function useHashRoute() {
 
 function Page({ route, me }) {
   if (route.name === 'runs') {
-    if (route.view === 'new') return <NewRunPage key={route.configId ?? 'none'} me={me} configId={route.configId} />
+    if (route.view === 'new') {
+      return <NewRunPage key={`${route.configId ?? 'none'}-${route.version ?? 'latest'}`} me={me} configId={route.configId} version={route.version} />
+    }
     if (route.view === 'run') return <RunPage key={route.id} id={route.id} me={me} />
     return <RunsPage me={me} />
   }

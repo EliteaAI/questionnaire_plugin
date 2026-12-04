@@ -9,13 +9,19 @@ import StorageOutlined from '@mui/icons-material/StorageOutlined'
 import TuneOutlined from '@mui/icons-material/TuneOutlined'
 import UploadFileOutlined from '@mui/icons-material/UploadFileOutlined'
 import FileDownloadOutlined from '@mui/icons-material/FileDownloadOutlined'
+import Field from '../components/Field.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import StatusChip from '../components/StatusChip.jsx'
 import { ACCESS_DENIED_MESSAGE, apiGet } from '../lib/api.js'
-import { formatDate, formatDuration, formatLanguage, formatMoney } from '../lib/format.js'
+import { formatCost, formatDate, formatDuration, formatLanguage } from '../lib/format.js'
+import { DATE_PRESETS, MAX_SEARCH_CHARS, STATUS_FILTERS, runFilterQuery, starterLabel } from '../lib/runs.js'
 
 const DESCRIPTION = 'Every questionnaire you processed, with its files, config, results and Excel.'
 const PAGE_SIZE = 50
+const ALL = 'all'
+// The wait after the last key before the search is sent, so a word is one request and not one per letter.
+const SEARCH_DEBOUNCE_MS = 300
+const NO_FILTERS = { state: ALL, configId: ALL, startedBy: ALL, datePreset: 'any', search: '' }
 const DASH = '–'
 const PAUSE_NOTES = { cost_limit: 'project cost limit reached', credential_expired: 'session expired' }
 
@@ -27,35 +33,44 @@ function NewRunButton() {
   )
 }
 
-function FilterSelect({ id, label, value, width = 170 }) {
+function FilterSelect({ id, label, value, onChange, options, width = 170 }) {
   return (
-    <Box sx={{ width }}>
-      <Typography component="label" id={`${id}-label`} htmlFor={id} variant="caption" color="text.secondary" sx={{ display: 'block', fontWeight: 600, mb: 0.75 }}>
-        {label}
-      </Typography>
-      <Select id={id} value="all" disabled fullWidth size="small" inputProps={{ 'aria-labelledby': `${id}-label` }}>
-        <MenuItem value="all">{value}</MenuItem>
+    <Field id={id} label={label} sx={{ width }}>
+      <Select id={id} value={value} onChange={event => onChange(event.target.value)} fullWidth size="small" inputProps={{ 'aria-labelledby': `${id}-label` }}>
+        {options.map(([key, text]) => <MenuItem key={key} value={key}>{text}</MenuItem>)}
       </Select>
-    </Box>
+    </Field>
   )
 }
 
-function Filters() {
+// `starters` and `configs` are the choices the server lists; an id that is no choice any more cannot be picked.
+function Filters({ filters, onChange, configs, starters }) {
+  const set = key => value => onChange({ ...filters, [key]: value })
   return (
     <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'flex-end', mb: 2 }}>
-      <FilterSelect id="f-status" label="Status" value="All statuses" />
-      <FilterSelect id="f-config" label="Config" value="All configs" />
-      <FilterSelect id="f-by" label="Started by" value="Anyone" />
-      <FilterSelect id="f-date" label="Date range" value="Any time" />
-      <Box sx={{ width: 240 }}>
-        <Typography component="label" htmlFor="f-search" variant="caption" color="text.secondary" sx={{ display: 'block', fontWeight: 600, mb: 0.75 }}>
-          Search
-        </Typography>
+      <FilterSelect
+        id="f-status" label="Status" value={filters.state} onChange={set('state')}
+        options={[[ALL, 'All statuses'], ...STATUS_FILTERS.map(item => [item.key, item.label])]}
+      />
+      <FilterSelect
+        id="f-config" label="Config" value={filters.configId} onChange={set('configId')}
+        options={[[ALL, 'All configs'], ...configs.map(item => [String(item.id), item.name])]}
+      />
+      <FilterSelect
+        id="f-by" label="Started by" value={filters.startedBy} onChange={set('startedBy')}
+        options={[[ALL, 'Anyone'], ...starters.map(item => [String(item.id), starterLabel({ started_by: item.id, started_by_name: item.name })])]}
+      />
+      <FilterSelect
+        id="f-date" label="Date range" value={filters.datePreset} onChange={set('datePreset')}
+        options={DATE_PRESETS.map(item => [item.key, item.label])}
+      />
+      <Field id="f-search" label="Search" sx={{ width: 240 }}>
         <TextField
-          id="f-search" type="search" size="small" fullWidth disabled placeholder="Search runs"
+          id="f-search" type="search" size="small" fullWidth placeholder="Search runs" value={filters.search}
+          onChange={event => set('search')(event.target.value)} inputProps={{ maxLength: MAX_SEARCH_CHARS }}
           InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon sx={{ fontSize: 18 }} /></InputAdornment> }}
         />
-      </Box>
+      </Field>
     </Box>
   )
 }
@@ -124,10 +139,10 @@ function RunsTable({ runs, total }) {
                   <TableCell>{formatLanguage(run.language)}</TableCell>
                   <TableCell sx={{ minWidth: 170 }}><StatusCell run={run} /></TableCell>
                   <TableCell sx={{ minWidth: 200 }}>{questionsText(run)}</TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{run.started_by || DASH}</TableCell>
+                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{starterLabel(run)}</TableCell>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(run.started_at || run.created_at)}</TableCell>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDuration(run.duration_seconds)}</TableCell>
-                  <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>{formatMoney(run.cost)}</TableCell>
+                  <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>{formatCost(run.cost)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
@@ -182,21 +197,50 @@ function EmptyState({ canEdit }) {
   )
 }
 
-export default function RunsPage({ me }) {
-  const [state, setState] = useState({ status: 'loading', items: [], total: 0, error: null })
-
+// The choices of the Config and Started by filters. A failed read leaves the list empty: the filter then offers
+// "All" only and the runs list still works.
+function useChoices(path) {
+  const [items, setItems] = useState([])
   useEffect(() => {
     const controller = new AbortController()
-    apiGet(`/runs?limit=${PAGE_SIZE}&offset=0`, { signal: controller.signal })
+    apiGet(path, { signal: controller.signal })
+      .then(data => setItems(Array.isArray(data?.items) ? data.items : []))
+      .catch(() => {})
+    return () => controller.abort()
+  }, [path])
+  return items
+}
+
+export default function RunsPage({ me }) {
+  const [state, setState] = useState({ status: 'loading', items: [], total: 0, error: null })
+  const [filters, setFilters] = useState(NO_FILTERS)
+  // The search text that was last sent: it follows `filters.search` after a pause.
+  const [sentSearch, setSentSearch] = useState('')
+  const configs = useChoices('/configs?limit=200')
+  const starters = useChoices('/runs/starters')
+
+  useEffect(() => {
+    const timer = setTimeout(() => setSentSearch(filters.search), SEARCH_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [filters.search])
+
+  const filterQuery = runFilterQuery({ ...filters, search: sentSearch })
+  useEffect(() => {
+    const controller = new AbortController()
+    const query = filterQuery ? `&${filterQuery}` : ''
+    apiGet(`/runs?limit=${PAGE_SIZE}&offset=0${query}`, { signal: controller.signal })
       .then(data => setState({ status: 'ready', items: data.items || [], total: data.total ?? (data.items || []).length, error: null }))
       .catch(error => {
         if (error.name === 'AbortError') return
         setState({ status: 'error', items: [], total: 0, error: error.isAccessDenied ? ACCESS_DENIED_MESSAGE : 'Could not load runs. Try again in a moment.' })
       })
     return () => controller.abort()
-  }, [])
+  }, [filterQuery])
 
-  const empty = state.status === 'ready' && state.total === 0
+  // The first-run text is for a project with no run at all: with a filter on, an empty list only says nothing matches.
+  const empty = state.status === 'ready' && state.total === 0 && !filterQuery
+  const noMatch = state.status === 'ready' && state.total === 0 && Boolean(filterQuery)
+  const clear = () => { setFilters(NO_FILTERS); setSentSearch('') }
 
   return (
     <Box component="section" aria-labelledby="runs-h">
@@ -206,14 +250,18 @@ export default function RunsPage({ me }) {
           <CircularProgress size={16} aria-hidden /> Loading runs
         </Box>
       )}
-      {state.status === 'error' && <Alert severity="error" variant="outlined">{state.error}</Alert>}
       {empty && <EmptyState canEdit={me.can_edit} />}
-      {state.status === 'ready' && !empty && (
-        <>
-          <Filters />
-          <RunsTable runs={state.items} total={state.total} />
-        </>
+      {state.status !== 'loading' && !empty && (
+        <Filters filters={filters} onChange={setFilters} configs={configs} starters={starters} />
       )}
+      {state.status === 'error' && <Alert severity="error" variant="outlined">{state.error}</Alert>}
+      {noMatch && (
+        <Paper variant="outlined" sx={{ px: 4, py: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+          <Typography color="text.secondary">No runs match these filters.</Typography>
+          <Button variant="outlined" onClick={clear}>Clear filters</Button>
+        </Paper>
+      )}
+      {state.status === 'ready' && state.total > 0 && <RunsTable runs={state.items} total={state.total} />}
     </Box>
   )
 }

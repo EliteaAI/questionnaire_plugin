@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Alert, Box, Button, Checkbox, Chip, CircularProgress, FormControlLabel, IconButton, Link, Paper, TextField, Typography,
+  Alert, Box, Button, Checkbox, Chip, CircularProgress, FormControlLabel, IconButton, Link, Paper, Switch, TextField, Typography,
 } from '@mui/material'
 import CloseIcon from '@mui/icons-material/Close'
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined'
@@ -17,9 +17,12 @@ const EXTRA_MAX = 20000
 const ACCEPTED_TYPES = ['.xlsx', '.docx', '.pdf', '.png', '.jpg', '.jpeg']
 
 const syncable = source => ['ok', 'partial'].includes(source.status) && source.sync_state !== 'indexing'
+const NO_VERSION = { status: 'idle', detail: null, error: null }
 
-// `configId` is the config of the address (#runs/new?config=<id>), or null.
-export default function NewRunPage({ me, configId = null }) {
+// `configId` is the config of the address (#runs/new?config=<id>), or null. `version` is the config version of the
+// address (&version=<n>), the one of the earlier run: the page offers it with a switch that starts off, so a plain
+// new run still takes the latest version.
+export default function NewRunPage({ me, configId = null, version = null }) {
   const [sources, setSources] = useState({ status: 'loading', items: [], error: null })
   const [configs, setConfigs] = useState({ items: [], error: null })
   // The chosen config: its id as text ('' for none), and its latest version once loaded.
@@ -27,6 +30,9 @@ export default function NewRunPage({ me, configId = null }) {
   const [config, setConfig] = useState({ status: 'idle', detail: null, error: null })
   // Counts the loads the page asks for after a refused create, so the config is read again.
   const [configReload, setConfigReload] = useState(0)
+  // The version switch, and the version it loads (GET /configs/<id>/versions/<n>).
+  const [useVersion, setUseVersion] = useState(false)
+  const [pinned, setPinned] = useState(NO_VERSION)
   const [name, setName] = useState('')
   const [sourceIds, setSourceIds] = useState([])
   const [extra, setExtra] = useState('')
@@ -80,10 +86,38 @@ export default function NewRunPage({ me, configId = null }) {
     return () => controller.abort()
   }, [configChoice, configReload])
 
+  // The switch is offered for the config of the address when its latest version is not the one asked for. After the
+  // user picks another config the address version means nothing, so the switch goes away.
+  const offerVersion = version != null && config.status === 'ready' && configChoice === configId
+    && String(config.detail?.current_version) !== String(version)
+  const pinOn = offerVersion && useVersion
+
+  useEffect(() => {
+    if (!pinOn) {
+      setPinned(NO_VERSION)
+      return undefined
+    }
+    const controller = new AbortController()
+    setPinned({ status: 'loading', detail: null, error: null })
+    apiGet(`/configs/${configChoice}/versions/${version}`, { signal: controller.signal })
+      .then(detail => setPinned({ status: 'ready', detail, error: null }))
+      .catch(err => {
+        if (err.name === 'AbortError') return
+        setPinned({
+          status: 'error', detail: null,
+          error: err.isAccessDenied ? ACCESS_DENIED_MESSAGE : err.status === 404 ? `Version ${version} of this config does not exist.` : 'Could not load that version. Try again in a moment.',
+        })
+      })
+    return () => controller.abort()
+  }, [pinOn, configChoice, version, configReload])
+
   const locked = busy || draft != null
   // A config that lists sources fixes them; the picked sources only count with no config or a config without sources.
-  const chosen = runSources(config.detail, sourceIds)
-  const ready = name.trim() && chosen.ids.length > 0 && files.length > 0 && config.status !== 'loading' && config.status !== 'error'
+  // With the version switch on, the sources are those of that version.
+  const effective = pinOn && pinned.status === 'ready' ? { ...config.detail, latest: pinned.detail } : config.detail
+  const chosen = runSources(effective, sourceIds)
+  const versionReady = !pinOn || pinned.status === 'ready'
+  const ready = name.trim() && chosen.ids.length > 0 && files.length > 0 && config.status !== 'loading' && config.status !== 'error' && versionReady
 
   const toggleSource = id => setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
 
@@ -100,7 +134,7 @@ export default function NewRunPage({ me, configId = null }) {
     try {
       let current = draft
       if (current == null) {
-        const body = runBody({ name, config: config.detail, picked: sourceIds, extra })
+        const body = runBody({ name, config: effective, picked: sourceIds, extra, version: pinOn ? version : undefined })
         creating = true
         const run = await apiPost('/runs', body)
         creating = false
@@ -147,7 +181,9 @@ export default function NewRunPage({ me, configId = null }) {
             <TextField
               id="run-config" select size="small" fullWidth disabled={locked} value={configChoice}
               onChange={event => setConfigChoice(event.target.value)} SelectProps={{ native: true }}
-              helperText={config.status === 'ready' && config.detail.latest ? `Version ${config.detail.current_version} is used when the run starts. Editing the config later does not change this run.` : undefined}
+              helperText={pinOn
+                ? `Version ${version} is used, as in the earlier run. Editing the config later does not change this run.`
+                : config.status === 'ready' && config.detail.latest ? `Version ${config.detail.current_version} is used when the run starts. Editing the config later does not change this run.` : undefined}
             >
               <option value="">No config</option>
               {configChoice && !configs.items.some(item => String(item.id) === configChoice) && (
@@ -163,6 +199,18 @@ export default function NewRunPage({ me, configId = null }) {
             </Box>
           )}
           {config.status === 'error' && <Alert severity="error" variant="outlined">{config.error}</Alert>}
+          {offerVersion && (
+            <FormControlLabel
+              label={`Use version ${version}, as in the earlier run`}
+              control={<Switch checked={useVersion} disabled={locked} onChange={event => setUseVersion(event.target.checked)} />}
+            />
+          )}
+          {pinOn && pinned.status === 'loading' && (
+            <Box role="status" sx={{ display: 'flex', alignItems: 'center', gap: 1.5, color: 'text.secondary' }}>
+              <CircularProgress size={16} aria-hidden /> Loading version {version}
+            </Box>
+          )}
+          {pinOn && pinned.status === 'error' && <Alert severity="error" variant="outlined">{pinned.error}</Alert>}
 
           <Box component="fieldset" disabled={locked} sx={{ border: 0, m: 0, p: 0, minWidth: 0 }}>
             <Typography component="legend" variant="caption" color="text.secondary" sx={{ fontWeight: 600, mb: 0.75, p: 0 }}>Sources</Typography>
