@@ -354,11 +354,12 @@ def found(guidance, exclusions, *rows):
     return find_conflicts(guidance, exclusions, list(rows))
 
 
-@pytest.mark.parametrize("guidance", [f"Use {STORED} for scope.", "Use the Org Statement Of Applicability Global pdf for scope.",
-                                      "Use the Statement of Applicability."])
-def test_a_guidance_line_that_names_an_excluded_document_is_a_conflict(guidance):
+@pytest.mark.parametrize(("guidance", "lifts"), [
+    (f"Use {STORED} for scope.", True), ("Use the Org Statement Of Applicability Global pdf for scope.", True),
+    ("Use the Statement of Applicability.", False)])
+def test_a_guidance_line_that_names_an_excluded_document_is_a_conflict(guidance, lifts):
     assert found(guidance, [pick()]) == [{"guidance_line": 0, "guidance_text": guidance, "position": 0, "exclusion": STORED,
-                                          "name": STORED, "sheet": None}]
+                                          "name": STORED, "sheet": None, "lifts": lifts}]
 
 
 def test_sentences_and_new_lines_are_separate_guidance_lines():
@@ -378,7 +379,7 @@ def test_a_guidance_line_that_names_nothing_raises_no_conflict():
 @pytest.mark.parametrize("guidance", ["Use the templates.", "Use the Incident Response Plan."])
 def test_a_category_pick_conflicts_with_its_name_and_the_names_of_its_documents(guidance):
     rows = (row("Incident Response Plan.docx", category="Templates"), row("Other Notes.docx", category="Notes"))
-    assert [c["exclusion"] for c in found(guidance, [category()], *rows)] == ["Templates"]
+    assert [(c["exclusion"], c["lifts"]) for c in found(guidance, [category()], *rows)] == [("Templates", False)]
     assert found("Use the Other Notes.", [category()], *rows) == []
 
 
@@ -419,7 +420,7 @@ def test_long_guidance_against_a_large_category_is_checked_under_200_ms():
 
 
 @pytest.mark.parametrize(("guidance_sheet", "exclusion_sheet", "conflicts"), [
-    (None, None, 1), ("access control", "Access Control ", 1), ("Legacy", "Access Control", 0), ("Legacy", None, 0),
+    (None, None, 1), ("access control", "Access Control ", 1), ("Legacy", "Access Control", 0), ("Legacy", None, 1),
     (None, "Legacy", 0), ("ＬＥＧＡＣＹ", "legacy", 1), ("Straße", "STRASSE", 1)])
 def test_items_conflict_only_for_the_same_questions(guidance_sheet, exclusion_sheet, conflicts):
     prefix = f"[Sheet: {guidance_sheet}] " if guidance_sheet else ""
@@ -427,6 +428,15 @@ def test_items_conflict_only_for_the_same_questions(guidance_sheet, exclusion_sh
     assert len(found(f"{prefix}Use the Statement of Applicability.", [entry])) == conflicts
     text = line_of((f"[Sheet: {exclusion_sheet}] " if exclusion_sheet else "") + SOA)
     assert len(found(f"{prefix}Use the Statement of Applicability.", [text])) == conflicts
+
+
+@pytest.mark.parametrize("entry", [pick(), line_of("Org Statement of Applicability Global")], ids=["pick", "text-line"])
+def test_a_limited_guidance_line_with_the_full_name_lifts_and_raises_no_conflict(entry):
+    assert found("[Sheet: Legacy] Use the Org Statement of Applicability Global.", [entry], row(STORED)) == []
+
+
+def test_a_conflict_with_a_limited_exclusion_never_lifts():
+    assert [c["lifts"] for c in found(f"[Sheet: Ops] Use {STORED}.", [pick(sheet="Ops")])] == [False]
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -458,13 +468,40 @@ def templates():
     return [row("Onboarding Template.docx", category="Templates"), row("Salary Table.pdf", category="Templates")]
 
 
-@pytest.mark.parametrize(("guidance", "lifted"), [
-    ("Use Onboarding Template.docx", []), ("Use the Salary Table.", []), ("Use the templates.", ["HR"]),
-    ("Use the templates, also Onboarding Template.docx", [])],
+@pytest.mark.parametrize("guidance", [
+    "Use Onboarding Template.docx", "Use the Salary Table.", "Use the templates.",
+    "Use the templates, also Onboarding Template.docx"],
     ids=["row-with-the-category-word", "row", "category", "category-and-row"])
 @pytest.mark.parametrize("entry", [category(), line_of("Templates")], ids=["pick", "text-line"])
-def test_a_category_is_lifted_by_its_own_name_and_never_by_the_name_of_a_document(entry, guidance, lifted):
-    assert exclusion_scopes(f"[Sheet: HR] {guidance}", [entry], templates()) == [{"only": None, "except": lifted}]
+def test_a_category_is_never_lifted(entry, guidance):
+    assert exclusion_scopes(f"[Sheet: HR] {guidance}", [entry], templates()) == [{"only": None, "except": []}]
+
+
+def test_a_shortened_document_name_lifts_nothing_of_its_category_and_is_shown():
+    rows = [row("Org_OnboardingTemplatesGlobal.docx", category="Templates")]
+    guidance = "[Sheet: Policies] Use the Onboarding Templates."
+    assert exclusion_scopes(guidance, [category()], rows) == [{"only": None, "except": []}]
+    assert [(c["position"], c["lifts"]) for c in found(guidance, [category()], *rows)] == [(0, False)]
+
+
+@pytest.mark.parametrize(("outcome", "options"), [
+    ("clear", [pick("Onboarding Template.docx"), pick("Salary Table.pdf")]),
+    ("choose", [pick("Onboarding Template.docx")]), ("clear", [category()])],
+    ids=["two-documents", "unclear", "category"])
+def test_a_text_line_that_does_not_stand_for_one_document_lifts_nothing(outcome, options):
+    entry, guidance = line_of("Onboarding Template"), "[Sheet: HR] Use Onboarding Template.docx"
+    lines = [{"position": 0, "text": entry["text"], "outcome": outcome, "options": options}]
+    assert exclusion_scopes(guidance, [entry], templates(), lines) == [{"only": None, "except": []}]
+    assert [c["lifts"] for c in find_conflicts(guidance, [entry], templates(), lines)] == [False]
+
+
+def test_a_text_line_of_one_document_is_lifted_by_the_document_name_and_not_by_its_own_words():
+    entry, rows = line_of("Statment of Aplicability"), [row(STORED)]
+    full = "[Sheet: HR] Use the Org Statement of Applicability Global."
+    assert exclusion_scopes(full, [entry], rows) == [{"only": None, "except": ["HR"]}]
+    words = "[Sheet: HR] Skip the Statment of Aplicability."
+    assert exclusion_scopes(words, [entry], rows) == [{"only": None, "except": []}]
+    assert [c["lifts"] for c in found(words, [entry], *rows)] == [False]
 
 
 @pytest.mark.parametrize("entry", [pick("Salary Table.pdf"), pick("Unrelated title", "ABC-12")], ids=["name", "issue-key"])

@@ -1855,10 +1855,11 @@ def test_only_a_run_with_a_config_writes_a_sheet_check_and_an_applied_list(sessi
         ["1 exclusions are applied to the search"] if configured else [])
 
 
-@pytest.mark.parametrize("guidance, kept", [("[Sheet: HR] Use Onboarding Template.docx", 0), ("[Sheet: HR] Use the templates.", 1)],
-                         ids=["document-name", "category-name"])
-def test_a_document_name_in_a_limited_guidance_line_keeps_the_rest_of_its_category_out(session_factory, guidance, kept):
-    items = [_filed("k1", "Onboarding Template.docx", "Templates"), _filed("k2", "Salary Table.pdf", "Templates")]
+@pytest.mark.parametrize("guidance, removed", [
+    ("[Sheet: HR] Use Onboarding Template.docx", False), ("[Sheet: HR] Use Onboarding Template.docx", True),
+    ("[Sheet: HR] Use the templates.", False)], ids=["document-name", "removed-document-name", "category-name"])
+def test_a_limited_guidance_line_never_opens_an_excluded_category(session_factory, guidance, removed):
+    items = [_filed("k1", "Onboarding Template.docx", "Templates", removed), _filed("k2", "Salary Table.pdf", "Templates")]
     held, _ = _excluded_of(session_factory, [{"kind": "category", "source_id": 1, "category": "Templates"}], items,
                            guidance=guidance, sheets=("HR",))
-    assert len(_filtered(_Index([_hit(name="Salary Table.pdf")]), held)("q", sheet="HR")) == kept
+    assert _filtered(_Index([_hit(name="Salary Table.pdf")]), held)("q", sheet="HR") == []

@@ -136,6 +136,7 @@ def test_the_answer_body_holds_the_conflict_choices_and_asks_for_a_sheet_on_a_li
     pair = {"guidance_line": 1, "position": 0, "text": "Use the SoA."}
     empty = {"base_version": 4, "answers": []}
     assert conflicts["none"] == conflicts["noSheet"] == conflicts["limitUnset"] == conflicts["stale"] == empty
+    assert conflicts["lostLift"] == empty
     assert conflicts["keep"] == {**empty, "conflicts": [{**pair, "keep": "exclusion"}]}
     assert conflicts["typed"]["conflicts"] == [{**pair, "keep": "limit_exclusion", "sheet": "Legacy"}]
     assert conflicts["picked"]["conflicts"] == [{**pair, "position": 2, "keep": "limit_guidance", "sheet": "Page 1"}]

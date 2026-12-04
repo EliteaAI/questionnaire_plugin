@@ -64,6 +64,7 @@ function SheetField({ id, sheets, choice, disabled, onChange }) {
 }
 
 // A guidance line that names an excluded document: choose the side that stays, or limit one side to a sheet.
+// A limit of the guidance line is offered only when that line would then lift the exclusion.
 function ConflictRow({ conflict, choice, sheets, canEdit, busy, onChange }) {
   const id = `check-conflict-${conflict.guidance_line}-${conflict.position}`
   return (
@@ -71,7 +72,7 @@ function ConflictRow({ conflict, choice, sheets, canEdit, busy, onChange }) {
       <Typography id={`${id}-text`} sx={{ fontWeight: 600 }}>{conflictLabel(conflict)}</Typography>
       {canEdit && (
         <RadioGroup aria-labelledby={`${id}-text`} value={choice.keep || ''} onChange={event => onChange({ ...choice, keep: event.target.value })}>
-          {CONFLICT_CHOICES.map(option => (
+          {CONFLICT_CHOICES.filter(option => conflict.lifts || option.value !== 'limit_guidance').map(option => (
             <FormControlLabel key={option.value} value={option.value} label={option.label} control={<Radio size="small" disabled={busy} />} />
           ))}
         </RadioGroup>

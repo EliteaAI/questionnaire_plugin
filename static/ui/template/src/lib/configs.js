@@ -148,7 +148,8 @@ export const limitQuestion = limit => `No sheet of this questionnaire is named "
 const limitPlace = limit => (limit.target === 'guidance' ? { guidance_line: limit.guidance_line } : { position: limit.position })
 
 // The keys of the choices hold the texts too, so a choice never moves to another item after a reload.
-export const conflictKey = conflict => JSON.stringify(['conflict', conflict.guidance_line, conflict.position, conflict.guidance_text, conflict.exclusion])
+// A conflict key also holds `lifts`, so a guidance limit is never sent after the line stops lifting the exclusion.
+export const conflictKey = conflict => JSON.stringify(['conflict', conflict.guidance_line, conflict.position, conflict.guidance_text, conflict.exclusion, conflict.lifts])
 export const limitKey = limit => JSON.stringify(['limit', limit.target, limitPlace(limit), limit.sheet])
 
 // The sheet of a choice `{ picked, typed }`: the written name, else the one chosen from the list.

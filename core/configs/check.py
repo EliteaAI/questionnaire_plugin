@@ -460,6 +460,18 @@ class _Mentions:
         return found
 
 
+def _lift_mentions(exclusions: list[dict[str, Any]], lines: list[dict[str, Any]]) -> _Mentions:
+    """The mention index of the names that can lift an exclusion. Only an exclusion of exactly one document has
+    them: its catalog name and its issue key."""
+    options = {line["position"]: line["options"] for line in lines if line["outcome"] == "clear"}
+    names = []
+    for position, entry in enumerate(exclusions):
+        picks = options.get(position, []) if entry.get("kind") == "text" else [entry]
+        one_document = len(picks) == 1 and picks[0]["kind"] == "document"
+        names.append(exclusion_names(picks, [], [])[0] if one_document else [])
+    return _Mentions(names)
+
+
 def _same_questions(first: str | None, second: str | None) -> bool:
     """Two items are for the same questions when both have no limit or both name one sheet."""
     if first is None or second is None:
@@ -469,22 +481,31 @@ def _same_questions(first: str | None, second: str | None) -> bool:
 
 def find_conflicts(guidance: str | None, exclusions: list[dict[str, Any]], rows: list[CatalogRow],
                    lines: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """One conflict per pair of a guidance line and an exclusion that it mentions, for the same questions; ordered by
-    line, then position, at most ``MAX_CONFLICTS``. ``lines`` are the ``check_lines`` results when the caller has them."""
+    """The conflicts of guidance lines with the exclusions they mention; ordered by line, then position, at most
+    ``MAX_CONFLICTS``. A pair conflicts when both are for the same questions. ``lifts`` says that the exclusion has no
+    sheet and the line holds a full name that can lift it. A limited line also conflicts with an unlimited exclusion
+    that it cannot lift. Without that, the sheet limit would have no effect and no notice. ``lines`` are the
+    ``check_lines`` results when the caller has them."""
     pieces = guidance_lines(guidance)
     if not pieces or not exclusions:
         return []
+    if lines is None:
+        lines = check_lines(_text_lines(exclusions), rows)
     mentions = _Mentions(exclusion_names(exclusions, rows, lines))
+    lifting = _lift_mentions(exclusions, lines)
     sheets = [entry_sheet(entry) for entry in exclusions]
     out: list[dict[str, Any]] = []
     for piece in pieces:
+        full_names = {position for position, (_, full) in lifting.find(piece.text).items() if full}
         for position, (name, _) in sorted(mentions.find(piece.text).items()):
-            if not _same_questions(piece.sheet, sheets[position]):
+            lifts = sheets[position] is None and position in full_names
+            lifts_nothing = piece.sheet is not None and sheets[position] is None and not lifts
+            if not (lifts_nothing or _same_questions(piece.sheet, sheets[position])):
                 continue
             entry = exclusions[position]
             label = entry.get("text") or entry.get("name") or entry.get("category") or entry.get("key")
             out.append({"guidance_line": piece.index, "guidance_text": piece.text, "position": position,
-                        "exclusion": label, "name": name, "sheet": sheets[position]})
+                        "exclusion": label, "name": name, "sheet": sheets[position], "lifts": lifts})
             if len(out) == MAX_CONFLICTS:
                 return out
     return out
@@ -493,25 +514,20 @@ def find_conflicts(guidance: str | None, exclusions: list[dict[str, Any]], rows:
 def exclusion_scopes(guidance: str | None, exclusions: list[dict[str, Any]], rows: list[CatalogRow],
                      lines: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Per exclusion position ``{"only": sheet or None, "except": [sheets]}``. A limited guidance line lifts an
-    unlimited exclusion on its sheet, and only when it holds a whole name of the exclusion itself and no whole name of
-    a document that only its category brings: a loose match, or one document, must not let other documents in."""
+    unlimited exclusion on its sheet. The line must hold the full name of the one document that the exclusion stands
+    for. A part of a name can mean another document. A category is never lifted: its name is often a word inside
+    document names. The words of a text line are no name for the same reason."""
     scopes: list[dict[str, Any]] = [{"only": entry_sheet(entry), "except": []} for entry in exclusions]
     limited = [piece for piece in guidance_lines(guidance) if piece.sheet is not None]
     if not limited or not exclusions:
         return scopes
     if lines is None:
         lines = check_lines(_text_lines(exclusions), rows)
-    own = exclusion_names(exclusions, [], lines)        # with no rows, a category gives its own name only
-    added = [[n for n in names if n not in mine] for names, mine in zip(exclusion_names(exclusions, rows, lines), own)]
-    lifting, documents = _Mentions(own), _Mentions(added)
+    lifting = _lift_mentions(exclusions, lines)
     for piece in limited:
-        # A file name often holds the word of its category, and a match keeps no place in the text, so a piece that
-        # names such a file lifts nothing of that category.
-        named = {position for position, (_, full) in documents.find(piece.text).items() if full}
         for position, (_, full) in lifting.find(piece.text).items():
             scope = scopes[position]
-            if (full and position not in named and scope["only"] is None
-                    and not any(same_sheet(piece.sheet, s) for s in scope["except"])):
+            if full and scope["only"] is None and not any(same_sheet(piece.sheet, s) for s in scope["except"]):
                 scope["except"].append(piece.sheet)
     return scopes
 

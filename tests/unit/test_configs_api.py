@@ -1129,7 +1129,9 @@ def test_a_deleted_source_gives_no_match_and_its_picks_stay_marked(env):
 
 PLAN = "Incident Response Plan.docx"
 CITE = "Use the Statement of Applicability."
+FULL = "Use the Org Statement of Applicability Global."
 OVERLAP = "two choices of the body change the same item"
+LIFTS_NOTHING = "this guidance line lifts no exclusion; keep the exclusion, keep the guidance or limit the exclusion"
 
 
 def two_documents(sf):
@@ -1168,7 +1170,7 @@ def test_a_config_read_shows_a_guidance_conflict(env):
     assert check["limits"] == [] and check["lines"] == [] and check["open"] == 1
     assert check["conflicts"] == [{"guidance_line": 1, "guidance_text": CITE, "position": 0,
                                    "exclusion": "Org_StatementOfApplicabilityGlobal.pdf",
-                                   "name": "Org_StatementOfApplicabilityGlobal.pdf", "sheet": None}]
+                                   "name": "Org_StatementOfApplicabilityGlobal.pdf", "sheet": None, "lifts": False}]
 
 
 def test_keeping_the_exclusion_cuts_the_guidance_sentence(env):
@@ -1213,19 +1215,36 @@ def test_limiting_the_exclusion_writes_the_sheet_on_it(env, entry, expected):
 def test_limiting_the_guidance_gives_the_sentence_its_own_line(env):
     c, _, sf = env
     two_documents(sf)
-    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=f"Be brief. {CITE} Cite sources.\nKeep it short.")["id"]
-    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "limit_guidance", sheet="Legacy")])
-    assert body["latest"]["guidance"] == f"Be brief.\n[Sheet: Legacy] {CITE}\nCite sources.\nKeep it short."
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=f"Be brief. {FULL} Cite sources.\nKeep it short.")["id"]
+    assert [conflict["lifts"] for conflict in checked(c, config_id)["conflicts"]] == [True]
+    body = decided(c, config_id, 1, conflicts=[choice(1, 0, FULL, "limit_guidance", sheet="Legacy")])
+    assert body["latest"]["guidance"] == f"Be brief.\n[Sheet: Legacy] {FULL}\nCite sources.\nKeep it short."
     assert body["latest"]["exclusions"] == [stored()] and body["exclusion_check"]["conflicts"] == []
 
 
-def test_the_rest_of_a_limited_guidance_line_keeps_its_old_sheet(env):
+@pytest.mark.parametrize(("entry", "guidance", "line"), [
+    (pick_of(1, "soa.pdf"), CITE, CITE),
+    (category(value="Templates"), "Use the templates.", "Use the templates."),
+    (pick_of(1, "soa.pdf"), f"[Sheet: Ops] {CITE}", CITE),
+    ({**pick_of(1, "soa.pdf"), "sheet": "Ops"}, f"[Sheet: Ops] {FULL}", FULL)],
+    ids=["partial-name", "category", "limited-line-partial-name", "limited-exclusion"])
+def test_a_guidance_limit_that_would_lift_nothing_is_shown_and_refused(env, entry, guidance, line):
+    c, _, sf = env
+    two_documents(sf)
+    add_catalog(sf, 1, key="rules.docx", name="Access Rules.docx", category="Templates")
+    config_id = make(c, exclusions=[entry], guidance=guidance)["id"]
+    assert [(found["guidance_text"], found["lifts"]) for found in checked(c, config_id)["conflicts"]] == [(line, False)]
+    refused(decide(c, config_id, 1, conflicts=[choice(0, 0, line, "limit_guidance", sheet="Legacy")]), LIFTS_NOTHING)
+    assert version_count(sf) == 1
+
+
+def test_cutting_a_sentence_of_a_limited_guidance_line_keeps_the_sheet_of_the_rest(env):
     c, _, sf = env
     two_documents(sf)
     config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}],
                      guidance=f"[Sheet: Ops] Be brief. {CITE} Cite sources.")["id"]
-    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "limit_guidance", sheet="Legacy")])
-    assert body["latest"]["guidance"] == f"[Sheet: Ops] Be brief.\n[Sheet: Legacy] {CITE}\n[Sheet: Ops] Cite sources."
+    body = decided(c, config_id, 1, conflicts=[choice(1, 0, CITE, "exclusion")])
+    assert body["latest"]["guidance"] == "[Sheet: Ops] Be brief. Cite sources."
     assert body["exclusion_check"]["conflicts"] == []
 
 
@@ -1303,12 +1322,13 @@ def test_answers_and_conflict_choices_name_the_positions_of_the_base_version(env
     assert version_count(sf) == 2
 
 
-@pytest.mark.parametrize(("keep", "sheet"), [("limit_exclusion", "ops"), ("limit_guidance", " Ops ")])
-def test_a_limit_to_the_sheet_the_item_already_has_is_refused_and_writes_no_version(env, keep, sheet):
+@pytest.mark.parametrize(("keep", "sheet", "message"), [
+    ("limit_exclusion", "ops", "the item is already limited to that sheet"), ("limit_guidance", " Ops ", LIFTS_NOTHING)])
+def test_a_limit_to_the_sheet_the_item_already_has_is_refused_and_writes_no_version(env, keep, sheet, message):
     c, _, sf = env
     two_documents(sf)
     config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}], guidance=f"[Sheet: Ops] {CITE}")["id"]
-    refused(decide(c, config_id, 1, conflicts=[choice(0, 0, CITE, keep, sheet=sheet)]), "the item is already limited to that sheet")
+    refused(decide(c, config_id, 1, conflicts=[choice(0, 0, CITE, keep, sheet=sheet)]), message)
     assert version_count(sf) == 1
 
 
@@ -1353,13 +1373,14 @@ def test_a_limits_answer_and_an_answer_on_one_line_both_apply(env):
 def test_a_limit_that_makes_the_guidance_too_long_is_refused(env):
     c, _, sf = env
     two_documents(sf)
-    guidance = f"{CITE}\n" + "a" * (20000 - len(CITE) - 1)
+    guidance = f"{FULL}\n" + "a" * (20000 - len(FULL) - 1)
     config_id = make(c, exclusions=[pick_of(1, "soa.pdf")], guidance=guidance)["id"]
-    response = decide(c, config_id, 1, conflicts=[choice(0, 0, CITE, "limit_guidance", sheet="Legacy")])
-    assert response.status_code == 400 and "guidance" in response.get_json()["error"] and version_count(sf) == 1
+    refused(decide(c, config_id, 1, conflicts=[choice(0, 0, FULL, "limit_guidance", sheet="Legacy")]),
+            "guidance must be text of at most")
+    assert version_count(sf) == 1
 
 
-BOTH = "Use the Statement of Applicability and the Incident Response Plan."
+BOTH = "Use the Org Statement of Applicability Global and the Incident Response Plan."
 
 
 @pytest.mark.parametrize(("guidance", "lists", "exclusions", "new_guidance"), [

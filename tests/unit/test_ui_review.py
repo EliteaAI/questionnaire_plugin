@@ -1759,7 +1759,7 @@ out({ idle, text: textOf(), reload: enabled('Reload'), continues: enabled('Conti
 
 # A conflict between the guidance and an exclusion, and a sheet limit that names no sheet of the run.
 CONFLICT_WORLD = CLARIFICATION_WORLD + """
-const conflict = { guidance_line: 1, guidance_text: 'Use the SoA.', position: 0, exclusion: 'SoA', name: 'SoA 2024.pdf', sheet: null }
+const conflict = { guidance_line: 1, guidance_text: 'Use the SoA.', position: 0, exclusion: 'SoA', name: 'SoA 2024.pdf', sheet: null, lifts: true }
 const checked = (version, open, conflicts) => ({ id: 5, current_version: version, exclusion_check: { open, lines: [], conflicts, limits: [] } })
 const sheets = ['Access Control', 'Page 1']
 const offered = id => field(id).children.filter(n => n.type === 'MenuItem').map(n => n.props.value)
@@ -1793,6 +1793,14 @@ out({ values, idle, fieldsBefore, noSheet, selects, withSheet, body: answer().bo
     assert seen["selects"] == 0
     assert seen["body"] == {"base_version": 2, "answers": [], "conflicts": [
         {"guidance_line": 1, "position": 0, "text": "Use the SoA.", "keep": "limit_exclusion", "sheet": "Legacy"}]}
+
+
+def test_a_conflict_whose_guidance_line_would_lift_nothing_offers_three_choices(bundle):
+    seen = bundle(CONFLICT_WORLD + """
+await mount(ui.ExclusionCheck, { ...props(true), check: checked(2, 1, [{ ...conflict, lifts: false }]).exclusion_check })
+out(all('FormControlLabel').map(n => n.props.value).filter(Boolean))
+""")
+    assert seen == ["exclusion", "guidance", "limit_exclusion"]
 
 
 def test_a_viewer_reads_a_conflict_and_a_sheet_limit_with_no_control(bundle):

@@ -242,7 +242,7 @@ function checkAnswers() {
 
 // The conflict rows, the sheet limit rows and the picks that hold a sheet.
 function conflictAnswers() {
-  const conflict = { guidance_line: 1, guidance_text: 'Use the SoA.', position: 0, exclusion: 'SoA', name: 'SoA 2024.pdf', sheet: null }
+  const conflict = { guidance_line: 1, guidance_text: 'Use the SoA.', position: 0, exclusion: 'SoA', name: 'SoA 2024.pdf', sheet: null, lifts: true }
   const second = { ...conflict, position: 2 }
   const limits = [{ target: 'guidance', guidance_line: 0, sheet: 'Legacy' }, { target: 'exclusion', position: 3, sheet: 'Régi 日本' }]
   const key = configs.conflictKey(conflict)
@@ -274,6 +274,7 @@ function conflictAnswers() {
     limits: body({ [configs.limitKey(limits[0])]: { typed: ' Page 250 ' }, [configs.limitKey(limits[1])]: { remove: true } }),
     limitUnset: body({ [configs.limitKey(limits[0])]: { remove: false }, [configs.limitKey(limits[1])]: { picked: '' } }),
     stale: body({ [key]: { keep: 'exclusion' } }, [{ ...conflict, guidance_text: 'Use the SoA 2024.' }], []),
+    lostLift: body({ [key]: { keep: 'limit_guidance', typed: 'Legacy' } }, [{ ...conflict, lifts: false }], []),
     missing: [missing(undefined), missing({ keep: 'guidance' }), missing({ keep: 'limit_guidance' }), missing({ keep: 'limit_exclusion', picked: 'A' })],
     counts: [body({}), body({ [key]: { keep: 'guidance' }, [configs.limitKey(limits[0])]: { remove: true } })].map(configs.answerCount),
   }
