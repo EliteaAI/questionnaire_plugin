@@ -13,7 +13,11 @@ from plugins.questionnaire_plugin.core.configs.check import (
     tokens,
 )
 from plugins.questionnaire_plugin.core.db.base import utcnow
-from plugins.questionnaire_plugin.core.db.models import CatalogItem, ConfigVersion, Source
+from plugins.questionnaire_plugin.core.db.models import (
+    CatalogItem,
+    ConfigVersion,
+    Source,
+)
 
 SOA = "Statement of Applicability"
 P1, P2 = 1, 2
