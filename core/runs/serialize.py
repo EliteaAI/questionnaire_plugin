@@ -178,7 +178,7 @@ def validate_new_run(payload: Any) -> dict[str, Any]:
             raise ValidationFailure(f"config_version must be a whole number from 1 to {MAX_ID}")
         if config_id is None:
             raise ValidationFailure("config_version needs config_id")
-    review =payload.get("review_questions", False)
+    review = payload.get("review_questions", False)
     if not isinstance(review, bool):
         raise ValidationFailure("review_questions must be true or false")
     return {"name": name.strip(), "extra_context": extra, "source_ids": list(dict.fromkeys(source_ids)),

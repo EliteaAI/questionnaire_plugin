@@ -30,8 +30,8 @@ export const idText = value => ((typeof value === 'string' || typeof value === '
 // "#configs/3" -> {name, view: 'config', id: '3'}, "#configs/3/versions/2" -> {name, view: 'version', id: '3', version: '2'},
 // "#evaluations/5" -> {name, view: 'evaluation', id: '5'}, "#evaluations/compare?a=5&b=6" -> {name, view: 'compare', a: '5', b: '6'}.
 // An unknown first part gives the runs list. A part that is not a number from 1 up falls back to the list of its page.
-// On the new-run route `version` has no meaning without a config and is left out when it is not a number from 1 up, so
-// the page never asks the server for a version that cannot exist.
+// On the new-run route `version` has no meaning without a config and is left out when it is not a number from 1 up to
+// 2**31-1, so the page never asks the server for a version that cannot exist.
 export function parseHashRoute(hash, names) {
   const [path, query = ''] = String(hash ?? '').replace(/^#\/?/, '').split('?', 2)
   const [name, arg, third, fourth] = path.split('/')
@@ -40,7 +40,9 @@ export function parseHashRoute(hash, names) {
     if (arg === 'new') {
       const params = new URLSearchParams(query)
       const configId = idText(params.get('config'))
-      const version = configId ? idText(params.get('version')) : null
+      const text = configId ? idText(params.get('version')) : null
+      // The server refuses a config_version over MAX_ID (2**31-1, as idFilter of lib/runs.js), so such a version is dropped here.
+      const version = text && Number(text) <= 2 ** 31 - 1 ? text : null
       return version ? { name, view: 'new', configId, version } : { name, view: 'new', configId }
     }
     if (RUN_ID.test(arg ?? '')) return { name, view: 'run', id: arg }

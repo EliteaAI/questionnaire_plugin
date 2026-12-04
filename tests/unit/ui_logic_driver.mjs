@@ -496,6 +496,7 @@ function historyAnswers() {
       '#runs/new?config=3&version=2', '#runs/new?version=2&config=3', '#runs/new?config=3&version=0', '#runs/new?config=3&version=x',
       '#runs/new?config=3&version=2.5', '#runs/new?config=3&version=', '#runs/new?version=2', '#runs/new?config=abc&version=2',
       '#runs/new?config=3&version=1234567890123456', '#runs/new?config=3',
+      '#runs/new?config=3&version=3000000000', '#runs/new?config=3&version=2147483647', '#runs/new?config=3&version=2147483648',
     ].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
     pinnedLabels: [
       { config_id: 4, config_name: 'Bank', config_version: 3, config_version_id: 11, status: 'draft' },

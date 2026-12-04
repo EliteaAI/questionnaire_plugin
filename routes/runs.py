@@ -253,8 +253,10 @@ class Route:
             else:
                 run.status = lifecycle.QUEUED
             run.queued_at = utcnow()
+            # A failed lookup (None) keeps the name stored for the same user; another user gets the new value, also None.
+            if starter_name is not None or run.started_by != actor.user_id:
+                run.started_by_name = starter_name
             run.started_by = actor.user_id
-            run.started_by_name = starter_name
             run.pause_reason = None
             run.error = None
             _event(session, actor, run, "answering started after review" if after_review else "run started")

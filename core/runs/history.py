@@ -126,6 +126,7 @@ def run_filter_criteria(filters: RunFilters, project_id: int) -> list[ColumnElem
     if filters.date_to is not None and filters.date_to < dt.date.max:      # `to` is a whole day, so the end is the next midnight
         criteria.append(when < _day_start(filters.date_to + dt.timedelta(days=1)))
     if filters.query:
+        # lean: no index; add a trigram index when a project passes 10,000 runs
         pattern = like_pattern(filters.query)
         config_ids = select(Config.id).where(and_(Config.project_id == project_id,
                                                   func.lower(Config.name).like(pattern, escape="\\")))

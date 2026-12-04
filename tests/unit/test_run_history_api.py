@@ -250,6 +250,24 @@ def test_list_and_detail_show_the_starter_name_and_the_cost_tokens(env, names):
         assert s.get(Run, nameless.get_json()["id"]).started_by_name is None
 
 
+@pytest.mark.parametrize("confirming_user, expected", [(EDITOR, "Eda Editor"), (ADMIN, None)],
+                         ids=["same_user_keeps_the_name", "other_user_stores_none"])
+def test_confirm_after_review_with_a_failing_name_lookup_keeps_only_the_name_of_the_same_user(
+        env, names, confirming_user, expected):
+    c, fake, sf = env
+    rid = _started(c, fake)
+    _settle(sf, rid, lifecycle.REVIEW_PENDING)
+    with sf() as s:
+        s.add(RunQuestion(project_id=P1, run_id=rid, ordinal=1, text_original="Q1?", location={}))
+        s.commit()
+    names.clear()           # the lookup fails now
+    confirmed = c.post(f"/backend/runs/{rid}/start", headers=hdr(confirming_user), query_string={"revision": 0})
+    assert confirmed.status_code == 202, confirmed.get_json()
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert (run.started_by, run.started_by_name) == (confirming_user, expected)
+
+
 # --------------------------------------------------------------------------------------------- starters
 
 def test_starters_list_is_project_scoped_and_open_to_every_member(env):

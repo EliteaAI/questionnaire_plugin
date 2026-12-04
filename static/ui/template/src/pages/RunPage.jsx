@@ -211,7 +211,7 @@ export default function RunPage({ id, me }) {
   const [notice, setNotice] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
-  const load =useCallback(signal => apiGet(`/runs/${id}`, { signal })
+  const load = useCallback(signal => apiGet(`/runs/${id}`, { signal })
     .then(run => setState({ status: 'ready', run, error: null }))
     .catch(error => {
       if (error.name === 'AbortError') return

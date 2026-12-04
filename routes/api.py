@@ -211,8 +211,10 @@ class Route:
     def api_run_input_download(self, run_id, index):
         """One input file of the run, by its position in ``run.files``. The key comes from the stored entry (an entry
         without one falls back to the input path of its name, as the extract stage does) and the bucket is the
-        project's runs bucket, so the request cannot name a path. The file is read into memory (at most the 50 MB
-        upload cap)."""
+        project's runs bucket, so the request cannot name a path. The files route refuses a file over
+        ``MAX_RUN_FILE_BYTES`` (50 MB), so a stored entry is at most that size; the platform client caps any read at
+        200 MB."""
+        # lean: the file is read into memory, up to 50 MB (MAX_RUN_FILE_BYTES); stream it when the platform client streams
         # A local import: routes/sources.py and routes/runs.py import `_error` from this module.
         from .sources import _platform, _platform_error
         actor = current_actor()

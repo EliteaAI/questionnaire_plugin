@@ -225,6 +225,9 @@ def test_new_run_route_reads_the_config_version(answers):
     assert routes[8] == routes[9] == {**new, "configId": "3"}
     # a version with no valid config means nothing
     assert routes[6] == routes[7] == {**new, "configId": None}
+    # the server takes a version up to 2**31-1: the top value stays, one more and 3 billion are dropped
+    assert routes[10] == routes[12] == {**new, "configId": "3"}
+    assert routes[11] == {**new, "configId": "3", "version": "2147483647"}
 
 
 def test_a_draft_that_holds_a_pinned_version_does_not_say_at_start(answers):

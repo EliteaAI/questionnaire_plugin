@@ -111,12 +111,15 @@ def test_upgrade_sql_for_postgresql_and_downgrade_drop_the_columns():
     assert "ADD COLUMN" not in down and "DROP TABLE" not in down
 
 
-def test_migration_follows_0009_and_leaves_one_head():
+def test_migration_follows_0009_and_is_on_the_path_to_the_one_head():
     module = _load()
     assert module.revision == "0010_run_history" and module.down_revision == "0009_review_revision"
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert script.get_revision(module.revision).down_revision == module.down_revision
-    assert script.get_heads() == [module.revision]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    # A later revision may sit on top, so the check is that this one is on the path to the head.
+    assert module.revision in {rev.revision for rev in script.walk_revisions(base="base", head=heads[0])}
     assert sorted(module.__all__) == ["branch_labels", "depends_on", "down_revision", "revision"]
 
 
