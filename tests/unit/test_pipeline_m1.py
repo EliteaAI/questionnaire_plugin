@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from sqlalchemy import event
 
+from plugins.questionnaire_plugin.core.configs.service import answer_exclusions, validate_answers
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
@@ -490,14 +491,15 @@ def test_a_cancel_asked_during_extraction_wins_over_the_hold(session_factory):
 SOA = "Statement of Applicability"
 
 
-def _with_version(session_factory, run_id, src_id, exclusions, catalog=()):
-    """Pin a config version with ``exclusions`` to the run; ``catalog`` is a list of (key, name) rows of the source."""
+def _with_version(session_factory, run_id, src_id, exclusions, catalog=(), guidance=None):
+    """Pin a config version with ``exclusions`` and ``guidance`` to the run; ``catalog`` is a list of (key, name) rows
+    of the source."""
     with session_factory() as s:
-        config = Config(project_id=P, name="Standard", current_version=1)
+        config = Config(project_id=P, name=f"Standard {run_id} {s.query(Config).count()}", current_version=1)
         s.add(config)
         s.flush()
         version = ConfigVersion(project_id=P, config_id=config.id, version=1, sources=[src_id], created_at=utcnow(),
-                                exclusions=exclusions)
+                                exclusions=exclusions, guidance=guidance)
         s.add(version)
         s.add_all(CatalogItem(project_id=P, source_id=src_id, item_key=key, kind="file", name=name)
                   for key, name in catalog)
@@ -1496,3 +1498,158 @@ def test_the_catalog_is_read_the_same_number_of_times_for_one_question_and_for_m
     assert one_reads >= 1
     assert many_searches > one_searches      # the per-question search ran more often, so a read inside it would show
     assert many_reads == one_reads
+
+
+# ------------------------------------------------------------ guidance conflicts and sheet limits
+
+CITE = "Use the Statement of Applicability."
+
+
+def _pick(src_id, name, key=None, **extra):
+    return {"kind": "document", "source_id": src_id, "key": key or name, "name": name, **extra}
+
+
+def _answer_and_continue(session_factory, run_id, **lists):
+    """What the answer route and then Continue write."""
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        config = s.get(Config, run.config_id)
+        version = answer_exclusions(s, P, None, config, validate_answers({"base_version": config.current_version, **lists}))
+        run.config_version_id = version.id
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        s.commit()
+
+
+def _checked_run(session_factory, run_id):
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        return run.progress.get("sheet_check"), (run.settings_snapshot or {}).get("exclusions.applied")
+
+
+def _sheet_run(session_factory, sheets=("Access Control", "Policies")):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2, sheets=sheets)
+    srv = services(xlsx=xlsx)
+    return (*_run(session_factory, srv, xlsx), srv)
+
+
+def test_a_run_with_a_conflict_waits_and_finishes_after_the_exclusion_is_kept(session_factory):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, f"{SOA}.pdf")], guidance=CITE)
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    with session_factory() as s:
+        assert s.get(Run, run_id).error == "1 exclusions of the config need an answer."
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0
+    assert _answer_calls(srv) == [] and _checked_run(session_factory, run_id)[1] is None
+    _answer_and_continue(session_factory, run_id,
+                         conflicts=[{"guidance_line": 0, "position": 0, "text": CITE, "keep": "exclusion"}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+
+
+def test_a_limit_that_names_no_sheet_makes_the_run_ask_and_the_answer_lets_it_go_on(session_factory):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf", sheet="Legacy")])
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    assert _checked_run(session_factory, run_id) == (
+        {"version": 1, "sheets": ["Access Control", "Policies"],
+         "limits": [{"target": "exclusion", "position": 0, "sheet": "Legacy"}]}, None)
+    _answer_and_continue(session_factory, run_id,
+                         limits=[{"target": "exclusion", "position": 0, "sheet": "Legacy", "to": "Access Control"}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    sheet_check, applied = _checked_run(session_factory, run_id)
+    assert sheet_check["limits"] == [] and sheet_check["version"] == 2
+    assert applied == [{"kind": "document", "source_id": src_id, "key": "Zeta.pdf", "name": "Zeta.pdf",
+                        "only": "Access Control", "except": []}]
+
+
+def test_a_pdf_questionnaire_offers_its_pages_as_sheets(session_factory):
+    data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]},
+                      {"lines": ["2. Who approves access rights to the data centre?"]}])
+    srv = services(files={"scan.pdf": data})
+    srv.overrides.update({"run.retries": 0})
+    run_id, src_id = _run(session_factory, srv, data, name="scan.pdf")
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf", sheet="Access Control")])
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    assert _checked_run(session_factory, run_id)[0]["sheets"] == ["Page 1", "Page 2"]
+    _answer_and_continue(session_factory, run_id,
+                         limits=[{"target": "exclusion", "position": 0, "sheet": "Access Control", "to": None}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+
+
+def test_a_review_run_asks_for_the_sheet_before_the_hold_and_never_after_confirm(session_factory):
+    run_id, srv = _review_run(session_factory)
+    with session_factory() as s:
+        src_id = s.get(Run, run_id).source_ids[0]
+    limited = [_pick(src_id, "Zeta.pdf", sheet="Legacy")]
+    _with_version(session_factory, run_id, src_id, limited)
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    _answer_and_continue(session_factory, run_id,
+                         limits=[{"target": "exclusion", "position": 0, "sheet": "Legacy", "to": None}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    held = _checked_run(session_factory, run_id)
+    _with_version(session_factory, run_id, src_id, limited)
+    with session_factory() as s:
+        _confirm(s)
+        run = s.query(Run).one()
+        run.progress = {**run.progress, "review_held": True}
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    assert _checked_run(session_factory, run_id) == held and held[1][0]["name"] == "Zeta.pdf"
+
+
+def _check_only(session_factory, sheets, exclusions, **version):
+    """A queued run with one stored question per entry of ``sheets``, ``(file, sheet)``, driven through the check."""
+    srv = services()
+    run_id, src_id = _run(session_factory, srv, None, files={"a.pdf": b"%PDF"})
+    with session_factory() as s:
+        s.add_all(RunQuestion(project_id=P, run_id=run_id, ordinal=n, client_number=str(n), text_original="Why?",
+                              location={"file": file, "sheet": sheet, "row": 1}) for n, (file, sheet) in enumerate(sheets, 1))
+        s.commit()
+    _with_version(session_factory, run_id, src_id, exclusions(src_id), **version)
+    return run_id, _drive(session_factory, run_id, srv, [ConfigCheckStage()]), srv
+
+
+def test_the_check_freezes_the_picks_and_the_clear_lines_with_their_sheets(session_factory):
+    def entries(src_id):
+        return [_pick(src_id, "Zeta Handbook.pdf", "zeta"), _text(f"[Sheet: policies] {SOA}"),
+                {"kind": "category", "source_id": src_id, "category": "Templates"}]
+
+    run_id, status, _ = _check_only(session_factory, [("a.xlsx", "Access Control"), ("a.xlsx", "Policies")], entries,
+                                    catalog=[("soa", f"{SOA}.pdf")],
+                                    guidance="[Sheet: Access Control] Use the Zeta Handbook.")
+    assert status == lifecycle.FINISHED
+    applied = _checked_run(session_factory, run_id)[1]
+    src_id = applied[0]["source_id"]
+    assert applied == [
+        {"kind": "document", "source_id": src_id, "key": "zeta", "name": "Zeta Handbook.pdf", "only": None,
+         "except": ["Access Control"]},
+        {"kind": "document", "source_id": src_id, "key": "soa", "name": f"{SOA}.pdf", "only": "policies", "except": []},
+        {"kind": "category", "source_id": src_id, "category": "Templates", "only": None, "except": []}]
+
+
+def test_a_limit_past_the_stored_sheet_names_is_still_a_sheet(session_factory):
+    run_id, status, _ = _check_only(session_factory, [("long.pdf", f"Page {n}") for n in range(1, 301)],
+                                    lambda src: [_pick(src, "Zeta.pdf", sheet="page 250")])
+    sheet_check, applied = _checked_run(session_factory, run_id)
+    assert status == lifecycle.FINISHED and sheet_check["limits"] == [] and applied[0]["only"] == "page 250"
+    assert sheet_check["sheets"] == [f"Page {n}" for n in range(1, 201)]
+
+
+def test_one_limit_matches_two_files_and_a_resumed_check_writes_the_sheets_again(session_factory):
+    run_id, status, srv = _check_only(session_factory, [("a.pdf", "Page 1"), ("b.pdf", "Page 1")],
+                                      lambda src: [_pick(src, "Zeta.pdf", sheet="Page 1")])
+    written = {"version": 1, "sheets": ["Page 1"], "limits": []}
+    assert status == lifecycle.FINISHED and _checked_run(session_factory, run_id)[0] == written
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.progress = {**run.progress, "sheet_check": {"version": 0, "sheets": [], "limits": []}}
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        run.finished_at = None
+        s.commit()
+    assert _drive(session_factory, run_id, srv, [ConfigCheckStage()]) == lifecycle.FINISHED
+    assert _checked_run(session_factory, run_id)[0] == written
+
+
+def test_a_run_with_no_config_writes_no_sheet_check_and_no_applied_list(session_factory):
+    run_id, _, srv = _sheet_run(session_factory)
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    assert _checked_run(session_factory, run_id) == (None, None)

@@ -76,6 +76,10 @@ def run_to_dict(run: Run, *, config_name: str | None = None, config_version: int
     if not with_skipped and isinstance(extraction, dict) and "skipped" in extraction:
         # the skipped list can hold 200 entries: the runs list carries the count only
         progress["extraction"] = {k: v for k, v in extraction.items() if k != "skipped"}
+    sheet_check = progress.get("sheet_check")
+    if not with_skipped and isinstance(sheet_check, dict):
+        # the same for the sheet names of a long file
+        progress["sheet_check"] = {k: v for k, v in sheet_check.items() if k != "sheets"}
     progress.setdefault("total", 0)
     for key in ("answered", "suggested", "not_found", "errors", "done"):
         progress.setdefault(key, 0)

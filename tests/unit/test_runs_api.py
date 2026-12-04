@@ -429,6 +429,20 @@ def test_runs_list_leaves_out_the_skipped_list_and_the_detail_has_it(env):
     assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["progress"]["extraction"]["skipped"] == SKIPPED
 
 
+def test_runs_list_leaves_out_the_sheet_names_and_the_detail_has_them(env):
+    c, _fake, sf = env
+    rid = _extracted_run(sf)
+    limits = [{"target": "exclusion", "position": 0, "sheet": "Legacy"}]
+    stored = {"version": 2, "sheets": ["Access Control", "Policies"], "limits": limits}
+    with sf() as s:
+        run = s.get(Run, rid)
+        run.progress = {**run.progress, "sheet_check": stored}
+        s.commit()
+    listed = c.get("/backend/runs", headers=hdr(VIEWER)).get_json()["items"]
+    assert next(r for r in listed if r["id"] == rid)["progress"]["sheet_check"] == {"version": 2, "limits": limits}
+    assert c.get(f"/backend/runs/{rid}", headers=hdr(VIEWER)).get_json()["progress"]["sheet_check"] == stored
+
+
 def test_run_detail_reports_the_queue_position(env):
     c, _fake, sf = env
     with sf() as s:
