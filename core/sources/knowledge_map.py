@@ -23,6 +23,7 @@ from ..db.models import (
     SourceSync, Topic, TopicChunk,
 )
 from ..db.scoped import new_scoped, scoped_get, scoped_query
+from ..pipeline.stages import RunPaused
 from ..platform.client import SearchHit
 from ..platform.errors import CredentialExpired, PlatformError
 from ..runs.settings_store import effective_settings
@@ -41,6 +42,7 @@ MAX_SECTION_PATH = 1024
 NO_CHUNKS = "the index returned no chunk of the item"
 NO_MODEL = "no model is configured for the project"
 EXPIRED_SIGN_IN = "the stored sign-in expired; sync the source again"
+NO_SIGN_IN = "no usable sign-in is stored for this sync; sync the source again"
 
 CURATED, PARENT, ISSUE_LINK, PAGE_LINK, TEXT_LINK = "curated", "parent", "issue_link", "page_link", "text_link"
 CONFIDENCE = {CURATED: 1.0, PARENT: 1.0, ISSUE_LINK: 0.9, PAGE_LINK: 0.8, TEXT_LINK: 0.5}
@@ -344,9 +346,21 @@ def refresh_source_map(session_factory, claim: MapClaim, platform, llm) -> dict[
     return _finish(session_factory, claim, state, reason, tally)
 
 
-def end_map_refresh(session_factory, claim: MapClaim, state: str, reason: str) -> dict[str, Any] | None:
-    """End a claimed refresh that could not start."""
-    return _finish(session_factory, claim, state, reason, _Tally())
+def run_map_refresh(session_factory, claim: MapClaim, services) -> dict[str, Any] | None:
+    """Run a claimed refresh with the sign-in stored on it; with none, or one that cannot be used, it waits."""
+    if claim.credential is None:
+        return _finish(session_factory, claim, MAP_WAITING, NO_SIGN_IN, _Tally())
+    try:
+        clients = services.clients_for(claim.credential, claim.project_id)
+    except RunPaused:
+        return _finish(session_factory, claim, MAP_WAITING, NO_SIGN_IN, _Tally())
+    except Exception as exc:  # noqa: BLE001 - the claimed row must not stay running
+        log.error("map refresh of sync %s could not start: %s", claim.sync_id, type(exc).__name__)
+        return _finish(session_factory, claim, MAP_FAILED, "the refresh could not start", _Tally())
+    try:
+        return refresh_source_map(session_factory, claim, clients.platform, clients.llm)
+    finally:
+        clients.close()
 
 
 # --------------------------------------------------------------------- claim
@@ -369,13 +383,17 @@ def claim_map_refresh(session: Session, *, now: dt.datetime | None = None) -> Ma
                                  .with_for_update(skip_locked=True, key_share=True)).scalar_one_or_none()
         if locked is None:
             continue
+        # Read without a lock: a running row that its worker is renewing right now is missing from the locked rows.
+        running = session.execute(select(SourceSync.id).where(
+            SourceSync.source_id == source_id, SourceSync.map_state == MAP_RUNNING)).scalars().all()
         rows = session.execute(select(SourceSync)
                                .where(SourceSync.source_id == source_id,
                                       SourceSync.map_state.in_((MAP_DUE, MAP_RUNNING)))
                                .order_by(SourceSync.id).with_for_update(skip_locked=True)
                                .execution_options(populate_existing=True)).scalars().all()
         stale = [row for row in rows if row.map_state == MAP_DUE or as_utc(row.map_claimed_at) < expired]
-        if not stale or any(row.map_state == MAP_RUNNING and row not in stale for row in rows):
+        busy = any(row.map_state == MAP_RUNNING and row not in stale for row in rows)
+        if not stale or busy or set(running) - {row.id for row in rows}:
             continue
         chosen = stale[-1]
         for older in stale[:-1]:

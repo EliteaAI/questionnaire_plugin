@@ -588,6 +588,17 @@ def test_run_sync_stage_sends_the_stored_credential_reference_for_the_run_user(s
         assert s.get(Run, run_id).started_by == 77 and s.get(Run, run_id).sources_snapshot[str(sid)]["item_count"] == 2
 
 
+def test_the_sync_of_a_run_hands_the_sealed_run_session_to_the_map_refresh(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2, index_name=f"qsrc{sid}")]
+    _, execute = _sync_stage_for(session_factory, fake, sid)
+    execute()
+    with session_factory() as s:
+        sync = s.query(SourceSync).one()
+        assert (sync.trigger, sync.map_state, sync.map_credential) == ("run", "due", b"fake")
+
+
 @pytest.mark.parametrize("status, has_index", [("ok", True), ("new", False)], ids=["with-index", "without-index"])
 def test_a_sharepoint_run_waits_for_a_live_claim_and_saves_the_decision_of_that_sync(session_factory, status, has_index):
     fake = _fake(tool_results={"get_files_list": FILES})

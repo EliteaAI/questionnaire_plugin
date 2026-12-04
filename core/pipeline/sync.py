@@ -161,7 +161,10 @@ class SyncStage:
                 ctx.event(f"{name}: waiting for the sync already running", sync_id=open_sync.id)
                 return RUNNING
             try:
-                outcome = service.start_sync(session, ctx.project_id, source, trigger="run", run_id=ctx.run_id)
+                run = scoped_get(session, Run, ctx.project_id, ctx.run_id)
+                # The run's sealed session goes with the sync, for the map refresh the sync may ask for.
+                outcome = service.start_sync(session, ctx.project_id, source, trigger="run", run_id=ctx.run_id,
+                                             map_credential=run.worker_credential)
             except (SourceError, PlatformError) as exc:
                 # An expired credential or a used-up budget is no failure of the source: it pauses the run.
                 if not isinstance(exc, SourceError) and not is_check_trouble(exc):
