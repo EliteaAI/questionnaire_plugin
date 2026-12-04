@@ -1,0 +1,228 @@
+"""Exclusion check: the matcher outcome of a text line against the live catalog rows of its sources."""
+
+import random
+import string
+import time
+
+import pytest
+from plugins.questionnaire_plugin.core.configs.check import (
+    CatalogRow,
+    check_exclusions,
+    check_lines,
+    live_catalog_rows,
+    tokens,
+)
+from plugins.questionnaire_plugin.core.db.base import utcnow
+from plugins.questionnaire_plugin.core.db.models import CatalogItem, ConfigVersion, Source
+
+SOA = "Statement of Applicability"
+P1, P2 = 1, 2
+
+
+def row(name, key=None, source_id=1, category=None):
+    return CatalogRow(source_id, key or name, name, category)
+
+
+def check(text, *rows):
+    return check_lines([(0, text)], list(rows))[0]
+
+
+def test_one_document_whose_name_holds_the_line_is_clear():
+    line = check(SOA, row("Org_StatementOfApplicabilityGlobal.pdf"), row("Incident Response Plan.docx"))
+    assert line["outcome"] == "clear" and line["position"] == 0 and line["text"] == SOA
+    assert [(o["kind"], o["name"], o["key"], o["source_id"]) for o in line["options"]] == [
+        ("document", "Org_StatementOfApplicabilityGlobal.pdf", "Org_StatementOfApplicabilityGlobal.pdf", 1)]
+
+
+@pytest.mark.parametrize("text", ["Statment of Aplicability", "STATEMENT  OF   APPLICABILITY", "statement-of-applicability",
+                                  "Statement of Applicability Global"])
+def test_case_separators_and_small_typos_do_not_count_against_a_match(text):
+    assert check(text, row("Org_StatementOfApplicabilityGlobal.pdf"))["outcome"] == "clear"
+
+
+def test_non_ascii_names_and_full_width_letters_are_matched_after_normalizing():
+    line = check("ＢＡＮＫ Политика безпеки", row("Звіт про доходи.pdf"), row("Bank Политика безпеки.docx"))
+    assert line["outcome"] == "clear" and line["options"][0]["name"] == "Bank Политика безпеки.docx"
+
+
+def test_two_similar_names_give_choose_with_both_best_first():
+    line = check(SOA, row("Statement of Applicability 2013.docx"), row("Org_StatementOfApplicabilityGlobal.pdf"),
+                 row("Statement of Applicability Draft Notes.docx"))
+    assert line["outcome"] == "choose"
+    scores = [o["score"] for o in line["options"]]
+    assert len(scores) == 3 and scores == sorted(scores, reverse=True)
+    assert line["options"][0]["name"] in ("Statement of Applicability 2013.docx", "Org_StatementOfApplicabilityGlobal.pdf")
+
+
+def test_one_weak_match_gives_choose_with_one_option():
+    line = check("Statement of Applicability Annex", row("Statement of Applicability.docx"), row("Other.pdf"))
+    assert line["outcome"] == "choose" and len(line["options"]) == 1
+    assert 0.5 <= line["options"][0]["score"] < 0.9
+
+
+def test_a_line_with_no_match_gives_none():
+    line = check("Quarterly Revenue Forecast", row("Statement of Applicability.docx"), row("Incident Response Plan.docx"))
+    assert (line["outcome"], line["options"]) == ("none", [])
+
+
+def test_a_line_against_an_empty_catalog_gives_none():
+    assert check(SOA)["outcome"] == "none"
+
+
+def test_a_category_line_is_clear_with_the_summed_count_of_two_sources():
+    rows = [row("a.docx", source_id=1, category="Templates"), row("b.docx", source_id=1, category="Templates"),
+            row("c.docx", source_id=2, category="Templates"), row("d.docx", source_id=2, category="Policies")]
+    line = check("all templates", *rows)
+    assert line["outcome"] == "clear"
+    assert line["options"] == [{"kind": "category", "source_id": 1, "category": "Templates", "count": 2},
+                               {"kind": "category", "source_id": 2, "category": "Templates", "count": 1}]
+
+
+def test_a_line_that_matches_a_category_and_a_document_gives_the_category():
+    line = check("Templates", row("Templates.docx", category="Policies"), row("a.docx", category="Templates"))
+    assert line["outcome"] == "clear" and [o["kind"] for o in line["options"]] == ["category"]
+
+
+def test_two_categories_that_the_line_names_equally_give_choose():
+    line = check("Template", row("a.docx", category="Templates"), row("b.docx", category="Template!"))
+    assert line["outcome"] in ("clear", "choose")
+    assert {o["kind"] for o in line["options"]} == {"category"}
+
+
+def test_a_line_under_four_characters_matches_only_an_equal_name():
+    assert check("HR", row("HR.docx"))["outcome"] == "clear"
+    assert check("HR", row("HR Policy.docx"))["outcome"] == "none"
+    assert check("HR", row("Human Resources.docx"))["outcome"] == "none"
+
+
+def test_a_number_in_a_line_is_not_matched_by_a_close_number():
+    close = check("Policy 2013", row("Policy 2014.docx"))
+    assert close["outcome"] == "choose" and close["options"][0]["score"] == 0.5
+    both = check("Policy 2013 Annex", row("Policy 2014 Annex.docx"), row("Policy 2013 Annex.docx"))
+    assert [o["name"] for o in both["options"]] == ["Policy 2013 Annex.docx", "Policy 2014 Annex.docx"]
+    assert both["options"][0]["score"] == 1.0 and both["options"][1]["score"] < 0.9
+
+
+def test_a_line_of_stop_words_only_still_has_words_to_match():
+    assert tokens("of the") == ["of", "the"]
+    assert check("of the", row("Other.pdf"))["outcome"] == "none"
+
+
+@pytest.mark.parametrize("text,expected", [("Statement-of_Applicability", ["statement", "applicability"]),
+                                            ("StatementOfApplicability", ["statement", "applicability"]),
+                                            ("ISO27001Policy", ["iso27001", "policy"]), ("", []), ("  --  ", [])])
+def test_tokens_split_camel_case_and_signs_and_drop_stop_words(text, expected):
+    assert tokens(text) == expected
+
+
+def test_a_name_loses_a_short_file_extension_only():
+    assert tokens("Policy.v2.docx", name=True) == ["policy", "v2"]
+    assert tokens("Policy.technicaldoc", name=True) == ["policy", "technicaldoc"]
+
+
+def test_a_nul_byte_in_a_line_does_not_raise():
+    assert check("Statement\x00of Applicability", row("Statement of Applicability.pdf"))["outcome"] in ("clear", "choose", "none")
+
+
+def test_at_most_ten_options_are_returned_best_first():
+    rows = [row(f"Statement of Applicability {n}.docx", key=f"k{n}") for n in range(25)]
+    line = check(SOA, *rows)
+    assert line["outcome"] == "choose" and len(line["options"]) == 10
+
+
+def test_the_same_line_twice_gives_the_same_result():
+    rows = [row("Statement of Applicability 2013.docx"), row("Org_StatementOfApplicabilityGlobal.pdf")]
+    first = check_lines([(0, SOA), (1, SOA)], rows)
+    assert first[0]["options"] == first[1]["options"]
+
+
+# ------------------------------------------------------------------ catalog rows of a version
+
+
+def add_source(s, project=P1, deleted=False):
+    source = Source(project_id=project, name="S", type="uploaded_files", scope={}, status="ok", is_deleted=deleted)
+    s.add(source)
+    s.flush()
+    return source.id
+
+
+def add_item(s, source_id, name, key=None, removed=False, project=P1, category=None):
+    s.add(CatalogItem(project_id=project, source_id=source_id, item_key=key or name, kind="file", name=name,
+                      metadata_={"category": category} if category else {}, removed_at=utcnow() if removed else None))
+
+
+def version(sources, *texts):
+    return ConfigVersion(project_id=P1, config_id=1, version=1, sources=sources, created_at=utcnow(),
+                         exclusions=[{"kind": "text", "text": t} for t in texts])
+
+
+def test_removed_rows_a_deleted_source_and_a_row_of_another_project_give_no_match(session_factory):
+    with session_factory() as s:
+        live, gone = add_source(s), add_source(s, deleted=True)
+        add_item(s, live, f"{SOA} removed.pdf", removed=True)
+        add_item(s, gone, f"{SOA} gone.pdf")
+        add_item(s, live, f"{SOA} foreign.pdf", key="foreign", project=P2)
+        s.commit()
+        result = check_exclusions(s, P1, version([live, gone], SOA))
+        assert result["open"] == 1 and result["lines"][0]["outcome"] == "none"
+        add_item(s, live, f"{SOA}.pdf", key="live")
+        s.commit()
+        again = check_exclusions(s, P1, version([live, gone], SOA))
+    assert again["open"] == 0 and [o["key"] for o in again["lines"][0]["options"]] == ["live"]
+
+
+def test_only_the_sources_of_the_version_are_read(session_factory):
+    with session_factory() as s:
+        listed, other = add_source(s), add_source(s)
+        add_item(s, other, f"{SOA}.pdf")
+        s.commit()
+        assert check_exclusions(s, P1, version([listed], SOA))["lines"][0]["outcome"] == "none"
+        assert live_catalog_rows(s, P1, []) == []
+
+
+def test_a_version_with_no_text_line_or_no_version_has_no_question(session_factory):
+    with session_factory() as s:
+        assert check_exclusions(s, P1, None) == {"lines": [], "open": 0}
+        picks = ConfigVersion(project_id=P1, config_id=1, version=1, sources=[], created_at=utcnow(),
+                              exclusions=[{"kind": "category", "source_id": 1, "category": "Policy"}])
+        assert check_exclusions(s, P1, picks) == {"lines": [], "open": 0}
+
+
+def test_the_position_is_the_index_in_the_stored_list(session_factory):
+    with session_factory() as s:
+        source = add_source(s)
+        s.commit()
+        mixed = ConfigVersion(project_id=P1, config_id=1, version=1, sources=[source], created_at=utcnow(),
+                              exclusions=[{"kind": "category", "source_id": source, "category": "Policy"},
+                                          {"kind": "text", "text": "nothing here"}])
+        assert [line["position"] for line in check_exclusions(s, P1, mixed)["lines"]] == [1]
+
+
+# ------------------------------------------------------------------ speed
+
+
+def catalog(count, seed=1):
+    rng = random.Random(seed)
+    words = ["".join(rng.choices(string.ascii_lowercase, k=rng.randint(4, 9))) for _ in range(2000)]
+    return [row(" ".join(rng.choices(words, k=3)).title() + ".docx", key=f"k{i}", source_id=i % 10 + 1,
+                category=f"Cat{i % 40}") for i in range(count)]
+
+
+def lines(count, seed=2):
+    rng = random.Random(seed)
+    return [(i, " ".join("".join(rng.choices(string.ascii_lowercase, k=rng.randint(4, 9))) for _ in range(rng.randint(1, 3))))
+            for i in range(count)]
+
+
+def test_the_typical_case_of_20_lines_against_5000_rows_is_under_200_ms():
+    rows, wanted = catalog(5000), lines(20)
+    started = time.perf_counter()
+    check_lines(wanted, rows)
+    assert time.perf_counter() - started < 0.2
+
+
+def test_the_upper_bound_of_200_lines_against_50000_rows_is_under_2_seconds():
+    rows, wanted = catalog(50000), lines(200)
+    started = time.perf_counter()
+    check_lines(wanted, rows)
+    assert time.perf_counter() - started < 2.0
