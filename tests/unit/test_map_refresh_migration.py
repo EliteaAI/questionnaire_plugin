@@ -83,6 +83,13 @@ def test_model_matches_the_migration():
     assert unique[_load().UNIQUE_RELATION] == ["from_item_id", "to_item_id", "kind"]
 
 
+def test_the_map_states_are_exports_of_the_models_module():
+    # A list, because code analysis reads no other form of __all__ as a set of exports.
+    assert isinstance(models.__all__, list)
+    assert sorted(getattr(models, name) for name in models.__all__) == [
+        "done", "due", "failed", "running", "skipped", "unchanged", "waiting"]
+
+
 def test_old_rows_carry_no_mark_and_the_unique_relation_holds_until_the_downgrade(sqlite_url):
     engine = create_engine(sqlite_url)
     try:

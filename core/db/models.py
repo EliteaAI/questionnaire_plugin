@@ -90,6 +90,8 @@ class SourceSync(ProjectScoped, Base):
 # The states of ``source_sync.map_state``. ``unchanged`` is only written into a report, never into the column.
 MAP_DUE, MAP_RUNNING, MAP_DONE, MAP_FAILED = "due", "running", "done", "failed"
 MAP_SKIPPED, MAP_WAITING, MAP_UNCHANGED = "skipped", "waiting", "unchanged"
+# Only other modules read the states; listed as exports so that code analysis does not report them as unused.
+__all__ = ["MAP_DONE", "MAP_DUE", "MAP_FAILED", "MAP_RUNNING", "MAP_SKIPPED", "MAP_UNCHANGED", "MAP_WAITING"]
 
 # Migration 0010 spells the same text out; a test keeps the two equal.
 MAP_DUE_PREDICATE = "map_state = 'due'"
