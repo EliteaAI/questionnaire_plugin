@@ -5,6 +5,7 @@ import string
 import time
 
 import pytest
+from plugins.questionnaire_plugin.core.configs import check as check_module
 from plugins.questionnaire_plugin.core.configs.check import (
     CatalogRow,
     check_exclusions,
@@ -262,14 +263,49 @@ def test_200_long_lines_of_distinct_words_against_50000_rows_are_under_2_seconds
     assert len(result) == 200
 
 
-def test_only_the_first_words_of_a_long_line_may_match_a_close_word():
-    words = [f"zq{chr(97 + n // 26)}{chr(97 + n % 26)}xyz" for n in range(30)]
-    close = [w[:-1] + "q" for w in words]            # one letter changed: a close word, not an equal one
+def test_200_lines_that_repeat_a_common_word_against_50000_rows_are_under_2_seconds():
+    rows = [row(f"Policy Report Annex{n}.docx", key=f"k{n}") for n in range(50000)]
+    text = "policy " * 285
+    started = time.perf_counter()
+    result = check_lines([(position, text.strip()) for position in range(200)], rows)
+    assert time.perf_counter() - started < 2.0
+    assert len(result) == 200
+
+
+def test_a_repeated_word_gives_the_outcome_and_score_of_the_line_with_each_word_once():
+    rows = [row("Annex Guide.docx")]
+    once, repeated = check("policy annex", *rows), check("policy policy policy annex", *rows)
+    assert once["outcome"] == repeated["outcome"] == "choose"
+    assert once["options"] == repeated["options"] and once["options"][0]["score"] == 0.5
+
+
+def test_late_close_words_of_a_long_line_decide_the_outcome_only_past_the_fuzzy_budget(monkeypatch):
+    rng = random.Random(5)
+    words = list(dict.fromkeys("".join(rng.choices(string.ascii_lowercase[:-1], k=8)) for _ in range(40)))[:40]
+    assert len(words) == 40
+    close = [w[:-1] + "z" for w in words]            # one letter changed: a close word, not an equal one
+    name = " ".join(words[:14] + close[24:])
     line = " ".join(words)
-    first = check(line, row(" ".join(close[:24])))
-    assert first["options"] and first["options"][0]["score"] >= 0.5
-    last = check(line, row(" ".join(close[24:])))
-    assert last["outcome"] == "none"
+    assert check(line, row(name))["outcome"] == "none"          # 14 of 40 equal words: 0.35, below the near score
+    monkeypatch.setattr(check_module, "MAX_FUZZY_WORDS", 10000)
+    assert check(line, row(name))["outcome"] == "choose"
+
+
+@pytest.mark.parametrize("text,name", [("ASP.NET", "ASP.NET Core Guide.docx"), ("Vue.js", "Vue.js Guide.docx")])
+def test_a_line_that_ends_in_a_dotted_word_keeps_it_when_no_name_has_that_extension(text, name):
+    assert check(text, row(name))["outcome"] == "clear"
+
+
+def test_a_line_ending_that_no_name_has_as_extension_stays_a_word_of_the_line():
+    line = check("Policy.Draft", row("Policy Annex.docx"), row("Policy Draft.docx"))
+    assert [(o["name"], o["score"]) for o in line["options"]][0] == ("Policy Draft.docx", 1.0)
+    line = check("Data.Policy", row("Data Policy.docx"), row("Database Guide.docx"))
+    assert line["outcome"] == "clear" and [o["name"] for o in line["options"]] == ["Data Policy.docx"]
+
+
+def test_a_line_ending_that_a_name_has_as_extension_is_dropped_from_the_line():
+    line = check("Policy Annex.DOCX", row("Policy Annex.docx"))
+    assert line["outcome"] == "clear" and line["options"][0]["score"] == 1.0
 
 
 def test_a_line_of_signs_only_matches_no_name():

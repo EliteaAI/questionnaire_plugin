@@ -26,7 +26,9 @@ TOKEN_RATIO = 0.8           # a word with a typo counts its difflib ratio from h
 CATEGORY_RATIO = 0.9
 MIN_FUZZY_CHARS = 4         # a shorter line, word or key matches an equal one only
 MAX_OPTIONS = 10
-MAX_FUZZY_WORDS = 24        # only this many distinct words of a line take the fuzzy path; the rest match an equal word only
+# lean: only the first 24 distinct words of a line, by position, take the fuzzy path; the rest match an equal word only.
+# Upgrade to a ranking by word length or rarity when a long line with late typos is a real case.
+MAX_FUZZY_WORDS = 24
 _EPSILON = 1e-9
 
 STOP_WORDS = frozenset({"of", "the", "and", "for", "a", "an", "to", "in"})
@@ -47,7 +49,8 @@ class CatalogRow(NamedTuple):
 
 def tokens(text: str, *, name: bool = False) -> list[str]:
     """Words of a line or a catalog name: NFKC, camel case split, case folded, stop words dropped.
-    With ``name`` the text loses a short file extension (a catalog name, or a line that is a typed file name).
+    With ``name`` the text loses a short file extension (a catalog name, or a line that ends in the extension of a
+    live catalog name).
     A text of stop words only keeps them, so it still has words to match."""
     text = unicodedata.normalize("NFKC", text)
     if name:
@@ -83,8 +86,12 @@ class _Index:
         self.by_compact: dict[str, list[int]] = defaultdict(list)
         compacts: list[str] = []
         self.starts: list[int] = []
+        self.extensions: set[str] = set()       # the short extensions of the names, as ``tokens`` strips them
         offset = 0
         for index, row in enumerate(rows):
+            extension = _EXTENSION.search(unicodedata.normalize("NFKC", row.name))
+            if extension:
+                self.extensions.add(extension.group().casefold())
             words = tokens(row.name, name=True)
             compact = "".join(words)
             compacts.append(compact)
@@ -143,8 +150,9 @@ class _Index:
 
     def scores(self, words: list[str]) -> dict[int, float]:
         """Score of each row that has a chance: 1 when the compact line is part of the compact name, else the
-        share of the line words found in the name words. A line with no letter or digit matches nothing. Only the first
-        ``MAX_FUZZY_WORDS`` distinct words of the line may match a close word; the others need an equal word."""
+        share of the distinct line words found in the name words (a repeated word counts once). A line with no
+        letter or digit matches nothing. Only the first ``MAX_FUZZY_WORDS`` distinct words of the line may match a
+        close word; the others need an equal word."""
         compact = "".join(words)
         if not compact:
             return {}
@@ -152,8 +160,9 @@ class _Index:
             return {index: 1.0 for index in self.by_compact.get(compact, ())}
         scores = {index: 1.0 for index in self.containing(compact)}
         total: dict[int, float] = defaultdict(float)
-        fuzzy_words = set(list(dict.fromkeys(words))[:MAX_FUZZY_WORDS])
-        for word in words:
+        distinct = list(dict.fromkeys(words))
+        fuzzy_words = set(distinct[:MAX_FUZZY_WORDS])
+        for word in distinct:
             best: dict[int, float] = {}
             for match, ratio in self.word_matches(word, word in fuzzy_words):
                 for index in self.postings[match]:
@@ -162,7 +171,7 @@ class _Index:
             for index, ratio in best.items():
                 total[index] += ratio
         for index, share in total.items():
-            scores[index] = max(scores.get(index, 0.0), share / len(words))
+            scores[index] = max(scores.get(index, 0.0), share / len(distinct))
         return scores
 
 
@@ -210,20 +219,27 @@ def check_lines(lines: list[tuple[int, str]], rows: list[CatalogRow]) -> list[di
     """The outcome of each ``(position, text)`` line against the live catalog ``rows``, in the order of ``lines``.
 
     A category match wins over document matches and is clear, with a pick per source and its document count.
+    Lines with equal words share one ranking inside a call.
     """
     index = _Index(rows)
     groups = _category_groups(rows)
     out = []
+    ranked: dict[tuple[str, ...], list[tuple[float, CatalogRow]]] = {}
     for position, text in lines:
-        words = tokens(text, name=True)
+        # A line loses its ending only when a live name has that extension: "ASP.NET" keeps its "NET".
+        ending = _EXTENSION.search(unicodedata.normalize("NFKC", text))
+        words = tokens(text, name=bool(ending) and ending.group().casefold() in index.extensions)
         picks = _category_picks(_line_category_key(words), groups)
         if picks:
             options = [{"kind": "category", "source_id": source_id, "category": category, "count": count}
                        for _, members in picks for source_id, category, count in members]
             out.append(_line(position, text, "clear" if len(picks) == 1 else "choose", options[:MAX_OPTIONS]))
             continue
-        scored = sorted(((score, rows[i]) for i, score in index.scores(words).items() if score >= NEAR_SCORE - _EPSILON),
-                        key=lambda pair: (-pair[0], pair[1].name.casefold(), pair[1].source_id, pair[1].key))
+        key = tuple(words)
+        if key not in ranked:       # an equal word list is ranked once per call
+            ranked[key] = sorted(((score, rows[i]) for i, score in index.scores(words).items() if score >= NEAR_SCORE - _EPSILON),
+                                 key=lambda pair: (-pair[0], pair[1].name.casefold(), pair[1].source_id, pair[1].key))
+        scored = ranked[key]
         options = [_document_option(row, score) for score, row in scored[:MAX_OPTIONS]]
         if not scored:
             out.append(_line(position, text, "none", []))
