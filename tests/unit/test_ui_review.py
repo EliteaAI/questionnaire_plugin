@@ -185,7 +185,7 @@ const scripted = (method, path) => {
   if (world.refuse[`${method} ${route}`]) return world.refuse[`${method} ${route}`]
   if (route === '/runs/7') return {
     id: 7, name: 'Run', status: world.status, language: 'hu', review_language: world.reviewLanguage ?? null,
-    progress: { total: 2 }, exports: [], files_count: world.filesCount ?? 0, config_id: 5,
+    progress: { total: 2, sheet_check: world.sheetCheck }, exports: [], files_count: world.filesCount ?? 0, config_id: 5,
   }
   // The config of a run that waits for clarification: its check says which lines are open.
   if (route === '/configs/5' && method === 'GET') return world.config
@@ -227,7 +227,7 @@ const out = value => console.log(JSON.stringify(value))
 
 # The modules the bundle exports, as [export name, file under src without .jsx].
 ENTRIES = [["RunPage", "pages/RunPage"], ["NewRunPage", "pages/NewRunPage"], ["StatusChip", "components/StatusChip"],
-           ["RunsPage", "pages/RunsPage"]]
+           ["RunsPage", "pages/RunsPage"], ["ExclusionCheck", "components/ExclusionCheck"]]
 
 
 def build_bundle(tmp_path_factory, entries=ENTRIES, world=WORLD):
@@ -1755,6 +1755,128 @@ out({ idle, text: textOf(), reload: enabled('Reload'), continues: enabled('Conti
     assert seen["idle"] is False
     assert "The exclusions or the catalog changed." in seen["text"]
     assert seen["reload"] is True and seen["continues"] is False
+
+
+# A conflict between the guidance and an exclusion, and a sheet limit that names no sheet of the run.
+CONFLICT_WORLD = CLARIFICATION_WORLD + """
+const conflict = { guidance_line: 1, guidance_text: 'Use the SoA.', position: 0, exclusion: 'SoA', name: 'SoA 2024.pdf', sheet: null }
+const checked = (version, open, conflicts) => ({ id: 5, current_version: version, exclusion_check: { open, lines: [], conflicts, limits: [] } })
+const sheets = ['Access Control', 'Page 1']
+const offered = id => field(id).children.filter(n => n.type === 'MenuItem').map(n => n.props.value)
+const answer = () => calls.find(c => c.path === '/configs/5/exclusions/answers')
+const props = canEdit => ({ configId: 5, baseVersion: 2, canEdit, check: checked(2, 1, [conflict]).exclusion_check })
+const controls = () => ['RadioGroup', 'Radio', 'TextField', 'Checkbox', 'Button'].reduce((n, type) => n + all(type).length, 0)
+"""
+LIMIT_WORLD = CONFLICT_WORLD + """
+world.sheetCheck = { version: 2, sheets, limits: [{ target: 'exclusion', position: 0, sheet: 'Legacy' }] }
+world.config = checked(2, 0, [])
+world.answered = checked(3, 0, [])
+"""
+
+
+def test_a_conflict_offers_four_choices_and_a_limit_choice_needs_a_sheet_before_save(bundle):
+    seen = bundle(CONFLICT_WORLD + """
+await mount(ui.ExclusionCheck, props(true))
+const values = all('FormControlLabel').map(n => n.props.value).filter(Boolean)
+const idle = enabled('Save answers')
+const fieldsBefore = all('TextField').length
+await change(all('RadioGroup')[0], 'limit_exclusion')
+const noSheet = enabled('Save answers')
+const selects = all('TextField').filter(n => n.props.select).length
+await change(field('check-conflict-1-0-name'), 'Legacy')
+const withSheet = enabled('Save answers')
+await click('Save answers')
+out({ values, idle, fieldsBefore, noSheet, selects, withSheet, body: answer().body })
+""")
+    assert seen["values"] == ["exclusion", "guidance", "limit_exclusion", "limit_guidance"]
+    assert (seen["idle"], seen["fieldsBefore"], seen["noSheet"], seen["withSheet"]) == (False, 0, False, True)
+    assert seen["selects"] == 0
+    assert seen["body"] == {"base_version": 2, "answers": [], "conflicts": [
+        {"guidance_line": 1, "position": 0, "text": "Use the SoA.", "keep": "limit_exclusion", "sheet": "Legacy"}]}
+
+
+def test_a_viewer_reads_a_conflict_and_a_sheet_limit_with_no_control(bundle):
+    seen = bundle(CONFLICT_WORLD + """
+await mount(ui.ExclusionCheck, { ...props(false), sheetCheck: { version: 2, sheets, limits: [{ target: 'guidance', guidance_line: 0, sheet: 'Legacy' }] } })
+out({ text: textOf(), controls: controls() })
+""")
+    assert 'names SoA 2024.pdf, which the exclusion "SoA" leaves out.' in seen["text"]
+    assert 'No sheet of this questionnaire is named "Legacy".' in seen["text"]
+    assert seen["controls"] == 0
+
+
+def test_a_check_with_conflicts_and_no_text_line_is_shown(bundle):
+    seen = bundle(CONFLICT_WORLD + """
+await mount(ui.ExclusionCheck, props(true))
+out(textOf())
+""")
+    assert "Check of the exclusions" in seen
+    assert "1 conflict needs a choice." in seen
+    assert 'Guidance: "Use the SoA."' in seen
+
+
+def test_a_run_waiting_on_a_sheet_limit_offers_its_sheets_and_a_typed_name_and_continues_after_the_save(bundle):
+    seen = bundle(LIMIT_WORLD + """
+await open()
+const before = enabled('Continue')
+const text = textOf()
+const listed = offered('check-limit-exclusion-0-pick')
+const removable = Boolean(checkbox('Remove the limit'))
+await change(field('check-limit-exclusion-0-name'), ' Page 250 ')
+const unsaved = enabled('Continue')
+await click('Save answers')
+out({ before, text, listed, removable, unsaved, body: answer().body, after: enabled('Continue') })
+""")
+    assert 'No sheet of this questionnaire is named "Legacy".' in seen["text"]
+    assert "1 sheet limit names no sheet." in seen["text"]
+    assert seen["listed"] == ["Access Control", "Page 1"] and seen["removable"] is True
+    assert (seen["before"], seen["unsaved"], seen["after"]) == (False, False, True)
+    assert seen["body"] == {"base_version": 2, "answers": [], "limits": [
+        {"target": "exclusion", "position": 0, "sheet": "Legacy", "to": "Page 250"}]}
+
+
+@pytest.mark.parametrize("act, to", [
+    ("await change(field('check-limit-exclusion-0-pick'), 'Page 1')", "Page 1"),
+    ("await change(checkbox('Remove the limit'), true)", None),
+], ids=["sheet from the list", "limit removed"])
+def test_a_run_waiting_on_a_sheet_limit_saves_the_chosen_answer(bundle, act, to):
+    seen = bundle(LIMIT_WORLD + f"""
+await open()
+{act}
+await click('Save answers')
+out(answer().body.limits)
+""")
+    assert seen == [{"target": "exclusion", "position": 0, "sheet": "Legacy", "to": to}]
+
+
+def test_a_run_waiting_on_a_conflict_shows_it_keeps_continue_off_and_offers_the_sheets_of_the_run(bundle):
+    seen = bundle(CONFLICT_WORLD + """
+world.sheetCheck = { version: 2, sheets, limits: [] }
+world.config = checked(2, 1, [conflict])
+await open()
+const text = textOf()
+const before = enabled('Continue')
+await change(all('RadioGroup')[0], 'limit_guidance')
+out({ text, before, listed: offered('check-conflict-1-0-pick') })
+""")
+    assert 'Guidance: "Use the SoA." names SoA 2024.pdf' in seen["text"]
+    assert seen["before"] is False
+    assert seen["listed"] == ["Access Control", "Page 1"]
+
+
+def test_a_reload_after_a_saved_limit_answer_shows_no_limit_row_and_lets_the_run_continue(bundle):
+    seen = bundle(LIMIT_WORLD + """
+await open()
+const asked = textOf().includes('No sheet of this questionnaire')
+await change(field('check-limit-exclusion-0-name'), 'Page 9')
+await click('Save answers')
+await unmount()
+await open()
+out({ asked, text: textOf(), continues: enabled('Continue') })
+""")
+    assert seen["asked"] is True
+    assert "No sheet of this questionnaire" not in seen["text"]
+    assert seen["continues"] is True
 
 
 def test_a_waiting_run_whose_config_was_deleted_says_so_and_offers_cancel_only(bundle):

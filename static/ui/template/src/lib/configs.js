@@ -82,16 +82,20 @@ export const MISSING_EXCLUSION = 'No longer in the catalog'
 // A document or a category picked from the catalog of a source. Any other entry is free text.
 export const isCatalogExclusion = entry => entry?.kind === 'document' || entry?.kind === 'category'
 
+const sheetSuffix = entry => (entry.sheet ? ` (sheet: ${entry.sheet})` : '')
+
 // The text of one exclusion: the text, the document name (the key when the name is missing), or "Category: <value>".
+// A pick that is limited to one sheet names it; a text line holds its limit in the text.
 export function exclusionLabel(entry) {
-  if (entry?.kind === 'document') return entry.name || entry.key || ''
-  if (entry?.kind === 'category') return `Category: ${entry.category ?? ''}`
+  if (entry?.kind === 'document') return `${entry.name || entry.key || ''}${sheetSuffix(entry)}`
+  if (entry?.kind === 'category') return `Category: ${entry.category ?? ''}${sheetSuffix(entry)}`
   return entry?.text ?? ''
 }
 
-// One string per entry, so the form can tell that an entry is picked already and React has a stable key.
-export const exclusionKey = entry => JSON.stringify(entry?.kind === 'document' ? ['document', entry.source_id, entry.key]
-  : entry?.kind === 'category' ? ['category', entry.source_id, entry.category] : ['text', entry?.text ?? ''])
+// One string per entry, so the form can tell that an entry is picked already and React has a stable key. One document
+// can be excluded on two sheets, so the sheet is part of it.
+export const exclusionKey = entry => JSON.stringify(entry?.kind === 'document' ? ['document', entry.source_id, entry.key, entry.sheet ?? null]
+  : entry?.kind === 'category' ? ['category', entry.source_id, entry.category, entry.sheet ?? null] : ['text', entry?.text ?? ''])
 
 // ---------------------------------------------------------------- exclusion check
 // The server matches each text line against the catalogs: a line is clear (one match), needs a choice (several) or has no match.
@@ -127,11 +131,76 @@ function checkAnswer(line, choice) {
   return null
 }
 
-// The body of the answer route: one answer per open line that has a choice.
-export const answersBody = (baseVersion, lines, choices) => ({
-  base_version: baseVersion,
-  answers: (lines || []).map(line => checkAnswer(line, choices?.[line.position])).filter(Boolean),
+// ---------------------------------------------------------------- guidance conflicts and sheet limits
+// A conflict is a guidance line that names an excluded document. A sheet limit is open when no sheet of the run has its name.
+export const LIMIT_REMOVE_LABEL = 'Remove the limit'
+export const CONFLICT_CHOICES = [
+  { value: 'exclusion', label: 'Keep the exclusion and remove the guidance line' },
+  { value: 'guidance', label: 'Keep the guidance line and remove the exclusion' },
+  { value: 'limit_exclusion', label: 'Limit the exclusion to one sheet' },
+  { value: 'limit_guidance', label: 'Limit the guidance line to one sheet' },
+]
+export const needsSheet = keep => String(keep ?? '').startsWith('limit_')
+
+export const conflictLabel = conflict => `Guidance: "${conflict.guidance_text}" names ${conflict.name}, which the exclusion "${conflict.exclusion}" leaves out.`
+export const limitQuestion = limit => `No sheet of this questionnaire is named "${limit.sheet}".`
+
+const limitPlace = limit => (limit.target === 'guidance' ? { guidance_line: limit.guidance_line } : { position: limit.position })
+
+// The keys of the choices hold the texts too, so a choice never moves to another item after a reload.
+export const conflictKey = conflict => JSON.stringify(['conflict', conflict.guidance_line, conflict.position, conflict.guidance_text, conflict.exclusion])
+export const limitKey = limit => JSON.stringify(['limit', limit.target, limitPlace(limit), limit.sheet])
+
+// The sheet of a choice `{ picked, typed }`: the written name, else the one chosen from the list.
+const sheetName = choice => String(choice?.typed ?? '').trim() || choice?.picked || ''
+
+// The answer of one conflict from its choice `{ keep, picked, typed }`, or null when it is not complete.
+function conflictAnswer(conflict, choice) {
+  if (!choice?.keep) return null
+  const answer = { guidance_line: conflict.guidance_line, position: conflict.position, text: conflict.guidance_text, keep: choice.keep }
+  if (!needsSheet(choice.keep)) return answer
+  const sheet = sheetName(choice)
+  return sheet ? { ...answer, sheet } : null
+}
+
+// The answer of one sheet limit from its choice `{ picked, typed, remove }`: `to` is null when the limit is removed.
+function limitAnswer(limit, choice) {
+  const to = choice?.remove ? null : sheetName(choice)
+  return to === '' ? null : { target: limit.target, ...limitPlace(limit), sheet: limit.sheet, to }
+}
+
+// True while a choice limits a side of a conflict and names no sheet, so a save would drop it.
+export const sheetMissing = (conflicts, choices) => (conflicts || []).some(conflict => {
+  const choice = choices?.[conflictKey(conflict)]
+  return needsSheet(choice?.keep) && !sheetName(choice)
 })
+
+// The body of the answer route: one answer per open line, conflict and sheet limit that has a complete choice.
+export function answersBody(baseVersion, lines, choices, conflicts, limits) {
+  const body = {
+    base_version: baseVersion,
+    answers: (lines || []).map(line => checkAnswer(line, choices?.[line.position])).filter(Boolean),
+  }
+  const kept = (conflicts || []).map(conflict => conflictAnswer(conflict, choices?.[conflictKey(conflict)])).filter(Boolean)
+  const moved = (limits || []).map(limit => limitAnswer(limit, choices?.[limitKey(limit)])).filter(Boolean)
+  if (kept.length > 0) body.conflicts = kept
+  if (moved.length > 0) body.limits = moved
+  return body
+}
+
+export const answerCount = body => body.answers.length + (body.conflicts?.length ?? 0) + (body.limits?.length ?? 0)
+
+const counted = (count, one, many) => (count > 0 ? `${count} ${count === 1 ? one : many}` : null)
+
+// What is still open: the lines that are not clear, the conflicts and, on a run page, the sheet limits of its sheet check.
+export function checkSummary(check, sheetCheck) {
+  const parts = [
+    counted((check?.lines || []).filter(line => line.outcome !== 'clear').length, 'line needs an answer.', 'lines need an answer.'),
+    counted(check?.conflicts?.length ?? 0, 'conflict needs a choice.', 'conflicts need a choice.'),
+    counted(sheetCheck?.limits?.length ?? 0, 'sheet limit names no sheet.', 'sheet limits name no sheet.'),
+  ].filter(Boolean)
+  return parts.length > 0 ? parts.join(' ') : 'Every line matches a document or a category.'
+}
 
 // A pick that is in the list already changes nothing, so the same document cannot be excluded twice.
 export const pickExclusion = (entries, entry) => {
@@ -171,9 +240,12 @@ export function exclusionLines(exclusions, missing) {
 }
 
 // The stored shape of a catalog entry. The server sets the document name, and the `missing` mark is for the view only.
-const catalogFields = entry => (entry.kind === 'document'
-  ? { kind: 'document', source_id: entry.source_id, key: entry.key }
-  : { kind: 'category', source_id: entry.source_id, category: entry.category })
+const catalogFields = entry => ({
+  ...(entry.kind === 'document'
+    ? { kind: 'document', source_id: entry.source_id, key: entry.key }
+    : { kind: 'category', source_id: entry.source_id, category: entry.category }),
+  ...(entry.sheet ? { sheet: entry.sheet } : {}),
+})
 
 // ---------------------------------------------------------------- source order
 
