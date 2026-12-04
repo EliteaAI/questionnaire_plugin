@@ -4,7 +4,6 @@ import datetime as dt
 import json
 
 import pytest
-from sqlalchemy import event
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
     CatalogItem,
@@ -37,6 +36,7 @@ from plugins.questionnaire_plugin.core.sources.knowledge_map import (
     refresh_source_map,
 )
 from plugins.questionnaire_plugin.core.sources.map_queries import neighbours
+from sqlalchemy import event
 
 P = 1
 SITE = "https://contoso.sharepoint.com/sites/qa"
