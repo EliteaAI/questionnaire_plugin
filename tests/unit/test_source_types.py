@@ -1326,14 +1326,15 @@ def test_confluence_and_jira_toolkits_get_a_credential_reference_and_no_url(sess
     toolkit = fake.toolkits[1]
     key, reference = f"{source_type}_configuration", {"elitea_title": f"{SCOPES[source_type]['credential']}", "private": False}
     assert toolkit["type"] == source_type and toolkit["name"] == f"questionnaire-src-{sid}"
-    assert set(toolkit["settings"]) == {"pgvector_configuration", "embedding_model", "selected_tools", key}
+    extra = {"additional_fields": "parent,components"} if source_type == "jira" else {}
+    assert set(toolkit["settings"]) == {"pgvector_configuration", "embedding_model", "selected_tools", key, *extra}
     assert toolkit["settings"][key] == reference and toolkit["settings"]["selected_tools"] == []
     assert not [c for c in fake.calls if c[0] == "ensure_bucket"]
     with session_factory() as s:
         source = s.get(Source, sid)
         assert source.index_name == f"qsrc{sid}"
         sent = toolkit_config_for(source, {"name": "t", "settings": {key: {"elitea_title": "old", "private": False}}})
-        assert sent["type"] == source_type and sent["settings"] == {key: reference}
+        assert sent["type"] == source_type and sent["settings"] == {key: reference, **extra}
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])

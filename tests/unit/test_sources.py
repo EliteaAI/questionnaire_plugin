@@ -7,14 +7,17 @@ import json
 import pytest
 
 from plugins.questionnaire_plugin.core.db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
+from plugins.questionnaire_plugin.core.defaults import default_for
+from plugins.questionnaire_plugin.core.runs.settings_store import set_setting
+from plugins.questionnaire_plugin.core.sources.map_topics import prompt_version
 from plugins.questionnaire_plugin.core.platform.client import IndexMeta, ToolInvocation
 from plugins.questionnaire_plugin.core.platform.errors import PlatformError
 from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
 from plugins.questionnaire_plugin.core.platform.roles import StaticRoleResolver
 from plugins.questionnaire_plugin.core.settings import Settings
 from plugins.questionnaire_plugin.core.sources.service import (
-    ChangeCheckFailed, SourceError, SourceInUse, SourceService, bucket_name, diff_catalog, index_name,
-    uploaded_entries, validate_file_name, validate_new_source,
+    MAX_LISTING_LINKS, ChangeCheckFailed, SourceError, SourceInUse, SourceService, bucket_name, diff_catalog,
+    index_name, toolkit_config_for, uploaded_entries, validate_file_name, validate_new_source,
 )
 from plugins.questionnaire_plugin.tests.conftest import make_plugin_app
 from plugins.questionnaire_plugin.tests.unit.test_api_authz import ADMIN, EDITOR, P1, P2, SECRET, VIEWER, hdr
@@ -988,3 +991,198 @@ def test_uploaded_entries_drop_unnamed_files_and_keep_non_ascii_names():
     entries = uploaded_entries([{"name": "Zażółć.pdf", "size": 5}, {"name": "", "size": 1}, {"key": "k.txt"}, {}])
     assert [(e["key"], e["version"]) for e in entries] == [("Zażółć.pdf", "5"), ("k.txt", "")]
     assert uploaded_entries([{"name": "a", "modified": "2026-01-02", "size": 3}])[0]["version"] == "2026-01-02"
+
+
+# ------------------------------------------------------------------------------------------ knowledge map mark
+
+SEALED = b"sealed-session"
+
+
+def _mapped(**fields):
+    """The map report that a refresh leaves on a source."""
+    return {"state": "done", "items": 2, "relations": 1, "topics": 3, "items_refreshed": 2, "items_failed": 0,
+            "prompt_version": prompt_version(default_for("prompt.topics")),
+            "topic_cost": {"model": "m", "model_calls": 2, "tokens_in": 20, "tokens_out": 10}, **fields}
+
+
+def _resync(sf, service, sid, mapped, files=None):
+    """A second uploaded files sync of a source whose map report is ``mapped``; returns the sync row and source."""
+    with sf() as s:
+        src = s.get(Source, sid)
+        src.last_sync_report = {**src.last_sync_report, **({"map": mapped} if mapped is not None else {})}
+        s.query(SourceSync).update({"map_state": None, "map_credential": None})
+        s.commit()
+    if files:
+        with sf() as s:
+            for name, data in files:
+                service.upload_file(P, s.get(Source, sid), name, data, "application/pdf")
+    outcome = _again(sf, service, sid, trigger="manual", map_credential=SEALED)
+    with sf() as s:
+        if outcome.status == "running":
+            assert service.refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+            s.commit()
+    with sf() as s:
+        return s.get(SourceSync, outcome.sync_id), s.get(Source, sid)
+
+
+def test_a_first_sync_marks_the_map_refresh_as_due_and_keeps_the_sealed_credential(session_factory):
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="completed", indexed=1, total=1, indexed_chunks=2)]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual", map_credential=SEALED)
+        s.commit()
+        assert s.query(SourceSync).one().map_state is None      # a running sync asks for nothing yet
+        service.refresh_sync(s, P, src)
+        s.commit()
+        sync = s.query(SourceSync).one()
+        assert (sync.map_state, sync.map_credential) == ("due", SEALED)
+        assert "map" not in sync.report and "map" not in src.last_sync_report
+    assert not {"search_index", "default_llm_model"} & {name for name, _ in fake.calls}
+
+
+@pytest.mark.parametrize("state", ["done", "unchanged"])
+def test_a_sync_with_no_change_marks_nothing_and_reports_the_carried_counts(session_factory, state):
+    fake, service, sid = _synced_uploads(session_factory)
+    fake.calls.clear()
+    sync, source = _resync(session_factory, service, sid, _mapped(state=state))
+    assert (sync.map_state, sync.map_credential) == (None, None)
+    expected = _mapped(state="unchanged", items_refreshed=0,
+                       topic_cost={"model": None, "model_calls": 0, "tokens_in": 0, "tokens_out": 0})
+    assert sync.report["map"] == expected and source.last_sync_report["map"] == expected
+    assert not {"search_index", "default_llm_model"} & {name for name, _ in fake.calls}
+
+
+@pytest.mark.parametrize("mapped", [
+    None, _mapped(state="waiting"), _mapped(state="failed"), _mapped(items_failed=1), _mapped(prompt_version=1),
+], ids=["no-map", "waiting", "failed", "items-failed", "other-prompt"])
+def test_a_sync_with_no_change_marks_the_map_again_when_the_last_refresh_did_not_settle(session_factory, mapped):
+    fake, service, sid = _synced_uploads(session_factory)
+    sync, source = _resync(session_factory, service, sid, mapped)
+    assert (sync.map_state, sync.map_credential) == ("due", SEALED)
+    assert "map" not in sync.report and source.last_sync_report.get("map") == mapped
+
+
+def test_a_new_topic_prompt_of_the_project_marks_the_map_as_due(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    with session_factory() as s:
+        set_setting(s, P, "prompt.topics", "Name the subjects as JSON.", 1)
+        s.commit()
+    sync, _ = _resync(session_factory, service, sid, _mapped())
+    assert sync.map_state == "due"
+
+
+@pytest.mark.parametrize("change", ["added", "edited", "deleted"])
+def test_a_sync_that_changes_items_marks_the_map_as_due(session_factory, change):
+    fake, service, sid = _synced_uploads(session_factory)
+    if change == "deleted":
+        fake.delete_artifact(P, f"questionnaire-1-src-{sid}", "a.pdf")
+    files = {"added": [("c.pdf", b"c")], "edited": [("a.pdf", b"aaaaaaaa")], "deleted": None}[change]
+    sync, source = _resync(session_factory, service, sid, _mapped(), files)
+    assert (sync.map_state, sync.map_credential) == ("due", SEALED)
+    assert source.last_sync_report["map"] == _mapped()      # the old counts show until the worker is done
+
+
+def test_a_catalog_rewrite_keeps_the_map_key_of_an_item(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    with session_factory() as s:
+        item = s.query(CatalogItem).filter_by(item_key="a.pdf").one()
+        item.metadata_ = {**item.metadata_, "map": {"version": "4"}}
+        s.commit()
+    _resync(session_factory, service, sid, _mapped(), [("a.pdf", b"aaaaaaaa")])
+    with session_factory() as s:
+        metadata = s.query(CatalogItem).filter_by(item_key="a.pdf").one().metadata_
+        assert metadata == {"size": 8, "map": {"version": "4"}}
+
+
+def test_a_failed_sync_drops_the_sealed_credential(session_factory):
+    fake = FakePlatformClient(index_states={1: [IndexMeta(state="failed")]})
+    service = SourceService(fake)
+    sid = _source(session_factory)
+    with session_factory() as s:
+        src = s.get(Source, sid)
+        service.upload_file(P, src, "a.pdf", b"x", "application/pdf")
+        service.start_sync(s, P, src, trigger="manual", map_credential=SEALED)
+        assert service.refresh_sync(s, P, src).status == "failed"
+        sync = s.query(SourceSync).one()
+        assert (sync.map_state, sync.map_credential) == (None, None)
+
+
+def test_a_sync_that_stopped_loses_its_sealed_credential_when_the_next_one_claims(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    with session_factory() as s:
+        stopped = SourceSync(project_id=P, source_id=sid, trigger="manual", status="running",
+                             started_at=dt.datetime.now(dt.timezone.utc), map_credential=SEALED)
+        s.add(stopped)
+        s.commit()
+        stopped_id = stopped.id
+    _again(session_factory, service, sid, trigger="manual")
+    with session_factory() as s:
+        row = s.get(SourceSync, stopped_id)
+        assert (row.status, row.map_credential) == ("failed", None)
+
+
+def test_a_toolkit_index_has_no_map(session_factory):
+    fake = FakePlatformClient()
+    row = fake.create_toolkit(P, toolkit_type="confluence", name="Wiki", settings={})
+    fake.index_states[row["id"]] = [IndexMeta(state="completed", indexed=1)]
+    with session_factory() as s:
+        src = Source(project_id=P, name="Mine", type="other_toolkit", scope={}, toolkit_id=row["id"], index_name="idx")
+        s.add(src)
+        s.commit()
+        SourceService(fake).start_sync(s, P, src, trigger="manual", map_credential=SEALED)
+        s.commit()
+        sync = s.query(SourceSync).one()
+        assert (sync.status, sync.map_state, sync.map_credential) == ("finished", None, None)
+        assert "map" not in sync.report and "map" not in src.last_sync_report
+
+
+def _listed(session_factory, source_type, scope, fake):
+    with session_factory() as s:
+        src = Source(project_id=P, name=source_type, type=source_type, scope=scope, credential_ref="cred")
+        s.add(src)
+        s.commit()
+        SourceService(fake).start_sync(s, P, src, trigger="manual", map_credential=SEALED)
+        s.commit()
+        assert s.query(SourceSync).one().map_credential == SEALED
+        return src.id, {i.item_key: i.metadata_ for i in s.query(CatalogItem).all()}
+
+
+def test_a_sharepoint_listing_keeps_the_document_id(session_factory):
+    rows = [{"Name": "a.pdf", "Path": "/s/a.pdf", "id": " D-1 "}, {"Name": "b.pdf", "Path": "/s/b.pdf", "id": ""},
+            {"Name": "c.pdf", "Path": "/s/c.pdf", "id": 7, "category": "Legal"}]
+    _, metadata = _listed(session_factory, "sharepoint", {"site_url": "https://example.sharepoint.com/sites/s"},
+                          FakePlatformClient(tool_results={"get_files_list": rows}))
+    assert metadata == {"/s/a.pdf": {"doc_id": "D-1"}, "/s/b.pdf": {}, "/s/c.pdf": {"category": "Legal", "doc_id": "7"}}
+
+
+def test_a_confluence_listing_keeps_the_parent_page(session_factory):
+    unrestricted = {"read": {"restrictions": {"user": {"results": []}, "group": {"results": []}}}}
+    pages = [{"id": "1", "title": "Root", "ancestors": [], "restrictions": unrestricted},
+             {"id": "3", "title": "Leaf", "restrictions": unrestricted,
+              "ancestors": [{"id": "1", "restrictions": unrestricted}, {"id": "2", "restrictions": unrestricted}]}]
+    reply = f'HTTP: GETrest/api/content/search -> 200OK{json.dumps({"results": pages})}'
+    _, metadata = _listed(session_factory, "confluence", {"space_key": "OPS"},
+                          FakePlatformClient(tool_results={"execute_generic_confluence": reply}))
+    assert metadata == {"1": {}, "3": {"parent_id": "2"}}
+
+
+def test_a_jira_listing_asks_for_and_keeps_parent_components_and_links(session_factory):
+    many = [{"key": f"OPS-{n}"} for n in range(100, 100 + MAX_LISTING_LINKS + 1)]
+    rows = [{"key": "OPS-1", "summary": "Epic", "parent": None, "components": [], "related_issues": {}},
+            {"key": "OPS-2", "summary": "Story", "parent": {"key": "OPS-1"},
+             "components": [{"name": "Zugänge"}, {"name": "Zugänge"}, {"name": ""}, "x"],
+             "related_issues": {"type": "blocks", "key": "OPS-1"}},
+            {"key": "OPS-3", "parent": {"key": "not a key"}, "components": "none",
+             "related_issues": [{"key": "../OPS-1"}, {"key": None}, {"key": "ops-1"}, *many]}]
+    fake = FakePlatformClient(tool_results={"search_using_jql": rows})
+    sid, metadata = _listed(session_factory, "jira", {"project_key": "OPS"}, fake)
+    assert metadata["OPS-1"] == {}
+    assert metadata["OPS-2"] == {"parent": "OPS-1", "components": ["Zugänge"], "links": ["OPS-1"]}
+    assert metadata["OPS-3"] == {"links": [row["key"] for row in many[:MAX_LISTING_LINKS]]}
+    with session_factory() as s:
+        # An existing toolkit gets the setting too: it is sent with every call.
+        settings = toolkit_config_for(s.get(Source, sid), {"settings": {"selected_tools": []}})["settings"]
+        assert settings["additional_fields"] == "parent,components"

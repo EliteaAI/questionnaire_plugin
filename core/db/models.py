@@ -80,6 +80,20 @@ class SourceSync(ProjectScoped, Base):
     report: Mapped[dict[str, Any] | None] = _json()
     # Set when a process claims the finished index for finalisation (status running -> finalising).
     claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # The refresh of the source's knowledge map that this sync asked for; empty when it asked for none.
+    map_state: Mapped[str | None] = mapped_column(String(16))
+    map_claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # The sealed session of the refresh; empty again as soon as the refresh cannot or need not use it.
+    map_credential: Mapped[bytes | None] = mapped_column(LargeBinary)
+
+
+# The states of ``source_sync.map_state``. ``unchanged`` is only written into a report, never into the column.
+MAP_DUE, MAP_RUNNING, MAP_DONE, MAP_FAILED = "due", "running", "done", "failed"
+MAP_SKIPPED, MAP_WAITING, MAP_UNCHANGED = "skipped", "waiting", "unchanged"
+
+# Migration 0010 spells the same text out; a test keeps the two equal.
+MAP_DUE_PREDICATE = "map_state = 'due'"
+Index("ix_source_sync_map_due", SourceSync.map_state, postgresql_where=sa_text(MAP_DUE_PREDICATE))
 
 
 class SourceSyncItem(ProjectScoped, Base):
@@ -126,6 +140,7 @@ Index("ix_catalog_item_source_category", CatalogItem.source_id, CatalogItem.meta
 
 class CatalogRelation(ProjectScoped, Base):
     __tablename__ = "catalog_relation"
+    __table_args__ = (UniqueConstraint("from_item_id", "to_item_id", "kind", name="uq_catalog_relation_from_to_kind"),)
 
     id: Mapped[int] = _pk()
     from_item_id: Mapped[int] = mapped_column(ForeignKey("catalog_item.id", ondelete="CASCADE"), nullable=False, index=True)
