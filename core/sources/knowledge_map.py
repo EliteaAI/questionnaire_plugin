@@ -1,7 +1,7 @@
 """The knowledge map of a source: the topics of each item and the links between items.
 
-A sync marks a refresh as due. A worker claims it, reads the chunks of each changed item from the source's index,
-asks a model for the topics and rebuilds the links that start at that item.
+A sync marks a refresh as due, and a worker claims it. The worker reads the chunks of each changed item from the
+source's index. It asks a model for the topics. It rebuilds the links that start at that item.
 """
 
 from __future__ import annotations
@@ -64,6 +64,8 @@ log = logging.getLogger(__name__)
 MAP_LEASE_SECONDS = 600
 MAX_CHUNK_ID = 255            # fits topic_chunk.chunk_id
 MAX_SECTION_PATH = 1024
+MAX_TOPICS_PER_ITEM = 50      # the ceiling of the setting map.topics_per_item
+MAX_CHUNKS_PER_ITEM = 200     # the ceiling of the setting map.chunks_per_item
 NO_CHUNKS = "the index returned no chunk of the item"
 NO_MODEL = "no model is configured for the project"
 EXPIRED_SIGN_IN = "the stored sign-in expired; sync the source again"
@@ -186,8 +188,11 @@ def _claimed_sync(session: Session, claim: MapClaim) -> SourceSync:
 
 
 def _renew(session: Session, claim: MapClaim) -> dt.datetime:
-    """Move the lease of the claimed row on and return the new time. The caller copies it to the claim only after
-    its commit: after a rollback the claim must still match the row, or the refresh cannot end it."""
+    """Move the lease of the claimed row on and return the new time.
+
+    The caller copies it to the claim only after its commit. After a rollback the claim must still match the row.
+    If it does not, the refresh cannot end the row.
+    """
     sync = _claimed_sync(session, claim)
     sync.map_claimed_at = renewed = utcnow()
     return renewed
@@ -201,8 +206,9 @@ def _drop_topics(session: Session, project_id: int, item_ids: Sequence[int]) -> 
 
 def _forget_removed_items(session: Session, project_id: int, source_id: int) -> None:
     # Locked until the commit: the rewrite below must not replace metadata that a sync writes in the meantime.
+    # A sync flush updates these rows in the order of their ids. The same lock order prevents a deadlock.
     removed = scoped_query(session, CatalogItem, project_id, CatalogItem.source_id == source_id,
-                           CatalogItem.removed_at.is_not(None)).with_for_update().all()
+                           CatalogItem.removed_at.is_not(None)).order_by(CatalogItem.id).with_for_update().all()
     ids = [item.id for item in removed]
     if not ids:
         return
@@ -263,10 +269,14 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
         settings = {row["key"]: row["value"] for row in effective_settings(session, project_id)}
         items = scoped_query(session, CatalogItem, project_id, CatalogItem.source_id == source.id,
                              CatalogItem.removed_at.is_(None)).order_by(CatalogItem.id).all()
-        # Asked after the items are read: a sync that wrote one of these versions is already visible as open.
+        # Asked after the items are read. A sync that wrote one of these versions is already visible here.
         if is_syncing(source) or scoped_query(session, SourceSync, project_id, SourceSync.source_id == source.id,
                                               SourceSync.status.in_(("running", "finalising"))).first() is not None:
             return MAP_SKIPPED, "a newer sync of the source is running"
+        # A later sync that did not finish can leave new versions in the catalog. The index then holds old chunks.
+        if scoped_query(session, SourceSync, project_id, SourceSync.source_id == source.id,
+                        SourceSync.id > claim.sync_id, SourceSync.status != "finished").first() is not None:
+            return MAP_SKIPPED, "a newer sync of the source did not finish"
         session.expunge_all()        # read once; each write loads its own rows again
     prompt = settings["prompt.topics"]
     tally.prompt_version = version = prompt_version(prompt)
@@ -276,8 +286,9 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
     model = str(settings.get("model.topics") or "").strip() or platform.default_llm_model(project_id)
     if not model:
         return MAP_FAILED, NO_MODEL
-    # The settings store accepts any number here; int() cuts a fraction and max() sets the floor.
-    max_topics, chunk_limit = (max(1, int(settings[key])) for key in ("map.topics_per_item", "map.chunks_per_item"))
+    # The settings store accepts any number here. int() cuts a fraction. The floor is 1 and each cap has a ceiling.
+    max_topics = max(1, min(int(settings["map.topics_per_item"]), MAX_TOPICS_PER_ITEM))
+    chunk_limit = max(1, min(int(settings["map.chunks_per_item"]), MAX_CHUNKS_PER_ITEM))
     config = toolkit_config_for(source, platform.get_toolkit(project_id, source.toolkit_id))
     by_key = {item.item_key: item.id for item in items}
     by_doc_id = {str(item.metadata_["doc_id"]): item.id for item in items if (item.metadata_ or {}).get("doc_id")}
@@ -351,7 +362,7 @@ def _finish(session_factory, claim: MapClaim, state: str, reason: str | None,
             tally: _Tally) -> dict[str, Any] | None:
     """End the claimed refresh: state, report on the sync and the source, no sign-in left. ``None`` if taken over."""
     with session_factory() as session:
-        # A sync that finishes reads the report under the same lock, so it does not write an older one over this one.
+        # A sync that finishes reads the report under the same lock. So it does not write an older one over this one.
         source = session.execute(select(Source).where(Source.project_id == claim.project_id,
                                                       Source.id == claim.source_id)
                                  .with_for_update(key_share=True)).scalar_one_or_none()
@@ -370,11 +381,18 @@ def _finish(session_factory, claim: MapClaim, state: str, reason: str | None,
 
 
 def refresh_source_map(session_factory, claim: MapClaim, platform, llm) -> dict[str, Any] | None:
-    """Bring the map of the claimed source up to date and write the report; ``None`` if the claim was taken over.
+    """Bring the map of the claimed source up to date and write the report.
 
-    Only items whose version or topic prompt differs from what the map was built from are read and sent to the
-    model. A sign-in that ends, a source that asks for its own sign-in or a used-up model budget leaves the refresh
-    ``waiting``. A sync of the source that is open when the items are read leaves it ``skipped``.
+    The result is ``None`` if another worker took the claim over.
+
+    Only changed items are read and sent to the model. An item is changed when its version or the topic prompt
+    differs from what its map was built from.
+
+    The refresh ends ``waiting`` when the sign-in ends or the source asks for its own sign-in. It also ends
+    ``waiting`` when the model budget is used up.
+
+    It ends ``skipped`` when a sync of the source is open at the item read. It also ends ``skipped`` when a sync
+    newer than the claimed one did not finish.
     """
     tally = _Tally()
     try:
@@ -418,18 +436,20 @@ def run_map_refresh(session_factory, claim: MapClaim, services) -> dict[str, Any
 
 
 def claim_map_refresh(session: Session, *, now: dt.datetime | None = None) -> MapClaim | None:
-    """Claim the newest due refresh of one source, or one whose worker stopped renewing it. Caller commits.
+    """Claim the newest due refresh of one source. The caller commits.
 
-    The source row is locked first, so two workers never claim two refreshes of one source. Older due rows of the
-    source are marked ``skipped``: the newest one covers them. A source with an open sync (a listing, or a sync that
-    is not finalised) is left alone and its rows stay as they are. A deleted source is claimed all the same, so its
-    refresh ends and drops the sign-in.
+    A running refresh whose worker stopped renewing it is claimed again. The source row is locked first, so two
+    workers never claim two refreshes of one source. Older due rows of the source are marked ``skipped``, because
+    the newest one covers them.
+
+    A source with an open sync is left alone, and its rows stay as they are. An open sync is a listing, or a sync
+    that is not finalised. A deleted source is claimed all the same. So its refresh ends and drops the sign-in.
     """
     now = now or utcnow()
     expired = now - dt.timedelta(seconds=MAP_LEASE_SECONDS)
     claimable = or_(SourceSync.map_state == MAP_DUE,
                     and_(SourceSync.map_state == MAP_RUNNING, SourceSync.map_claimed_at < expired))
-    # The predicate of the partial index as literal text: a plan made for any bound values cannot prove it from them.
+    # The predicate of the partial index is literal text. A plan made for any bound values cannot prove it from them.
     waiting = session.execute(select(SourceSync.source_id).where(sa_text(MAP_DUE_PREDICATE), claimable)
                               .group_by(SourceSync.source_id).order_by(func.min(SourceSync.id))).scalars().all()
     for source_id in waiting:
@@ -438,8 +458,8 @@ def claim_map_refresh(session: Session, *, now: dt.datetime | None = None) -> Ma
                                  .execution_options(populate_existing=True)).scalar_one_or_none()
         if source is None:
             continue
-        # A sync writes the new versions to the catalog before the index has them: a refresh now would read the old
-        # chunks and record them as the new versions.
+        # A sync writes the new versions to the catalog before the index has them. A refresh now would read the
+        # old chunks. It would record them as the new versions.
         if not source.is_deleted and (is_syncing(source) or scoped_query(
                 session, SourceSync, source.project_id, SourceSync.source_id == source_id,
                 SourceSync.status.in_(("running", "finalising"))).first() is not None):

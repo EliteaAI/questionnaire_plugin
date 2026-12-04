@@ -4,6 +4,7 @@ import datetime as dt
 import json
 
 import pytest
+from sqlalchemy import event
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
     CatalogItem,
@@ -355,8 +356,8 @@ def test_a_project_with_no_model_ends_the_refresh_as_failed(session_factory):
     assert (report["state"], report["reason"]) == ("failed", NO_MODEL)
 
 
-@pytest.mark.parametrize("value, chunks", [(0, 1), (-4, 1), (7, 7)])
-def test_the_chunk_setting_is_never_below_one(session_factory, value, chunks):
+@pytest.mark.parametrize("value, chunks", [(0, 1), (-4, 1), (7, 7), (200, 200), (201, 200), (1000000000, 200)])
+def test_the_chunk_setting_stays_between_one_and_its_ceiling(session_factory, value, chunks):
     platform = MapPlatform()
     source_id = _source(session_factory, platform, {"a.txt": {}})
     with session_factory() as s:
@@ -364,6 +365,18 @@ def test_the_chunk_setting_is_never_below_one(session_factory, value, chunks):
         s.commit()
     _refresh(session_factory, platform, source_id)
     assert [c[1]["search_top"] for c in platform.calls if c[0] == "search_index"] == [chunks]
+
+
+@pytest.mark.parametrize("value, topics", [(0, 1), (-4, 1), (7, 7), (50, 50), (51, 50), (1000000000, 50)])
+def test_the_topic_setting_stays_between_one_and_its_ceiling(session_factory, value, topics):
+    platform, llm = MapPlatform(), _llm()
+    source_id = _source(session_factory, platform, {"a.txt": {}})
+    with session_factory() as s:
+        set_setting(s, P, "map.topics_per_item", value, 1)
+        s.commit()
+    _refresh(session_factory, platform, source_id, llm)
+    assert len(llm.calls) == 1
+    assert f"Return at most {topics} topics." in json.dumps(llm.calls[0], default=str)
 
 
 def test_the_claim_is_renewed_after_each_item(session_factory):
@@ -431,6 +444,56 @@ def test_a_sync_that_opens_after_the_claim_leaves_the_refresh_skipped(session_fa
         sync = s.get(SourceSync, claim.sync_id)
         assert (sync.map_state, sync.map_credential) == ("skipped", None)
         assert s.get(Source, source_id).last_sync_report["map"]["state"] == "skipped"
+
+
+@pytest.mark.parametrize("later, state, refreshed", [
+    ("this source", "skipped", 0), ("other source", "done", 1), ("before the claimed one", "done", 1),
+])
+def test_a_newer_sync_of_the_source_that_failed_leaves_the_refresh_skipped(session_factory, later, state, refreshed):
+    platform = MapPlatform()
+    source_id = _source(session_factory, platform, {"a.txt": {}})
+    _refresh(session_factory, platform, source_id)
+    other = _source(session_factory, platform, {})
+
+    def fail_a_sync(s, of):
+        s.add(SourceSync(project_id=P, source_id=of, trigger="manual", status="failed", started_at=utcnow()))
+        s.flush()
+
+    with session_factory() as s:
+        # A sync writes the new version to the catalog when it starts, whether its index run ends well or not.
+        _item(s, "a.txt").version = "v2"
+        if later == "before the claimed one":
+            fail_a_sync(s, source_id)
+        s.add(SourceSync(project_id=P, source_id=source_id, trigger="manual", status="finished", started_at=utcnow(),
+                         map_state="due", map_credential=b"sealed"))
+        s.flush()
+        if later != "before the claimed one":
+            fail_a_sync(s, source_id if later == "this source" else other)
+        s.commit()
+        claim = claim_map_refresh(s)
+        s.commit()
+    platform.calls.clear()
+    llm = _llm()
+    report = refresh_source_map(session_factory, claim, platform, llm)
+    assert (report["state"], report["items_refreshed"], len(llm.calls)) == (state, refreshed, refreshed)
+    assert platform.searched() == ["a.txt"] * refreshed
+    with session_factory() as s:
+        assert _item(s, "a.txt").metadata_["map"]["version"] == ("v2" if refreshed else "v1")
+        sync = s.get(SourceSync, claim.sync_id)
+        assert (sync.map_state, sync.map_credential) == (state, None)
+    assert report.get("reason") == (None if refreshed else "a newer sync of the source did not finish")
+
+
+def test_the_removed_items_are_locked_in_the_order_of_their_ids(session_factory):
+    platform = MapPlatform()
+    gone = {"removed_at": utcnow()}
+    source_id = _source(session_factory, platform, {"b.txt": gone, "a.txt": gone})
+    statements = []
+    with session_factory() as s:
+        event.listen(s.get_bind(), "before_cursor_execute", lambda conn, cur, sql, *rest: statements.append(sql))
+        knowledge_map._forget_removed_items(s, P, source_id)
+    locked = [sql for sql in statements if "FROM catalog_item" in sql and "removed_at IS NOT NULL" in sql]
+    assert len(locked) == 1 and "ORDER BY catalog_item.id" in locked[0]
 
 
 def test_a_refresh_that_was_taken_over_writes_nothing(session_factory):
