@@ -1065,6 +1065,51 @@ def test_a_sync_with_no_change_marks_the_map_again_when_the_last_refresh_did_not
     assert "map" not in sync.report and source.last_sync_report.get("map") == mapped
 
 
+@pytest.mark.parametrize("written, marked", [
+    (_mapped(topics=9), None), (_mapped(state="failed", topics=9), "due"),
+], ids=["done", "failed"])
+def test_a_map_report_written_while_a_sync_runs_is_the_one_it_decides_on(session_factory, monkeypatch, written, marked):
+    _, service, sid = _synced_uploads(session_factory)
+    list_files = service.list_files
+
+    def a_refresh_ends_during_the_listing(project_id, source):
+        with session_factory() as s:
+            src = s.get(Source, sid)
+            src.last_sync_report = {**src.last_sync_report, "map": written}
+            s.commit()
+        return list_files(project_id, source)
+
+    monkeypatch.setattr(service, "list_files", a_refresh_ends_during_the_listing)
+    sync, source = _resync(session_factory, service, sid, _mapped())
+    assert sync.map_state == marked
+    assert (source.last_sync_report["map"]["state"], source.last_sync_report["map"]["topics"]) == (
+        "failed" if marked else "unchanged", 9)
+
+
+def test_a_sync_with_no_change_marks_the_map_after_a_sync_that_failed(session_factory):
+    fake, service, sid = _synced_uploads(session_factory)
+    completed = list(fake.index_states[1])
+    with session_factory() as s:
+        service.upload_file(P, s.get(Source, sid), "a.pdf", b"aaaaaaaa", "application/pdf")
+    assert _again(session_factory, service, sid, trigger="manual").status == "running"
+    fake.index_states[1] = [IndexMeta(state="failed")]
+    with session_factory() as s:
+        assert service.refresh_sync(s, P, s.get(Source, sid)).status == "failed"
+        s.commit()
+    fake.index_states[1] = completed
+    sync, _ = _resync(session_factory, service, sid, _mapped())
+    assert (sync.added, sync.changed, sync.removed) == (0, 0, 0)    # the failed sync had written the new version
+    assert (sync.map_state, sync.map_credential) == ("due", SEALED)
+    other = _source(session_factory, name="Other")
+    with session_factory() as s:
+        s.add(SourceSync(project_id=P, source_id=other, trigger="manual", status="failed",
+                         started_at=dt.datetime.now(dt.UTC)))
+        s.commit()
+    # Only the sync of this source right before counts: that one finished.
+    settled, _ = _resync(session_factory, service, sid, _mapped())
+    assert settled.map_state is None
+
+
 def test_a_new_topic_prompt_of_the_project_marks_the_map_as_due(session_factory):
     _, service, sid = _synced_uploads(session_factory)
     with session_factory() as s:

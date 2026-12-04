@@ -349,7 +349,7 @@ def _finish(session_factory, claim: MapClaim, state: str, reason: str | None,
             tally: _Tally) -> dict[str, Any] | None:
     """End the claimed refresh: state, report on the sync and the source, no sign-in left. ``None`` if taken over."""
     with session_factory() as session:
-        # The source row is locked so a sync that finishes now does not overwrite this report with an older one.
+        # A sync that finishes reads the report under the same lock, so it does not write an older one over this one.
         source = session.execute(select(Source).where(Source.project_id == claim.project_id,
                                                       Source.id == claim.source_id)
                                  .with_for_update(key_share=True)).scalar_one_or_none()

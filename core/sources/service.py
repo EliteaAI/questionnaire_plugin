@@ -1156,7 +1156,8 @@ class SourceService:
         before the decision is ``meta``. An Other toolkit source has no catalog, so it gets no item list. The
         catalog was written when the sync started, from the listing the sync indexed: it is not read again here,
         or a file that came in since would count as indexed. The knowledge map is only marked for a refresh here
-        (``_mark_map``), because this can run inside a web request.
+        (``_mark_map``), because this can run inside a web request. The map report it carries over is read under a
+        lock on the source row, which stays until the commit.
         """
         now = utcnow()
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
@@ -1179,7 +1180,12 @@ class SourceService:
         source.sync_lock_owner = None
         source.sync_lock_until = None
         source.last_sync_at = now
-        mapped = (source.last_sync_report or {}).get("map")
+        # Read from the database, not the object: a refresh may have ended since the source was loaded. The row lock
+        # is the one the end of a refresh takes, so no report lands between this read and the commit.
+        stored = session.execute(select(Source.last_sync_report)
+                                 .where(Source.project_id == project_id, Source.id == source.id)
+                                 .with_for_update(key_share=True)).scalar_one()
+        mapped = (stored or {}).get("map")
         source.last_sync_report = {"sync_id": sync.id, "state": meta.state, "added": added, "changed": changed,
                                    "removed": removed, "indexed_chunks": meta.indexed_chunks,
                                    "index_updated_at": index_updated_at,
@@ -1196,15 +1202,21 @@ class SourceService:
     def _mark_map(session: Session, project_id: int, source: Source, sync: SourceSync, mapped: Any) -> None:
         """Mark the map refresh of a finished sync as due, or report the counts of the last one as ``unchanged``.
 
-        A refresh is due when the sync changed items, when the last one did not end well or left items out, and
-        when the topic prompt is not the one the map was built with. It reads only the database. An Other
-        toolkit source has no catalog and so no map.
+        A refresh is due when the sync changed items, when the sync of the source before it did not finish, when
+        the last refresh did not end well or left items out, and when the topic prompt is not the one the map was
+        built with. It reads only the database. An Other toolkit source has no catalog and so no map.
         """
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
             sync.map_credential = None
             return
         settled = isinstance(mapped, dict) and mapped.get("state") in (MAP_DONE, MAP_UNCHANGED)
-        if (sync.added + sync.changed + sync.removed > 0 or not settled or mapped.get("items_failed")
+        # A sync writes the catalog when it starts, so the changes of one that did not finish are not counted here.
+        earlier = session.execute(select(SourceSync.status)
+                                  .where(SourceSync.project_id == project_id, SourceSync.source_id == source.id,
+                                         SourceSync.id < sync.id)
+                                  .order_by(SourceSync.id.desc()).limit(1)).scalar_one_or_none()
+        if (sync.added + sync.changed + sync.removed > 0 or earlier not in (None, "finished") or not settled
+                or mapped.get("items_failed")
                 or mapped.get("prompt_version") != _topic_prompt_version(session, project_id)):
             sync.map_state = MAP_DUE
             return
