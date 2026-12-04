@@ -1374,7 +1374,7 @@ def test_choices_that_agree_are_applied_once(env, guidance, lists, exclusions, n
 
 
 def test_an_answer_and_a_cut_on_one_unclear_line_both_apply(env):
-    c, _, sf = env
+    c = env[0]
     unclear, named = "Penetration test report", "Use the penetration test report."
     config_id = make(c, exclusions=[text(unclear)], guidance=named)["id"]
     body = decided(c, config_id, 1, answers=[{"position": 0, "text": unclear, "rephrase": "Nonsense Topic"}],
