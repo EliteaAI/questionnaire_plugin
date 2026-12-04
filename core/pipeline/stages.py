@@ -18,6 +18,7 @@ from ..db.models import Run, RunEvent
 from ..runs import lifecycle
 from ..platform.errors import BudgetExceeded, CredentialExpired
 from ..runs.leasing import LeaseLost, fenced_update, release
+from .config_check import REVIEW_HELD, RunWaitsForClarification
 
 log = logging.getLogger(__name__)
 
@@ -132,15 +133,16 @@ def blocking_stage_set() -> list[Stage]:
 
 
 def m1_stage_set() -> list[Stage]:
-    """M1 walking skeleton: sync, extract, answer (R0), export; config check, answer
+    """M1 walking skeleton: sync, extract, config check, answer (R0), export; answer
     checks and translation are no-ops until M3/M4."""
     from .answering import AnsweringStage
+    from .config_check import ConfigCheckStage
     from .export import ExportStage
     from .extract import ExtractStage
     from .sync import SyncStage
     return [
         SyncStage(), ExtractStage(),
-        NoopStage(name="checking_config", status=lifecycle.CHECKING_CONFIG),
+        ConfigCheckStage(),
         AnsweringStage(),
         NoopStage(name="checking", status=lifecycle.CHECKING),
         NoopStage(name="translating", status=lifecycle.TRANSLATING),
@@ -182,10 +184,17 @@ class StageRunner:
         return 0
 
     def _review_requested(self, ctx: RunContext) -> bool:
-        """The run asked to stop after extraction so the user can read the questions first."""
+        """The run asked to stop before answering so the user can read the questions, and was not held yet."""
         with self.session_factory() as session:
             run = session.get(Run, ctx.run_id)
-            return bool(run is not None and (run.progress or {}).get(REVIEW_FLAG))
+            progress = (run.progress or {}) if run is not None else {}
+            return bool(progress.get(REVIEW_FLAG) and not progress.get(REVIEW_HELD))
+
+    def _held_progress(self, ctx: RunContext) -> dict:
+        """The progress of the run with the hold marker; a new dict, so the JSON column sees the change."""
+        with self.session_factory() as session:
+            run = session.get(Run, ctx.run_id)
+            return {**((run.progress or {}) if run is not None else {}), REVIEW_HELD: True}
 
     def run(self, ctx: RunContext) -> str:
         """Drive the run to a terminal or user-driven state; returns the final status."""
@@ -211,6 +220,14 @@ class StageRunner:
                     raise RunPaused("cost_limit", str(exc)) from exc
                 except CredentialExpired as exc:
                     raise RunPaused("credential_expired", str(exc)) from exc
+                except RunWaitsForClarification as waits:
+                    ctx.check()     # a cancel asked during the check ends the run, not the wait
+                    # Keep run.stage so Continue and the run page know where it stopped; Continue captures a new credential.
+                    self._checkpoint(ctx, status=lifecycle.WAITING_CLARIFICATION, stage=stage.name,
+                                     worker_credential=None, error=str(waits), pause_reason=None)
+                    ctx.event(str(waits), level="warning")
+                    final = lifecycle.WAITING_CLARIFICATION
+                    break
                 except RunWaitsForUser as waits:
                     ctx.check()     # a cancel asked during the stage ends the run, not the wait
                     # Keep run.stage so the run page and Continue know where it stopped; no worker needs the credential
@@ -221,10 +238,12 @@ class StageRunner:
                     final = lifecycle.WAITING_USER
                     break
                 ctx.event(f"stage {stage.name} finished", duration_ms=int((time.monotonic() - began) * 1000))
-                if stage.status == lifecycle.EXTRACTING and self._review_requested(ctx):
-                    ctx.check()     # a cancel asked during extraction ends the run, not the hold
-                    # No worker needs the credential while the user reads the questions; Start answering captures a new one.
-                    self._checkpoint(ctx, status=lifecycle.REVIEW_PENDING, stage=None, worker_credential=None)
+                if stage.status == lifecycle.CHECKING_CONFIG and self._review_requested(ctx):
+                    ctx.check()     # a cancel asked during the check ends the run, not the hold
+                    # No worker needs the credential while the user reads the questions; Start answering captures a new
+                    # one. The marker keeps the run from holding or asking again after Confirm.
+                    self._checkpoint(ctx, status=lifecycle.REVIEW_PENDING, stage=None, worker_credential=None,
+                                     progress=self._held_progress(ctx))
                     ctx.event("questions ready for review")
                     final = lifecycle.REVIEW_PENDING
                     break

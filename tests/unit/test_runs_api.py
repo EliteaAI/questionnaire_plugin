@@ -748,6 +748,112 @@ def test_a_waiting_run_is_cancelled_at_once(env):
         assert run.sources_snapshot["1"]["decision"] == "sync_failed"
 
 
+def _clarification_run(c, fake, sf, *, version_sources=(1,), answer_settings=None):
+    """A run that the config check parked: its config has version 1 (pinned) and the latest version 2 holds the answers."""
+    rid = _started_run(c, fake)
+    with sf() as s:
+        config = Config(project_id=P1, name="Standard", current_version=2)
+        s.add(config)
+        s.flush()
+        old = ConfigVersion(project_id=P1, config_id=config.id, version=1, created_at=utcnow(), sources=[1],
+                            exclusions=[{"kind": "text", "text": "Statement of Applicability"}])
+        s.add(old)
+        s.add(ConfigVersion(project_id=P1, config_id=config.id, version=2, created_at=utcnow(),
+                            sources=list(version_sources), exclusions=[], answer_settings=answer_settings or {}))
+        s.flush()
+        run = s.get(Run, rid)
+        run.config_id, run.config_version_id = config.id, old.id
+        run.status, run.stage, run.worker_credential = lifecycle.WAITING_CLARIFICATION, lifecycle.CHECKING_CONFIG, None
+        run.error = "1 exclusions of the config need an answer."
+        s.commit()
+        return rid, config.id
+
+
+def test_continue_after_clarifications_pins_the_latest_version_and_returns_to_the_check(env):
+    c, _fake, sf = env
+    rid, _ = _clarification_run(c, _fake, sf, answer_settings={"max_references": 3, "show_suggestions": False})
+    with_session(c)
+    body = c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR))
+    assert body.status_code == 202 and body.get_json()["status"] == "checking_config"
+    with sf() as s:
+        run = s.get(Run, rid)
+        version = s.get(ConfigVersion, run.config_version_id)
+        assert version.version == 2 and (run.status, run.stage) == (lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG)
+        assert run.worker_credential and b"sess-abc-123" not in run.worker_credential
+        assert run.queued_at is not None and run.error is None and run.cancel_requested is False
+        assert (run.settings_snapshot["run.max_references"], run.settings_snapshot["run.show_suggestions"]) == (3, False)
+        event = s.query(RunEvent).filter_by(run_id=rid).order_by(RunEvent.id.desc()).first()
+    assert event.message == "run continued after clarifications" and event.data["config_version"] == 2
+
+
+def test_continue_after_clarifications_is_refused_twice_and_after_a_cancel_request(env):
+    c, _fake, sf = env
+    rid, _ = _clarification_run(c, _fake, sf)
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 202
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 409
+    other, _ = _clarification_run(c, _fake, sf)
+    with sf() as s:
+        s.get(Run, other).cancel_requested = True
+        s.commit()
+    refused = c.post(f"/backend/runs/{other}/continue", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and "cancel" in refused.get_json()["error"]
+    with sf() as s:
+        assert s.get(Run, other).status == lifecycle.WAITING_CLARIFICATION
+
+
+def test_continue_after_clarifications_needs_an_editor_and_a_session(env):
+    c, _fake, sf = env
+    rid, _ = _clarification_run(c, _fake, sf)
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(VIEWER)).status_code == 403
+    without_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 401
+    with sf() as s:
+        assert s.get(Run, rid).status == lifecycle.WAITING_CLARIFICATION
+
+
+def test_a_waiting_run_is_cancelled_at_once_and_cannot_continue_after(env):
+    c, _fake, sf = env
+    rid, _ = _clarification_run(c, _fake, sf)
+    assert c.post(f"/backend/runs/{rid}/cancel", headers=hdr(EDITOR)).get_json()["status"] == "cancelled"
+    with_session(c)
+    assert c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR)).status_code == 409
+
+
+@pytest.mark.parametrize("change, fragment", [("deleted", "deleted"), ("sources", "sources"), ("no_config", "deleted")])
+def test_continue_after_clarifications_is_refused_when_the_config_or_the_sources_changed(env, change, fragment):
+    c, _fake, sf = env
+    rid, config_id = _clarification_run(c, _fake, sf, version_sources=(1, 2) if change == "sources" else (1,))
+    with sf() as s:
+        if change == "deleted":
+            s.get(Config, config_id).is_deleted = True
+        if change == "no_config":
+            s.get(Run, rid).config_id = None
+        s.commit()
+    with_session(c)
+    refused = c.post(f"/backend/runs/{rid}/continue", headers=hdr(EDITOR))
+    assert refused.status_code == 409 and fragment in refused.get_json()["error"]
+    with sf() as s:
+        run = s.get(Run, rid)
+        assert run.status == lifecycle.WAITING_CLARIFICATION and run.worker_credential is None
+
+
+def test_confirm_writes_the_hold_marker_and_keeps_the_other_progress_keys(env):
+    c, fake, sf = env
+    rid = _review_pending_run(c, fake, sf, progress={"review_questions": True, "total": 1})
+    assert c.post(f"/backend/runs/{rid}/start", headers=hdr(EDITOR), query_string={"revision": 0}).status_code == 202
+    with sf() as s:
+        assert s.get(Run, rid).progress == {"review_questions": True, "total": 1, "review_held": True}
+
+
+def test_a_draft_start_writes_no_hold_marker(env):
+    c, fake, sf = env
+    rid = _started_run(c, fake)
+    with sf() as s:
+        assert "review_held" not in (s.get(Run, rid).progress or {})
+
+
 # What a user receives for a Word questionnaire: the run goes through sync and extraction on the fake platform and the
 # scripted model, then every check reads the routes of the app, never the database rows.
 APPROVED_WORD_QUESTIONS = [

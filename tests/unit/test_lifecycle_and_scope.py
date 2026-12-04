@@ -18,6 +18,11 @@ def test_transitions():
     assert lifecycle.can_transition("created", "syncing")
     assert lifecycle.can_transition("exporting", "finished")
     assert not lifecycle.can_transition("finished", "syncing")
+    assert lifecycle.can_transition("extracting", "checking_config")
+    assert lifecycle.can_transition("checking_config", "review_pending")
+    assert lifecycle.can_transition("checking_config", "waiting_clarification")
+    assert lifecycle.can_transition("waiting_clarification", "checking_config")
+    assert not lifecycle.can_transition("waiting_clarification", "answering")
     assert lifecycle.CLAIMABLE >= set(lifecycle.WORKER_STAGES)
     assert "review_pending" not in lifecycle.CLAIMABLE
     with pytest.raises(lifecycle.IllegalTransition):
