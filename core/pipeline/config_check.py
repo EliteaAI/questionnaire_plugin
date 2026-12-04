@@ -23,6 +23,14 @@ APPLIED_EXCLUSIONS = "exclusions.applied"     # key of run.settings_snapshot
 MAX_STORED_SHEETS = 200
 
 
+def run_sheet_names(session, project_id: int, run_id: int) -> list[str]:
+    """The sheet names of the questions of the run, each once, in the order of the questions."""
+    locations = scoped_query(session, RunQuestion, project_id, RunQuestion.run_id == run_id).order_by(
+        RunQuestion.ordinal).with_entities(RunQuestion.location)
+    names = ((location or {}).get("sheet") for (location,) in locations)
+    return list(dict.fromkeys(name for name in names if isinstance(name, str) and name))
+
+
 class RunWaitsForClarification(RuntimeError):
     """The check found exclusions that need an answer: the run keeps its stage and the worker lets go of it. The text
     of the run error is fixed, so no exclusion or document name reaches it."""
@@ -50,7 +58,7 @@ class ConfigCheckStage:
             version = scoped_get(session, ConfigVersion, ctx.project_id, run.config_version_id)
             if version is None:
                 return
-            sheets = self._sheet_names(session, ctx)
+            sheets = run_sheet_names(session, ctx.project_id, ctx.run_id)
             result = check_exclusions(session, ctx.project_id, version, sheets)
             open_count = result["open"]
             values = {"progress": {**(run.progress or {}), SHEET_CHECK: {
@@ -63,11 +71,3 @@ class ConfigCheckStage:
             session.commit()
         if open_count:
             raise RunWaitsForClarification(open_count)
-
-    @staticmethod
-    def _sheet_names(session, ctx: RunContext) -> list[str]:
-        """The sheet names of the questions of the run, each once, in the order of the questions."""
-        locations = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id).order_by(
-            RunQuestion.ordinal).with_entities(RunQuestion.location)
-        names = ((location or {}).get("sheet") for (location,) in locations)
-        return list(dict.fromkeys(name for name in names if isinstance(name, str) and name))
