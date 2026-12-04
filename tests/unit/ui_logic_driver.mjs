@@ -209,6 +209,37 @@ const guarded = answers => {
   }
 }
 
+// The labels, the questions and the answer body of the exclusion check.
+function checkAnswers() {
+  const doc = (key, name) => ({ kind: 'document', source_id: 3, key, name, score: 0.9 })
+  const category = count => ({ kind: 'category', source_id: 4, category: 'Policies', count })
+  const lines = [
+    { position: 0, text: 'SoA', outcome: 'clear', options: [doc('a', 'Statement of Applicability')] },
+    { position: 2, text: 'policy', outcome: 'choose', options: [doc('p1', 'Policy A'), doc('p2', 'Policy B')] },
+    { position: 3, text: 'xyz', outcome: 'none', options: [] },
+    { position: 5, text: 'Ünï', outcome: 'choose', options: [category(2)] },
+  ]
+  const body = choices => configs.answersBody(4, lines, choices)
+  return {
+    labels: [
+      configs.checkLineLabel(lines[0]), configs.checkLineLabel({ position: 1, text: 'P', outcome: 'clear', options: [category(1), category(12)] }),
+      configs.checkLineLabel(lines[1]), configs.checkLineLabel(null), configs.checkLineLabel({ text: 'no outcome' }),
+    ],
+    optionLabels: [configs.checkOptionLabel(category(1)), configs.checkOptionLabel(category(0)), configs.checkOptionLabel(doc('k', ''))],
+    questions: lines.map(configs.checkQuestion).concat([configs.checkQuestion(null)]),
+    nothing: [body({}), body(null), body(undefined), configs.answersBody(4, null, {}), configs.answersBody(4, [], {})],
+    pick: body({ 2: { pick: [doc('p2', 'Policy B')] } }),
+    pickEmpty: body({ 2: { pick: [] } }),
+    remove: body({ 3: { remove: true }, 2: { remove: false } }),
+    rephrase: body({ 3: { rephrase: '  Information Security Policy  ' } }),
+    rephraseBlank: body({ 3: { rephrase: '   ' } }),
+    removeWins: body({ 3: { remove: true, rephrase: 'x', pick: [doc('p1', 'A')] } }),
+    clearIgnored: body({ 0: { remove: true } }),
+    category: body({ 5: { pick: [category(2)] } }),
+    order: body({ 3: { remove: true }, 2: { pick: [doc('p1', 'Policy A')] }, 5: { remove: true } }).answers.map(a => a.position),
+  }
+}
+
 function configsAnswers() {
   return {
     catalog: guarded(catalogAnswers),
@@ -218,6 +249,7 @@ function configsAnswers() {
       '#evaluations', '#evaluations/5', '#evaluations/abc', '#evaluations/0', '#evaluations/compare?a=3&b=4',
       '#evaluations/compare', '#evaluations/compare?a=3', '#evaluations/compare?a=x&b=4', '#evaluations/compare?a=3&b=0'].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
     actions: [{ can_edit: true }, { can_edit: false }, {}, null, undefined].map(me => configs.configActions(me)),
+    check: checkAnswers(),
     exclusions: {
       split: configs.textToExclusions('  a \r\n\n b\n   \nÜnï — 日本語'),
       empty: [configs.textToExclusions(''), configs.textToExclusions(null), configs.textToExclusions('\n \r\n')],

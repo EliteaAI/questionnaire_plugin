@@ -355,15 +355,10 @@ export default function RunPage({ id, me }) {
             {run.files_count > 0 ? 'This run has not started yet. Check it, then start it.' : 'This run has not started yet. Files are still being added.'}
           </Alert>
         )}
-        {me.can_edit && run.status === 'waiting_clarification' && (
-          <Box>
-            <Button variant="outlined" size="small" disabled={busy} onClick={() => act('cancel')}>Cancel</Button>
-          </Box>
-        )}
         {live && (
           <ProgressCard run={run} canEdit={me.can_edit} busy={busy} notice={notice} onAction={act} onExport={exportExcel} partialHref={viewerHref} />
         )}
-        {(run.status === 'paused' || run.status === 'failed' || run.status === 'waiting_user') && (
+        {['paused', 'failed', 'waiting_user', 'waiting_clarification'].includes(run.status) && (
           <RunNotice
             run={run} canEdit={me.can_edit} busy={busy}
             onResume={() => act('resume')} onContinue={() => act('continue')} onCancel={() => act('cancel')}

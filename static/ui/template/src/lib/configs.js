@@ -93,6 +93,46 @@ export function exclusionLabel(entry) {
 export const exclusionKey = entry => JSON.stringify(entry?.kind === 'document' ? ['document', entry.source_id, entry.key]
   : entry?.kind === 'category' ? ['category', entry.source_id, entry.category] : ['text', entry?.text ?? ''])
 
+// ---------------------------------------------------------------- exclusion check
+// The server matches each text line against the catalogs: a line is clear (one match), needs a choice (several) or has no match.
+export const CHECK_REMOVE_LABEL = 'Remove the line'
+export const CHECK_CONFLICT_TEXT = 'The exclusions or the catalog changed. Reload to see the latest check, then answer again.'
+
+const documentCount = count => `${count} ${count === 1 ? 'document' : 'documents'}`
+
+// One match of a line: the document name, or "Category: <name> (<n> documents)".
+export const checkOptionLabel = option => (option?.kind === 'category'
+  ? `${exclusionLabel(option)} (${documentCount(option.count ?? 0)})` : exclusionLabel(option))
+
+// The row text of a clear line, "<line> → <match>"; any other line shows its text.
+export const checkLineLabel = line => (line?.outcome === 'clear' && line.options?.length > 0
+  ? `${line.text} → ${line.options.map(checkOptionLabel).join(', ')}` : (line?.text ?? ''))
+
+export const checkQuestion = line => (line?.outcome === 'choose' ? 'Which documents does this line mean?'
+  : line?.outcome === 'none' ? 'No document matches this line. Remove it or write it again.' : null)
+
+// The identity of a match, as the answer route reads it (no name, score or count).
+const pickIdentity = option => (option.kind === 'category'
+  ? { kind: 'category', source_id: option.source_id, category: option.category }
+  : { kind: 'document', source_id: option.source_id, key: option.key })
+
+// The answer of one open line from its choice `{ pick, remove, rephrase }`, or null when nothing is chosen.
+function checkAnswer(line, choice) {
+  if (line.outcome === 'clear' || !choice) return null
+  const base = { position: line.position, text: line.text }
+  if (choice.remove) return { ...base, remove: true }
+  const rephrased = String(choice.rephrase ?? '').trim()
+  if (rephrased) return { ...base, rephrase: rephrased }
+  if (choice.pick?.length > 0) return { ...base, pick: choice.pick.map(pickIdentity) }
+  return null
+}
+
+// The body of the answer route: one answer per open line that has a choice.
+export const answersBody = (baseVersion, lines, choices) => ({
+  base_version: baseVersion,
+  answers: (lines || []).map(line => checkAnswer(line, choices?.[line.position])).filter(Boolean),
+})
+
 // A pick that is in the list already changes nothing, so the same document cannot be excluded twice.
 export const pickExclusion = (entries, entry) => {
   const list = entries || []

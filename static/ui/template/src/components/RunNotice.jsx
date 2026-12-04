@@ -1,5 +1,8 @@
+import { useCallback, useEffect, useState } from 'react'
 import { Alert, AlertTitle, Box, Button } from '@mui/material'
 
+import ExclusionCheck from './ExclusionCheck.jsx'
+import { apiGet } from '../lib/api.js'
 import { failedSources } from '../lib/syncState.js'
 
 const PAUSE_MESSAGES = {
@@ -35,10 +38,55 @@ function SyncFailedNotice({ run, canEdit, busy, onContinue, onCancel }) {
   )
 }
 
+export const CONFIG_DELETED_TEXT = 'The config of this run was deleted.'
+
+// A run that waits for answers about the exclusions of its config: the questions are the lines of the latest version
+// that are not clear. Continue is off while a line is open; a deleted config leaves Cancel only.
+function ClarificationNotice({ run, canEdit, busy, onContinue, onCancel }) {
+  const [state, setState] = useState({ status: 'loading', config: null, error: null })
+  const load = useCallback(signal => apiGet(`/configs/${run.config_id}`, { signal })
+    .then(config => setState({ status: 'ready', config, error: null }))
+    .catch(error => {
+      if (error.name === 'AbortError') return
+      setState({ status: error.status === 404 ? 'deleted' : 'error', config: null, error: error.message })
+    }), [run.config_id])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [load])
+
+  const check = state.config?.exclusion_check
+  const canContinue = state.status === 'ready' && !(check?.open > 0)
+  return (
+    <Alert
+      severity="warning" variant="outlined"
+      action={canEdit ? (
+        <Box sx={{ display: 'flex', gap: 1 }}>
+          {state.status !== 'deleted' && <Button size="small" variant="outlined" disabled={busy || !canContinue} onClick={onContinue}>Continue</Button>}
+          <Button size="small" variant="outlined" disabled={busy} onClick={onCancel}>Cancel</Button>
+        </Box>
+      ) : null}
+    >
+      <AlertTitle>Waiting for clarification</AlertTitle>
+      {state.status === 'deleted' && CONFIG_DELETED_TEXT}
+      {state.status === 'error' && 'The questions could not be loaded. Try again in a moment.'}
+      {state.status === 'loading' && 'Loading the questions.'}
+      {state.status === 'ready' && (
+        <ExclusionCheck
+          configId={state.config.id} baseVersion={state.config.current_version} check={check} canEdit={canEdit}
+          onAnswered={config => setState({ status: 'ready', config, error: null })} onConflict={() => load()}
+        />
+      )}
+    </Alert>
+  )
+}
+
 // Paused and failed runs: say why and offer Resume and Cancel to editors. Such a run has not ended, so a
 // source it uses cannot be synced again until the run finishes or is cancelled.
 export default function RunNotice({ run, canEdit, busy, onResume, onContinue, onCancel }) {
   if (run.status === 'waiting_user') return <SyncFailedNotice run={run} canEdit={canEdit} busy={busy} onContinue={onContinue} onCancel={onCancel} />
+  if (run.status === 'waiting_clarification') return <ClarificationNotice run={run} canEdit={canEdit} busy={busy} onContinue={onContinue} onCancel={onCancel} />
   const failed = run.status === 'failed'
   const message = failed ? run.error || 'The run failed.' : PAUSE_MESSAGES[run.pause_reason] || 'The run is paused.'
   return (
