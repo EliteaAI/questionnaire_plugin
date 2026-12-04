@@ -3,8 +3,9 @@
 A finished sync only marks that the knowledge map of its source needs a refresh; the worker claims the mark.
 `map_credential` holds the sealed session the worker uses and is emptied when the refresh ends. The columns are
 nullable with no backfill, so old rows and inserts of a replica that still runs the old code carry no mark.
-The partial index covers only the rows that wait for a worker. Nothing wrote `catalog_relation` before this
-revision, so the unique constraint meets no duplicate. The downgrade drops the columns with the values in them.
+The partial index covers only the rows whose refresh is due or running, which are the rows the claim of a worker
+reads. Nothing wrote `catalog_relation` before this revision, so the unique constraint meets no duplicate. The
+downgrade drops the columns with the values in them.
 
 Revision ID: 0010_map_refresh
 Revises: 0009_review_revision
@@ -23,7 +24,7 @@ depends_on: str | Sequence[str] | None = None  # NOSONAR
 # Listed as exports so that code analysis does not report them as unused.
 __all__ = ["branch_labels", "depends_on", "down_revision", "revision"]
 
-DUE_ROWS = "map_state = 'due'"
+DUE_ROWS = "map_state IN ('due', 'running')"
 UNIQUE_RELATION = "uq_catalog_relation_from_to_kind"
 
 

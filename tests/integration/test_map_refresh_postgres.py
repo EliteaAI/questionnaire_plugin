@@ -19,6 +19,7 @@ from plugins.questionnaire_plugin.core.sources.knowledge_map import (
     claim_map_refresh,
     refresh_source_map,
 )
+from sqlalchemy import event, text
 
 DB_URL = os.environ.get("QUESTIONNAIRE_TEST_DATABASE_URL", "")
 TOPICS = '{"topics": [{"label": "Backups", "summary": "Nightly.", "chunks": [1]}]}'
@@ -73,6 +74,26 @@ def test_a_source_whose_running_claim_is_being_renewed_is_left_alone(pg):
         claiming.rollback()
     with pg() as s:
         assert s.get(SourceSync, due).map_state == "due"
+
+
+def test_the_claim_poll_reads_the_partial_index_of_a_long_sync_history(pg):
+    (row,) = _due(pg, 1)
+    with pg() as s:
+        source_id = s.get(SourceSync, row).source_id
+        s.add_all([SourceSync(project_id=1, source_id=source_id, trigger="manual", status="finished",
+                              started_at=utcnow()) for _ in range(5000)])
+        s.commit()
+        s.execute(text("ANALYZE source_sync"))
+        s.commit()
+    statements = []
+    with pg() as s:
+        connection = s.connection()
+        event.listen(connection, "before_cursor_execute",
+                     lambda conn, cur, sql, parameters, *rest: statements.append((sql, parameters)))
+        assert claim_map_refresh(s).sync_id == row
+        sql, parameters = statements[0]
+        plan = "\n".join(line for (line,) in connection.exec_driver_sql("EXPLAIN " + sql, parameters))
+    assert "ix_source_sync_map_due" in plan, plan
 
 
 @pytest.mark.parametrize("removed", [False, True], ids=["item-write", "removed-item-cleanup"])

@@ -9,6 +9,7 @@ from cryptography.fernet import Fernet
 from plugins.questionnaire_plugin.core.crypto import CredentialBox, SessionMaterial
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
+    MAP_DUE_PREDICATE,
     CatalogItem,
     Run,
     Source,
@@ -38,6 +39,7 @@ from plugins.questionnaire_plugin.tests.unit.test_api_authz import (
     hdr,
 )
 from plugins.questionnaire_plugin.worker.main import Worker
+from sqlalchemy import event
 
 P = 1
 KEY = Fernet.generate_key().decode()
@@ -123,6 +125,16 @@ def test_a_source_that_is_being_refreshed_is_left_alone_and_another_source_is_ta
         s.commit()
     assert _claim(session_factory).sync_id == wanted
     assert [state for state, _ in _states(session_factory)] == ["running", "due", "running"]
+
+
+def test_the_claim_poll_holds_the_predicate_of_the_partial_index_as_literal_text(session_factory):
+    statements = []
+    with session_factory() as s:
+        _row(s, _source(s))
+        s.commit()
+        event.listen(s.get_bind(), "before_cursor_execute", lambda conn, cur, sql, *rest: statements.append(sql))
+        claim_map_refresh(s)
+    assert MAP_DUE_PREDICATE in statements[0]
 
 
 @pytest.mark.parametrize("map_state", ["due", "running"])

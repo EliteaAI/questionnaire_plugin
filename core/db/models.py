@@ -93,8 +93,9 @@ MAP_SKIPPED, MAP_WAITING, MAP_UNCHANGED = "skipped", "waiting", "unchanged"
 # Only other modules read the states; listed as exports so that code analysis does not report them as unused.
 __all__ = ["MAP_DONE", "MAP_DUE", "MAP_FAILED", "MAP_RUNNING", "MAP_SKIPPED", "MAP_UNCHANGED", "MAP_WAITING"]
 
+# The rows the claim of a refresh reads. The claim query repeats this text, so the planner can use the index.
 # Migration 0010 spells the same text out; a test keeps the two equal.
-MAP_DUE_PREDICATE = "map_state = 'due'"
+MAP_DUE_PREDICATE = "map_state IN ('due', 'running')"
 Index("ix_source_sync_map_due", SourceSync.map_state, postgresql_where=sa_text(MAP_DUE_PREDICATE))
 
 

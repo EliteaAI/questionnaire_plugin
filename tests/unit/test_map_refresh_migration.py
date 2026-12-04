@@ -51,7 +51,7 @@ def test_upgrade_adds_three_nullable_columns_a_partial_index_and_a_unique_relati
     assert "ALTER TABLE source_sync ADD COLUMN map_state VARCHAR(16);" in sql
     assert "ALTER TABLE source_sync ADD COLUMN map_claimed_at TIMESTAMP WITH TIME ZONE;" in sql
     assert "ALTER TABLE source_sync ADD COLUMN map_credential BYTEA;" in sql
-    assert "CREATE INDEX ix_source_sync_map_due ON source_sync (map_state) WHERE map_state = 'due';" in sql
+    assert "CREATE INDEX ix_source_sync_map_due ON source_sync (map_state) WHERE map_state IN ('due', 'running');" in sql
     assert ("ALTER TABLE catalog_relation ADD CONSTRAINT uq_catalog_relation_from_to_kind "
             "UNIQUE (from_item_id, to_item_id, kind);") in sql
     assert "DROP" not in sql and "UPDATE" not in sql

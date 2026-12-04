@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
 from ..answering.engine import MAX_SECTION_NUMBER_CHARS, reference_from_hit
@@ -21,6 +22,7 @@ from ..db.base import as_utc, utcnow
 from ..db.models import (
     MAP_DONE,
     MAP_DUE,
+    MAP_DUE_PREDICATE,
     MAP_FAILED,
     MAP_RUNNING,
     MAP_SKIPPED,
@@ -427,7 +429,8 @@ def claim_map_refresh(session: Session, *, now: dt.datetime | None = None) -> Ma
     expired = now - dt.timedelta(seconds=MAP_LEASE_SECONDS)
     claimable = or_(SourceSync.map_state == MAP_DUE,
                     and_(SourceSync.map_state == MAP_RUNNING, SourceSync.map_claimed_at < expired))
-    waiting = session.execute(select(SourceSync.source_id).where(claimable)
+    # The predicate of the partial index as literal text: a plan made for any bound values cannot prove it from them.
+    waiting = session.execute(select(SourceSync.source_id).where(sa_text(MAP_DUE_PREDICATE), claimable)
                               .group_by(SourceSync.source_id).order_by(func.min(SourceSync.id))).scalars().all()
     for source_id in waiting:
         source = session.execute(select(Source).where(Source.id == source_id)
