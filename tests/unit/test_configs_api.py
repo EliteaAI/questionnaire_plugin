@@ -1361,6 +1361,18 @@ def test_an_exclusion_limit_to_the_sheet_the_guidance_line_will_have_is_refused(
     assert version_count(sf) == 1
 
 
+def test_an_exclusion_can_take_the_sheet_of_a_sentence_that_the_body_cuts(env):
+    c, _, sf = env
+    two_documents(sf)
+    sentence = "Use the Statement of Applicability and the Incident Response Plan."
+    config_id = make(c, exclusions=[pick_of(1, "soa.pdf"), {**pick_of(1, "ir.docx"), "sheet": "Ops"}],
+                     guidance=f"[Sheet: Ops] {sentence}")["id"]
+    body = decided(c, config_id, 1, conflicts=[choice(0, 0, sentence, "limit_exclusion", sheet="Ops"),
+                                               choice(0, 1, sentence, "exclusion")])
+    assert body["latest"]["guidance"] is None and body["latest"]["exclusions"][0] == stored(sheet="Ops")
+    assert body["exclusion_check"]["conflicts"] == [] and version_count(sf) == 2
+
+
 def test_a_guidance_limit_to_the_new_sheet_of_a_limited_exclusion_is_refused(env):
     c, _, sf = env
     two_documents(sf)

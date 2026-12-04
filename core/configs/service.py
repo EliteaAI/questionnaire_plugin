@@ -485,7 +485,8 @@ def _match_choices(found: list[dict[str, Any]], pieces: list[GuidanceLine], excl
     """Refuse choices that do not fit the fresh check. Each conflict choice names one of its conflicts. Each limit
     choice names a written sheet as it is. No other choice changes a guidance text line that gets a new limit. A
     guidance limit needs a conflict whose line can lift the exclusion. An exclusion limit must not name the sheet
-    that its guidance line has after the ``limits`` of the body, because the conflict would stay."""
+    that its guidance line has after the ``limits`` of the body, because the conflict would stay. A sentence that
+    another choice cuts has no sheet."""
     fresh = {(c["guidance_line"], c["position"]): c for c in found}
     if any(fresh.get((c["guidance_line"], c["position"]), {}).get("guidance_text") != c["text"] for c in data["conflicts"]):
         raise AnswerConflict
@@ -506,7 +507,8 @@ def _match_choices(found: list[dict[str, Any]], pieces: list[GuidanceLine], excl
         if choice["keep"] == "limit_guidance" and not fresh[(choice["guidance_line"], choice["position"])]["lifts"]:
             raise ConfigError("this guidance line lifts no exclusion; keep the exclusion, keep the guidance or limit the exclusion")
         piece = pieces[choice["guidance_line"]]
-        held = new_sheets.get(piece.line, piece.sheet)
+        cut = any(c["guidance_line"] == piece.index and c["keep"] == "exclusion" for c in data["conflicts"])
+        held = None if cut else new_sheets.get(piece.line, piece.sheet)
         if choice["keep"] == "limit_exclusion" and held is not None and same_sheet(held, choice["sheet"]):
             raise ConfigError("the item is already limited to that sheet; name another sheet")
 
