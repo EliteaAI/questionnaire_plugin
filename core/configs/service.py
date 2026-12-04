@@ -43,6 +43,7 @@ from .check import (
     check_exclusions,
     entry_sheet,
     guidance_lines,
+    same_sheet,
     sheet_key,
     sheet_limit,
 )
@@ -482,10 +483,16 @@ def validate_answers(payload: Any) -> dict[str, Any]:
 def _match_choices(found: list[dict[str, Any]], pieces: list[GuidanceLine], exclusions: list[dict[str, Any]],
                    data: dict[str, Any]) -> None:
     """Every conflict choice names a conflict of the fresh check and every limit choice a written sheet as it is; a
-    limit of a guidance text line is not combined with another change of that line."""
+    limit choice names another sheet than the one the two items of its conflict have, and a limit of a guidance text
+    line is not combined with another change of that line."""
     pairs = {(c["guidance_line"], c["position"]): c["guidance_text"] for c in found}
     if any(pairs.get((c["guidance_line"], c["position"])) != c["text"] for c in data["conflicts"]):
         raise AnswerConflict
+    sheets = {(c["guidance_line"], c["position"]): c["sheet"] for c in found}
+    for choice in data["conflicts"]:
+        held = sheets[(choice["guidance_line"], choice["position"])]
+        if choice["keep"].startswith("limit_") and held is not None and same_sheet(held, choice["sheet"]):
+            raise ConfigError("the item is already limited to that sheet; name another sheet")
     for limit in data["limits"]:
         target, index = _limit_target(limit)
         if target == "guidance":
@@ -575,7 +582,8 @@ def answer_exclusions(session: Session, project_id: int, user_id: int | None, co
     exclusion, or limits one of the two to a sheet. A limit choice replaces or removes a written sheet.
     ``VersionConflict`` when ``base_version`` is not the current one; ``AnswerConflict`` when a text, a written sheet,
     a conflict or an offered option differs in the check of the current catalog; ``ConfigError`` when two choices
-    disagree or a new value is too long. No row is written in any of these cases.
+    disagree, a limit choice keeps the sheet that both items have, or a new value is too long. No row is written in any
+    of these cases.
     """
     latest = latest_config_version(session, project_id, config)
     if latest is None or data["base_version"] != config.current_version:

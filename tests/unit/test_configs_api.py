@@ -1303,6 +1303,15 @@ def test_answers_and_conflict_choices_name_the_positions_of_the_base_version(env
     assert version_count(sf) == 2
 
 
+@pytest.mark.parametrize(("keep", "sheet"), [("limit_exclusion", "ops"), ("limit_guidance", " Ops ")])
+def test_a_limit_to_the_sheet_the_item_already_has_is_refused_and_writes_no_version(env, keep, sheet):
+    c, _, sf = env
+    two_documents(sf)
+    config_id = make(c, exclusions=[{**pick_of(1, "soa.pdf"), "sheet": "Ops"}], guidance=f"[Sheet: Ops] {CITE}")["id"]
+    refused(decide(c, config_id, 1, conflicts=[choice(0, 0, CITE, keep, sheet=sheet)]), "the item is already limited to that sheet")
+    assert version_count(sf) == 1
+
+
 def test_a_save_keeps_the_sheet_of_a_pick(env):
     c, _, sf = env
     add_catalog(sf, 1, category="Policy")
