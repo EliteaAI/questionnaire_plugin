@@ -38,6 +38,17 @@ def test_one_document_whose_name_holds_the_line_is_clear():
         ("document", "Org_StatementOfApplicabilityGlobal.pdf", "Org_StatementOfApplicabilityGlobal.pdf", 1)]
 
 
+@pytest.mark.parametrize("text", ["Org_StatementOfApplicabilityGlobal.pdf", "org_StatementOfApplicabilityGlobal.PDF"])
+def test_a_line_that_is_a_file_name_with_its_extension_is_clear(text):
+    line = check(text, row("Org_StatementOfApplicabilityGlobal.pdf"), row("Incident Response Plan.docx"))
+    assert line["outcome"] == "clear" and len(line["options"]) == 1 and line["options"][0]["score"] == 1.0
+
+
+def test_a_line_that_is_a_spaced_file_name_with_its_extension_is_clear():
+    line = check("Policy Manual.pdf", row("Policy Manual.pdf"))
+    assert line["outcome"] == "clear" and line["options"][0]["score"] == 1.0
+
+
 @pytest.mark.parametrize("text", ["Statment of Aplicability", "STATEMENT  OF   APPLICABILITY", "statement-of-applicability",
                                   "Statement of Applicability Global"])
 def test_case_separators_and_small_typos_do_not_count_against_a_match(text):
@@ -230,3 +241,37 @@ def test_the_upper_bound_of_200_lines_against_50000_rows_is_under_2_seconds():
     started = time.perf_counter()
     check_lines(wanted, rows)
     assert time.perf_counter() - started < 2.0
+
+
+def test_200_long_lines_of_distinct_words_against_50000_rows_are_under_2_seconds():
+    rng = random.Random(3)
+
+    def word():
+        return "".join(rng.choices(string.ascii_lowercase, k=rng.randint(4, 9)))
+
+    rows = catalog(50000)
+    wanted = []
+    for position in range(200):
+        text = ""
+        while len(text) < 2000:
+            text += word() + " "
+        wanted.append((position, text.strip()))
+    started = time.perf_counter()
+    result = check_lines(wanted, rows)
+    assert time.perf_counter() - started < 2.0
+    assert len(result) == 200
+
+
+def test_only_the_first_words_of_a_long_line_may_match_a_close_word():
+    words = [f"zq{chr(97 + n // 26)}{chr(97 + n % 26)}xyz" for n in range(30)]
+    close = [w[:-1] + "q" for w in words]            # one letter changed: a close word, not an equal one
+    line = " ".join(words)
+    first = check(line, row(" ".join(close[:24])))
+    assert first["options"] and first["options"][0]["score"] >= 0.5
+    last = check(line, row(" ".join(close[24:])))
+    assert last["outcome"] == "none"
+
+
+def test_a_line_of_signs_only_matches_no_name():
+    assert check("---", row("___.pdf"))["outcome"] == "none"
+    assert check("", row("___.pdf"))["outcome"] == "none"

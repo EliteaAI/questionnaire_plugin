@@ -26,6 +26,7 @@ TOKEN_RATIO = 0.8           # a word with a typo counts its difflib ratio from h
 CATEGORY_RATIO = 0.9
 MIN_FUZZY_CHARS = 4         # a shorter line, word or key matches an equal one only
 MAX_OPTIONS = 10
+MAX_FUZZY_WORDS = 24        # only this many distinct words of a line take the fuzzy path; the rest match an equal word only
 _EPSILON = 1e-9
 
 STOP_WORDS = frozenset({"of", "the", "and", "for", "a", "an", "to", "in"})
@@ -46,7 +47,8 @@ class CatalogRow(NamedTuple):
 
 def tokens(text: str, *, name: bool = False) -> list[str]:
     """Words of a line or a catalog name: NFKC, camel case split, case folded, stop words dropped.
-    A name loses a short file extension. A text of stop words only keeps them, so it still has words to match."""
+    With ``name`` the text loses a short file extension (a catalog name, or a line that is a typed file name).
+    A text of stop words only keeps them, so it still has words to match."""
     text = unicodedata.normalize("NFKC", text)
     if name:
         text = _EXTENSION.sub("", text)
@@ -115,9 +117,12 @@ class _Index:
                     self._buckets[(word[0], len(word))].append(word)
         return self._buckets
 
-    def word_matches(self, word: str) -> list[tuple[str, float]]:
+    def word_matches(self, word: str, fuzzy: bool = True) -> list[tuple[str, float]]:
         """The words of the names that ``word`` names, with their score: an equal word 1, a close one its ratio.
-        Only a word of the same first letter and a length within 2 is compared, which keeps a large catalog fast."""
+        Only a word of the same first letter and a length within 2 is compared, which keeps a large catalog fast.
+        With ``fuzzy`` false only an equal word counts, and the answer is not cached."""
+        if not fuzzy:
+            return [(word, 1.0)] if word in self.postings else []
         if word in self._matches:
             return self._matches[word]
         found = [(word, 1.0)] if word in self.postings else []
@@ -138,15 +143,19 @@ class _Index:
 
     def scores(self, words: list[str]) -> dict[int, float]:
         """Score of each row that has a chance: 1 when the compact line is part of the compact name, else the
-        share of the line words found in the name words."""
+        share of the line words found in the name words. A line with no letter or digit matches nothing. Only the first
+        ``MAX_FUZZY_WORDS`` distinct words of the line may match a close word; the others need an equal word."""
         compact = "".join(words)
+        if not compact:
+            return {}
         if len(compact) < MIN_FUZZY_CHARS:
             return {index: 1.0 for index in self.by_compact.get(compact, ())}
         scores = {index: 1.0 for index in self.containing(compact)}
         total: dict[int, float] = defaultdict(float)
+        fuzzy_words = set(list(dict.fromkeys(words))[:MAX_FUZZY_WORDS])
         for word in words:
             best: dict[int, float] = {}
-            for match, ratio in self.word_matches(word):
+            for match, ratio in self.word_matches(word, word in fuzzy_words):
                 for index in self.postings[match]:
                     if ratio > best.get(index, 0.0):
                         best[index] = ratio
@@ -206,7 +215,7 @@ def check_lines(lines: list[tuple[int, str]], rows: list[CatalogRow]) -> list[di
     groups = _category_groups(rows)
     out = []
     for position, text in lines:
-        words = tokens(text)
+        words = tokens(text, name=True)
         picks = _category_picks(_line_category_key(words), groups)
         if picks:
             options = [{"kind": "category", "source_id": source_id, "category": category, "count": count}

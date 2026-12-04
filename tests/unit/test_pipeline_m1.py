@@ -678,7 +678,7 @@ def test_a_failing_check_fails_the_run_in_its_stage_and_resume_runs_it_again(ses
     assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
 
 
-def test_a_pause_asked_during_the_check_is_kept_until_the_check_is_done(session_factory):
+def test_a_pause_asked_during_the_check_pauses_the_run_in_the_next_stage(session_factory):
     class _PausesDuringCheck(ConfigCheckStage):
         def execute(self, ctx):
             super().execute(ctx)
@@ -692,8 +692,12 @@ def test_a_pause_asked_during_the_check_is_kept_until_the_check_is_done(session_
     _with_version(session_factory, run_id, src_id, [{"kind": "document", "source_id": src_id, "key": "soa"}])
     stages = stage_set_by_name("m1")
     stages[2] = _PausesDuringCheck()
-    assert _drive(session_factory, run_id, srv, stages) in (lifecycle.PAUSED, lifecycle.FINISHED)
+    assert _drive(session_factory, run_id, srv, stages) == lifecycle.PAUSED
     assert "stage checking_config finished" in [m for _, m in _run_events(session_factory, run_id)]
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        assert run.status == lifecycle.PAUSED and run.pause_reason == "user" and run.stage == "answering"
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0
 
 
 # ------------------------------------------------------------ Word questions and skipped rows

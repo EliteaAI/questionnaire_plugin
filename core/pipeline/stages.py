@@ -209,6 +209,14 @@ class StageRunner:
             for stage in self.stages[start:]:
                 ctx.stage_name = stage.name
                 ctx.check()
+                with self.session_factory() as session:
+                    current = session.get(Run, ctx.run_id)
+                    user_pause = current is not None and current.pause_reason == "user"
+                if user_pause:
+                    # A pause asked while the previous stage ran stays: the run enters this stage and pauses in it, so
+                    # Resume continues here. Clearing the flag would lose the pause.
+                    self._checkpoint(ctx, status=stage.status, stage=stage.name, error=None)
+                    raise RunPaused("user", "paused by the user")
                 self._checkpoint(ctx, status=stage.status, stage=stage.name, error=None, pause_reason=None)
                 ctx.event(f"stage {stage.name} started")
                 began = time.monotonic()
