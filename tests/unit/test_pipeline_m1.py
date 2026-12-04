@@ -1841,7 +1841,24 @@ def test_a_run_never_shows_an_excluded_document_to_the_model_on_a_covered_sheet(
     assert not any("Zeta" in message for message in messages)
 
 
-def test_a_run_with_no_config_writes_no_sheet_check_and_no_applied_list(session_factory):
-    run_id, _, srv = _sheet_run(session_factory)
+@pytest.mark.parametrize("configured", [False, True], ids=["no-config", "config"])
+def test_only_a_run_with_a_config_writes_a_sheet_check_and_an_applied_list(session_factory, configured):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    if configured:
+        _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf")])
     assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
-    assert _checked_run(session_factory, run_id) == (None, None)
+    assert _answer_calls(srv)
+    sheet_check, applied = _checked_run(session_factory, run_id)
+    assert (sheet_check is not None, applied is not None) == (configured, configured)
+    messages = [message for _, message in _run_events(session_factory, run_id)]
+    assert [m for m in messages if m.endswith("exclusions are applied to the search")] == (
+        ["1 exclusions are applied to the search"] if configured else [])
+
+
+@pytest.mark.parametrize("guidance, kept", [("[Sheet: HR] Use Onboarding Template.docx", 0), ("[Sheet: HR] Use the templates.", 1)],
+                         ids=["document-name", "category-name"])
+def test_a_document_name_in_a_limited_guidance_line_keeps_the_rest_of_its_category_out(session_factory, guidance, kept):
+    items = [_filed("k1", "Onboarding Template.docx", "Templates"), _filed("k2", "Salary Table.pdf", "Templates")]
+    held, _ = _excluded_of(session_factory, [{"kind": "category", "source_id": 1, "category": "Templates"}], items,
+                           guidance=guidance, sheets=("HR",))
+    assert len(_filtered(_Index([_hit(name="Salary Table.pdf")]), held)("q", sheet="HR")) == kept

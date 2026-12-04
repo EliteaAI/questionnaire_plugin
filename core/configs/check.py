@@ -493,16 +493,25 @@ def find_conflicts(guidance: str | None, exclusions: list[dict[str, Any]], rows:
 def exclusion_scopes(guidance: str | None, exclusions: list[dict[str, Any]], rows: list[CatalogRow],
                      lines: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Per exclusion position ``{"only": sheet or None, "except": [sheets]}``. A limited guidance line lifts an
-    unlimited exclusion on its sheet, and only when it holds a whole name: a loose match must not let a document in."""
+    unlimited exclusion on its sheet, and only when it holds a whole name of the exclusion itself and no whole name of
+    a document that only its category brings: a loose match, or one document, must not let other documents in."""
     scopes: list[dict[str, Any]] = [{"only": entry_sheet(entry), "except": []} for entry in exclusions]
     limited = [piece for piece in guidance_lines(guidance) if piece.sheet is not None]
     if not limited or not exclusions:
         return scopes
-    mentions = _Mentions(exclusion_names(exclusions, rows, lines))
+    if lines is None:
+        lines = check_lines(_text_lines(exclusions), rows)
+    own = exclusion_names(exclusions, [], lines)        # with no rows, a category gives its own name only
+    added = [[n for n in names if n not in mine] for names, mine in zip(exclusion_names(exclusions, rows, lines), own)]
+    lifting, documents = _Mentions(own), _Mentions(added)
     for piece in limited:
-        for position, (_, full) in mentions.find(piece.text).items():
+        # A file name often holds the word of its category, and a match keeps no place in the text, so a piece that
+        # names such a file lifts nothing of that category.
+        named = {position for position, (_, full) in documents.find(piece.text).items() if full}
+        for position, (_, full) in lifting.find(piece.text).items():
             scope = scopes[position]
-            if full and scope["only"] is None and not any(same_sheet(piece.sheet, s) for s in scope["except"]):
+            if (full and position not in named and scope["only"] is None
+                    and not any(same_sheet(piece.sheet, s) for s in scope["except"])):
                 scope["except"].append(piece.sheet)
     return scopes
 

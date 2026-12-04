@@ -454,6 +454,25 @@ def test_only_a_full_name_lifts_an_exclusion():
     assert exclusion_scopes(full, [pick()], []) == [{"only": None, "except": ["Policies"]}]
 
 
+def templates():
+    return [row("Onboarding Template.docx", category="Templates"), row("Salary Table.pdf", category="Templates")]
+
+
+@pytest.mark.parametrize(("guidance", "lifted"), [
+    ("Use Onboarding Template.docx", []), ("Use the Salary Table.", []), ("Use the templates.", ["HR"]),
+    ("Use the templates, also Onboarding Template.docx", [])],
+    ids=["row-with-the-category-word", "row", "category", "category-and-row"])
+@pytest.mark.parametrize("entry", [category(), line_of("Templates")], ids=["pick", "text-line"])
+def test_a_category_is_lifted_by_its_own_name_and_never_by_the_name_of_a_document(entry, guidance, lifted):
+    assert exclusion_scopes(f"[Sheet: HR] {guidance}", [entry], templates()) == [{"only": None, "except": lifted}]
+
+
+@pytest.mark.parametrize("entry", [pick("Salary Table.pdf"), pick("Unrelated title", "ABC-12")], ids=["name", "issue-key"])
+def test_a_document_inside_an_excluded_category_is_lifted_alone(entry):
+    scopes = exclusion_scopes("[Sheet: HR] Use the Salary Table and ABC-12.", [entry, category()], templates())
+    assert [scope["except"] for scope in scopes] == [["HR"], []]
+
+
 def test_a_limited_text_line_is_still_clear_and_keeps_its_prefix():
     line = check(f"[Sheet: Legacy] {SOA}", row(STORED))
     assert line["outcome"] == "clear" and line["text"] == f"[Sheet: Legacy] {SOA}"
