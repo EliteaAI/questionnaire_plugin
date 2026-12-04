@@ -16,6 +16,7 @@ from plugins.questionnaire_plugin.core.db.models import (
     TopicChunk,
 )
 from plugins.questionnaire_plugin.core.platform.errors import (
+    BudgetExceeded,
     CredentialExpired,
     PlatformError,
 )
@@ -326,6 +327,25 @@ def test_a_refresh_that_cannot_go_on_ends_with_a_reason_and_drops_the_sign_in(
         sync = s.get(SourceSync, claim.sync_id)
         assert (sync.map_state, sync.map_credential) == (state, None)
         assert s.get(Source, source_id).last_sync_report["map"]["state"] == state
+
+
+@pytest.mark.parametrize("where, model_calls", [("model", 1), ("search", 0)])
+def test_a_used_up_budget_stops_the_refresh_at_the_first_item_and_leaves_it_waiting(
+        session_factory, where, model_calls):
+    platform = MapPlatform()
+    source_id = _source(session_factory, platform, {"a.txt": {}, "b.txt": {}})
+    error = BudgetExceeded("secret-budget-text")
+    if where == "search":
+        platform.errors["a.txt"] = error
+    llm = _llm(fail_with=error) if where == "model" else _llm()
+    claim, report = _refresh(session_factory, platform, source_id, llm)
+    assert (report["state"], report["reason"]) == ("waiting", "the model budget is used up")
+    assert (len(llm.calls), report["topic_cost"]["model_calls"]) == (model_calls, model_calls)
+    assert "b.txt" not in platform.searched()
+    with session_factory() as s:
+        sync = s.get(SourceSync, claim.sync_id)
+        assert (sync.map_state, sync.map_credential) == ("waiting", None)
+        assert s.get(Source, source_id).last_sync_report["map"] == report
 
 
 def test_a_project_with_no_model_ends_the_refresh_as_failed(session_factory):

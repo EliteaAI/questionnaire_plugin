@@ -35,7 +35,7 @@ from ..db.models import (
 from ..db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..pipeline.stages import RunPaused
 from ..platform.client import SearchHit
-from ..platform.errors import CredentialExpired, PlatformError
+from ..platform.errors import BudgetExceeded, CredentialExpired, PlatformError
 from ..runs.settings_store import effective_settings
 from .map_topics import (
     ExtractedTopic,
@@ -283,7 +283,7 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
     for item in pending:
         try:
             hits = item_chunks(platform, project_id, source, item, chunk_limit, config=config)
-        except CredentialExpired:
+        except (CredentialExpired, BudgetExceeded):
             raise
         except PlatformError as exc:
             if exc.kind == "requires_authorization":
@@ -296,7 +296,11 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
                   for text, facts in chunks if facts.chunk_id]
         extraction = None
         if usable:
-            extraction = extract_topics(llm, model, prompt, usable, max_topics, name=item.name)
+            try:
+                extraction = extract_topics(llm, model, prompt, usable, max_topics, name=item.name)
+            except BudgetExceeded:
+                tally.cost.add(TopicCost(model, 1))       # the refused call is still reported
+                raise
             tally.cost.add(extraction.cost)
         with session_factory() as session:
             renewed = _renew(session, claim)
@@ -367,8 +371,8 @@ def refresh_source_map(session_factory, claim: MapClaim, platform, llm) -> dict[
     """Bring the map of the claimed source up to date and write the report; ``None`` if the claim was taken over.
 
     Only items whose version or topic prompt differs from what the map was built from are read and sent to the
-    model. A sign-in that ends or a source that asks for its own sign-in leaves the refresh ``waiting``. A sync of
-    the source that is open when the items are read leaves it ``skipped``.
+    model. A sign-in that ends, a source that asks for its own sign-in or a used-up model budget leaves the refresh
+    ``waiting``. A sync of the source that is open when the items are read leaves it ``skipped``.
     """
     tally = _Tally()
     try:
@@ -377,6 +381,8 @@ def refresh_source_map(session_factory, claim: MapClaim, platform, llm) -> dict[
         return None
     except CredentialExpired:
         state, reason = MAP_WAITING, EXPIRED_SIGN_IN
+    except BudgetExceeded:
+        state, reason = MAP_WAITING, "the model budget is used up"
     except PlatformError as exc:
         if exc.kind == "requires_authorization":
             state, reason = MAP_WAITING, f"the source asks for its own sign-in: {SIGN_IN_HINT}"

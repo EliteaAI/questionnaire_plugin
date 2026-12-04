@@ -9,6 +9,7 @@ from plugins.questionnaire_plugin.core.defaults import (
     is_known_key,
 )
 from plugins.questionnaire_plugin.core.platform.errors import (
+    BudgetExceeded,
     CredentialExpired,
     PlatformUnavailable,
 )
@@ -90,9 +91,10 @@ def test_a_model_error_returns_a_failure_and_counts_the_call(response):
     assert out.error.startswith("the model call failed") and "secret body" not in out.error
 
 
-def test_an_expired_credential_is_raised():
-    llm = FakeLlmClient(["{}"], fail_with=CredentialExpired("401"), fail_times=1)
-    with pytest.raises(CredentialExpired):
+@pytest.mark.parametrize("error", [CredentialExpired("401"), BudgetExceeded("limit")])
+def test_an_error_that_no_later_call_can_pass_is_raised(error):
+    llm = FakeLlmClient(["{}"], fail_with=error, fail_times=1)
+    with pytest.raises(type(error)):
         extract_topics(llm, "m1", "p", CHUNKS, 8)
 
 

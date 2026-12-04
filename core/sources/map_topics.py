@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..platform.errors import CredentialExpired, PlatformError
+from ..platform.errors import BudgetExceeded, CredentialExpired, PlatformError
 
 MAX_TOPIC_LABEL = 512         # the width of topic.label
 MAX_TOPIC_SUMMARY = 2000
@@ -108,13 +108,13 @@ def extract_topics(llm, model: str, prompt: str, chunks: Sequence[MapChunk], max
     """One ``complete_json`` call over the chunks of one item.
 
     A topic that names no chunk of this item is dropped. A model error, or an answer with no usable topic, comes
-    back as ``error`` so that one bad item does not stop the others. An expired credential is raised: no later
-    call can succeed with it.
+    back as ``error`` so that one bad item does not stop the others. An expired credential and a used-up budget
+    are raised: no later call can succeed after either.
     """
     try:
         answer, result = llm.complete_json(_messages(prompt, name, chunks, max_topics), model=model,
                                            max_tokens=MAX_ANSWER_TOKENS)
-    except CredentialExpired:
+    except (CredentialExpired, BudgetExceeded):
         raise
     except PlatformError as exc:
         # The failed call has no token counts to add.
