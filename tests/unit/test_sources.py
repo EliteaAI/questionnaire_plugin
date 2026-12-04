@@ -608,6 +608,32 @@ def test_files_register_is_not_refused_by_an_expired_lock(app, session_factory):
     assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 200
 
 
+def test_deleting_a_source_drops_the_sealed_sessions_of_its_syncs(app, session_factory):
+    c = app.test_client()
+    sid, other = [c.post("/backend/sources", json={"name": name}, headers=hdr(EDITOR)).get_json()["id"]
+                  for name in ("Lib", "Other")]
+    now = dt.datetime.now(dt.UTC)
+    with session_factory() as s:
+        for source_id, status, state in ((sid, "running", None), (sid, "finished", "due"), (other, "running", None)):
+            s.add(SourceSync(project_id=P, source_id=source_id, trigger="manual", status=status, map_state=state,
+                             started_at=now, map_credential=SEALED))
+        src = s.get(Source, sid)
+        src.sync_state, src.sync_lock_until = "indexing", now + dt.timedelta(minutes=5)
+        s.commit()
+
+    def stored():
+        with session_factory() as s:
+            return [row.map_credential for row in s.query(SourceSync).order_by(SourceSync.id)]
+
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 409
+    assert stored() == [SEALED, SEALED, SEALED]
+    with session_factory() as s:
+        s.get(Source, sid).sync_lock_until = now - dt.timedelta(minutes=5)
+        s.commit()
+    assert c.delete(f"/backend/sources/{sid}", headers=hdr(ADMIN)).status_code == 200
+    assert stored() == [None, None, SEALED]
+
+
 def test_files_cannot_be_registered_on_a_toolkit_source(app):
     c = _sharepoint_client(app)
     sid = c.post("/backend/sources", json=SP_BODY, headers=hdr(EDITOR)).get_json()["id"]

@@ -285,7 +285,9 @@ def test_a_stopping_worker_or_one_without_services_claims_no_map(session_factory
 
 
 @pytest.mark.parametrize("cookie, key, sealed", [
-    ("p_auth_session=abc", KEY, True), (None, KEY, False), ("other=1", KEY, False), ("p_auth_session=abc", None, False)])
+    ("p_auth_session=abc", KEY, True), (None, KEY, False), ("other=1", KEY, False), ("p_auth_session=abc", None, False),
+    ("p_auth_session=abc", "", False), ("p_auth_session=abc", "not-a-fernet-key", False),
+    ("p_auth_session=abc", "ключ", False)])
 def test_sync_now_stores_the_sealed_session_when_it_can_and_answers_the_same_without(
         session_factory, sqlite_url, cookie, key, sealed):
     settings = Settings(database_url=sqlite_url, ui_host_shared_secret=SECRET, platform_api_url="http://platform",

@@ -274,7 +274,7 @@ def _refresh(session_factory, claim: MapClaim, platform, llm, tally: _Tally) -> 
     model = str(settings.get("model.topics") or "").strip() or platform.default_llm_model(project_id)
     if not model:
         return MAP_FAILED, NO_MODEL
-    # The settings store keeps both numbers whole; only a value below one needs a floor.
+    # The settings store accepts any number here; int() cuts a fraction and max() sets the floor.
     max_topics, chunk_limit = (max(1, int(settings[key])) for key in ("map.topics_per_item", "map.chunks_per_item"))
     config = toolkit_config_for(source, platform.get_toolkit(project_id, source.toolkit_id))
     by_key = {item.item_key: item.id for item in items}
