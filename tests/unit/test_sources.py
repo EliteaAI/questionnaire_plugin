@@ -1032,7 +1032,7 @@ def test_uploaded_entries_drop_unnamed_files_and_keep_non_ascii_names():
 SEALED = b"sealed-session"
 
 
-def _mapped(**fields):
+def map_report(**fields):
     """The map report that a refresh leaves on a source."""
     return {"state": "done", "items": 2, "relations": 1, "topics": 3, "items_refreshed": 2, "items_failed": 0,
             "prompt_version": prompt_version(default_for("prompt.topics")),
@@ -1081,16 +1081,16 @@ def test_a_first_sync_marks_the_map_refresh_as_due_and_keeps_the_sealed_credenti
 def test_a_sync_with_no_change_marks_nothing_and_reports_the_carried_counts(session_factory, state):
     fake, service, sid = _synced_uploads(session_factory)
     fake.calls.clear()
-    sync, source = _resync(session_factory, service, sid, _mapped(state=state))
+    sync, source = _resync(session_factory, service, sid, map_report(state=state))
     assert (sync.map_state, sync.map_credential) == (None, None)
-    expected = _mapped(state="unchanged", items_refreshed=0,
+    expected = map_report(state="unchanged", items_refreshed=0,
                        topic_cost={"model": None, "model_calls": 0, "tokens_in": 0, "tokens_out": 0})
     assert sync.report["map"] == expected and source.last_sync_report["map"] == expected
     assert not {"search_index", "default_llm_model"} & {name for name, _ in fake.calls}
 
 
 @pytest.mark.parametrize("mapped", [
-    None, _mapped(state="waiting"), _mapped(state="failed"), _mapped(items_failed=1), _mapped(prompt_version=1),
+    None, map_report(state="waiting"), map_report(state="failed"), map_report(items_failed=1), map_report(prompt_version=1),
 ], ids=["no-map", "waiting", "failed", "items-failed", "other-prompt"])
 def test_a_sync_with_no_change_marks_the_map_again_when_the_last_refresh_did_not_settle(session_factory, mapped):
     _, service, sid = _synced_uploads(session_factory)
@@ -1100,7 +1100,7 @@ def test_a_sync_with_no_change_marks_the_map_again_when_the_last_refresh_did_not
 
 
 @pytest.mark.parametrize("written, marked", [
-    (_mapped(topics=9), None), (_mapped(state="failed", topics=9), "due"),
+    (map_report(topics=9), None), (map_report(state="failed", topics=9), "due"),
 ], ids=["done", "failed"])
 def test_a_map_report_written_while_a_sync_runs_is_the_one_it_decides_on(session_factory, monkeypatch, written, marked):
     _, service, sid = _synced_uploads(session_factory)
@@ -1114,7 +1114,7 @@ def test_a_map_report_written_while_a_sync_runs_is_the_one_it_decides_on(session
         return list_files(project_id, source)
 
     monkeypatch.setattr(service, "list_files", a_refresh_ends_during_the_listing)
-    sync, source = _resync(session_factory, service, sid, _mapped())
+    sync, source = _resync(session_factory, service, sid, map_report())
     assert sync.map_state == marked
     assert (source.last_sync_report["map"]["state"], source.last_sync_report["map"]["topics"]) == (
         "failed" if marked else "unchanged", 9)
@@ -1131,7 +1131,7 @@ def test_a_sync_with_no_change_marks_the_map_after_a_sync_that_failed(session_fa
         assert service.refresh_sync(s, P, s.get(Source, sid)).status == "failed"
         s.commit()
     fake.index_states[1] = completed
-    sync, _ = _resync(session_factory, service, sid, _mapped())
+    sync, _ = _resync(session_factory, service, sid, map_report())
     assert (sync.added, sync.changed, sync.removed) == (0, 0, 0)    # the failed sync had written the new version
     assert (sync.map_state, sync.map_credential) == ("due", SEALED)
     other = _source(session_factory, name="Other")
@@ -1140,7 +1140,7 @@ def test_a_sync_with_no_change_marks_the_map_after_a_sync_that_failed(session_fa
                          started_at=dt.datetime.now(dt.UTC)))
         s.commit()
     # Only the sync of this source right before counts: that one finished.
-    settled, _ = _resync(session_factory, service, sid, _mapped())
+    settled, _ = _resync(session_factory, service, sid, map_report())
     assert settled.map_state is None
 
 
@@ -1167,7 +1167,7 @@ def test_map_data_of_a_removed_item_marks_the_map_as_due(session_factory, left, 
         elif left == "link to it":
             s.add(CatalogRelation(project_id=P, from_item_id=first.id, to_item_id=gone.id, kind="issue_link"))
         s.commit()
-    sync, _ = _resync(session_factory, service, sid, _mapped())
+    sync, _ = _resync(session_factory, service, sid, map_report())
     assert (sync.added, sync.changed, sync.removed) == (0, 0, 0)
     assert (sync.map_state, sync.map_credential) == (marked, SEALED if marked else None)
 
@@ -1177,7 +1177,7 @@ def test_a_new_topic_prompt_of_the_project_marks_the_map_as_due(session_factory)
     with session_factory() as s:
         set_setting(s, P, "prompt.topics", "Name the subjects as JSON.", 1)
         s.commit()
-    sync, _ = _resync(session_factory, service, sid, _mapped())
+    sync, _ = _resync(session_factory, service, sid, map_report())
     assert sync.map_state == "due"
 
 
@@ -1187,9 +1187,9 @@ def test_a_sync_that_changes_items_marks_the_map_as_due(session_factory, change)
     if change == "deleted":
         fake.delete_artifact(P, f"questionnaire-1-src-{sid}", "a.pdf")
     files = {"added": [("c.pdf", b"c")], "edited": [("a.pdf", b"aaaaaaaa")], "deleted": None}[change]
-    sync, source = _resync(session_factory, service, sid, _mapped(), files)
+    sync, source = _resync(session_factory, service, sid, map_report(), files)
     assert (sync.map_state, sync.map_credential) == ("due", SEALED)
-    assert source.last_sync_report["map"] == _mapped()      # the old counts show until the worker is done
+    assert source.last_sync_report["map"] == map_report()      # the old counts show until the worker is done
 
 
 def test_a_catalog_rewrite_keeps_the_map_key_of_an_item(session_factory):
@@ -1198,7 +1198,7 @@ def test_a_catalog_rewrite_keeps_the_map_key_of_an_item(session_factory):
         item = s.query(CatalogItem).filter_by(item_key="a.pdf").one()
         item.metadata_ = {**item.metadata_, "map": {"version": "4"}}
         s.commit()
-    _resync(session_factory, service, sid, _mapped(), [("a.pdf", b"aaaaaaaa")])
+    _resync(session_factory, service, sid, map_report(), [("a.pdf", b"aaaaaaaa")])
     with session_factory() as s:
         metadata = s.query(CatalogItem).filter_by(item_key="a.pdf").one().metadata_
         assert metadata == {"size": 8, "map": {"version": "4"}}

@@ -45,7 +45,7 @@ from plugins.questionnaire_plugin.core.sources.service import (
     validate_new_source,
     validate_source_patch,
 )
-from plugins.questionnaire_plugin.tests.unit.test_sources import _mapped
+from plugins.questionnaire_plugin.tests.unit.test_sources import map_report
 
 P = 1
 SITE = "https://example.sharepoint.com/sites/team"
@@ -1608,7 +1608,7 @@ def test_a_removal_committed_before_a_refused_index_start_marks_the_map_at_the_n
     poll()
     with session_factory() as s:
         source = s.get(Source, sid)
-        source.last_sync_report = {**source.last_sync_report, "map": _mapped()}
+        source.last_sync_report = {**source.last_sync_report, "map": map_report()}
         s.query(SourceSync).update({"map_state": None})
         gone = s.query(CatalogItem).filter_by(item_key="OPS-2").one()
         s.add(Topic(project_id=P, item_id=gone.id, label="old"))
