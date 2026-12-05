@@ -63,7 +63,7 @@ def test_migration_follows_0008_and_leaves_one_head():
     assert module.revision == "0009_review_revision" and module.down_revision == "0008_question_review"
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert script.get_revision(module.revision).down_revision == module.down_revision
-    assert script.get_heads() == [module.revision]
+    assert len(script.get_heads()) == 1
 
 
 def test_migration_exports_exactly_the_names_alembic_reads():

@@ -11,6 +11,7 @@ from plugins.questionnaire_plugin.core.db.models import (
     Source,
     SourceSync,
     SourceSyncItem,
+    Topic,
 )
 from plugins.questionnaire_plugin.core.pipeline.runtime import FakeRunServices
 from plugins.questionnaire_plugin.core.pipeline.stages import (
@@ -44,6 +45,7 @@ from plugins.questionnaire_plugin.core.sources.service import (
     validate_new_source,
     validate_source_patch,
 )
+from plugins.questionnaire_plugin.tests.unit.test_sources import map_report
 
 P = 1
 SITE = "https://example.sharepoint.com/sites/team"
@@ -586,6 +588,17 @@ def test_run_sync_stage_sends_the_stored_credential_reference_for_the_run_user(s
     assert stored == "sp-cred"
     with session_factory() as s:
         assert s.get(Run, run_id).started_by == 77 and s.get(Run, run_id).sources_snapshot[str(sid)]["item_count"] == 2
+
+
+def test_the_sync_of_a_run_hands_the_sealed_run_session_to_the_map_refresh(session_factory):
+    fake = _fake(tool_results={"get_files_list": FILES})
+    sid = _sharepoint(session_factory, fake)
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2, index_name=f"qsrc{sid}")]
+    _, execute = _sync_stage_for(session_factory, fake, sid)
+    execute()
+    with session_factory() as s:
+        sync = s.query(SourceSync).one()
+        assert (sync.trigger, sync.map_state, sync.map_credential) == ("run", "due", b"fake")
 
 
 @pytest.mark.parametrize("status, has_index", [("ok", True), ("new", False)], ids=["with-index", "without-index"])
@@ -1326,14 +1339,15 @@ def test_confluence_and_jira_toolkits_get_a_credential_reference_and_no_url(sess
     toolkit = fake.toolkits[1]
     key, reference = f"{source_type}_configuration", {"elitea_title": f"{SCOPES[source_type]['credential']}", "private": False}
     assert toolkit["type"] == source_type and toolkit["name"] == f"questionnaire-src-{sid}"
-    assert set(toolkit["settings"]) == {"pgvector_configuration", "embedding_model", "selected_tools", key}
+    extra = {"additional_fields": "parent,components"} if source_type == "jira" else {}
+    assert set(toolkit["settings"]) == {"pgvector_configuration", "embedding_model", "selected_tools", key, *extra}
     assert toolkit["settings"][key] == reference and toolkit["settings"]["selected_tools"] == []
     assert not [c for c in fake.calls if c[0] == "ensure_bucket"]
     with session_factory() as s:
         source = s.get(Source, sid)
         assert source.index_name == f"qsrc{sid}"
         sent = toolkit_config_for(source, {"name": "t", "settings": {key: {"elitea_title": "old", "private": False}}})
-        assert sent["type"] == source_type and sent["settings"] == {key: reference}
+        assert sent["type"] == source_type and sent["settings"] == {key: reference, **extra}
 
 
 @pytest.mark.parametrize("source_type", ["confluence", "jira"])
@@ -1577,6 +1591,41 @@ def test_a_newly_restricted_confluence_page_leaves_the_items_whatever_happens_ne
             assert source.status not in INDEX_OK_STATUSES and source.sync_lock_until is None
         else:
             assert s.query(SourceSync).order_by(SourceSync.id.desc()).first().removed == 2
+
+
+def test_a_removal_committed_before_a_refused_index_start_marks_the_map_at_the_next_sync(session_factory):
+    fake = _atlassian_fake(tool_results={"search_using_jql": [_issue(1), _issue(2)]})
+    fake.index_states[1] = [IndexMeta(state="completed", indexed=2, total=2, indexed_chunks=2)]
+    sid = _add(session_factory, fake, "jira")
+    service = SourceService(fake)
+
+    def poll():
+        with session_factory() as s:
+            assert service.refresh_sync(s, P, s.get(Source, sid)).status == "finished"
+            s.commit()
+
+    _sync(session_factory, fake, sid)
+    poll()
+    with session_factory() as s:
+        source = s.get(Source, sid)
+        source.last_sync_report = {**source.last_sync_report, "map": map_report()}
+        s.query(SourceSync).update({"map_state": None})
+        gone = s.query(CatalogItem).filter_by(item_key="OPS-2").one()
+        s.add(Topic(project_id=P, item_id=gone.id, label="old"))
+        s.commit()
+    fake.tool_results["search_using_jql"] = [_issue(1)]
+    run_tool = fake.test_toolkit_tool
+    _refuse_index_start(fake)
+    with pytest.raises(PlatformError):
+        _sync(session_factory, fake, sid)
+    fake.test_toolkit_tool = run_tool
+    third = _sync(session_factory, fake, sid)
+    poll()
+    with session_factory() as s:
+        sync = s.get(SourceSync, third.sync_id)
+        # The refused start left no sync row, so neither the counts nor an earlier status show the removal.
+        assert [row.status for row in s.query(SourceSync).order_by(SourceSync.id)] == ["finished", "finished"]
+        assert (sync.added, sync.changed, sync.removed, sync.map_state) == (0, 0, 0, "due")
 
 
 def test_confluence_page_restricted_after_a_sync_leaves_the_items(session_factory):
