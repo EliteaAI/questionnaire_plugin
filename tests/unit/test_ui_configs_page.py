@@ -98,6 +98,59 @@ def test_the_answers_hold_one_entry_per_open_line_with_a_choice_and_the_match_id
     assert check["order"] == [2, 3, 5]
 
 
+@pytest.fixture(scope="module")
+def conflicts(configs):
+    assert "error" not in configs["conflicts"], configs["conflicts"]
+    return configs["conflicts"]
+
+
+def test_a_conflict_names_both_sides_and_offers_four_choices(conflicts):
+    assert conflicts["label"] == 'Guidance: "Use the SoA." names SoA 2024.pdf, which the exclusion "SoA" leaves out.'
+    assert conflicts["values"] == ["exclusion", "guidance", "limit_exclusion", "limit_guidance"]
+    assert len(set(conflicts["labels"])) == 4
+
+
+def test_a_sheet_limit_asks_about_its_name_and_the_summary_counts_each_kind(conflicts):
+    assert conflicts["questions"] == [
+        'No sheet of this questionnaire is named "Legacy".', 'No sheet of this questionnaire is named "Régi 日本".']
+    assert conflicts["summaries"] == [
+        "Every line matches a document or a category.",
+        "1 line needs an answer. 1 conflict needs a choice. 1 sheet limit names no sheet.",
+        "2 lines need an answer. 2 conflicts need a choice. 2 sheet limits name no sheet.",
+        "Every line matches a document or a category.",
+    ]
+
+
+def test_a_pick_with_a_sheet_is_labelled_kept_apart_and_saved_with_its_sheet(conflicts):
+    assert conflicts["pickLabels"] == ["Doc 1 (sheet: Legacy)", "Category: Légal (sheet: Page 1)", "Doc 1"]
+    assert (conflicts["twoSheets"], conflicts["sameSheet"]) == (2, 1)
+    assert conflicts["saved"] == [
+        {"kind": "document", "source_id": 1, "key": "k1", "sheet": "Legacy"},
+        {"kind": "document", "source_id": 1, "key": "k1"},
+        {"kind": "category", "source_id": 3, "category": "Légal", "sheet": "Page 1"},
+        {"kind": "category", "source_id": 3, "category": "x"},
+    ]
+
+
+def test_the_answer_body_holds_the_conflict_choices_and_asks_for_a_sheet_on_a_limit(conflicts):
+    pair = {"guidance_line": 1, "position": 0, "text": "Use the SoA."}
+    empty = {"base_version": 4, "answers": []}
+    assert conflicts["none"] == conflicts["noSheet"] == conflicts["limitUnset"] == conflicts["stale"] == empty
+    assert conflicts["lostLift"] == empty
+    assert conflicts["keep"] == {**empty, "conflicts": [{**pair, "keep": "exclusion"}]}
+    assert conflicts["typed"]["conflicts"] == [{**pair, "keep": "limit_exclusion", "sheet": "Legacy"}]
+    assert conflicts["picked"]["conflicts"] == [{**pair, "position": 2, "keep": "limit_guidance", "sheet": "Page 1"}]
+    assert conflicts["missing"] == [False, False, True, False]
+    assert conflicts["counts"] == [0, 2]
+
+
+def test_the_answer_body_moves_or_removes_a_written_sheet_limit(conflicts):
+    assert conflicts["limits"] == {"base_version": 4, "answers": [], "limits": [
+        {"target": "guidance", "guidance_line": 0, "sheet": "Legacy", "to": "Page 250"},
+        {"target": "exclusion", "position": 3, "sheet": "Régi 日本", "to": None},
+    ]}
+
+
 def test_exclusions_become_one_text_entry_per_line_and_back(configs):
     exclusions = configs["exclusions"]
     assert exclusions["split"] == [{"kind": "text", "text": text} for text in ("a", "b", "Ünï — 日本語")]

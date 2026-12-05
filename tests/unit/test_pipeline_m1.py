@@ -1,17 +1,20 @@
 """The M1 stage set end to end on SQLite over the fake platform and the scripted model:
 sync → extract → answer (R0) → export, plus pause and resume behaviour."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
 
+from plugins.questionnaire_plugin.core.configs.service import answer_exclusions, validate_answers
 from plugins.questionnaire_plugin.core.crypto import CredentialBox
 from plugins.questionnaire_plugin.core.db.base import utcnow
 from plugins.questionnaire_plugin.core.db.models import (
     CatalogItem, Config, ConfigVersion, Run, RunAnswer, RunEvent, RunExport, RunQuestion, Source, SourceSync,
 )
-from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage
+from plugins.questionnaire_plugin.core.pipeline.answering import AnsweringStage, Excluded
 from plugins.questionnaire_plugin.core.pipeline.config_check import ConfigCheckStage, RunWaitsForClarification
 from plugins.questionnaire_plugin.core.pipeline.stages import (
     LeaseHandle, NoopStage, RunContext, StageRunner, stage_set_by_name,
@@ -490,14 +493,15 @@ def test_a_cancel_asked_during_extraction_wins_over_the_hold(session_factory):
 SOA = "Statement of Applicability"
 
 
-def _with_version(session_factory, run_id, src_id, exclusions, catalog=()):
-    """Pin a config version with ``exclusions`` to the run; ``catalog`` is a list of (key, name) rows of the source."""
+def _with_version(session_factory, run_id, src_id, exclusions, catalog=(), guidance=None):
+    """Pin a config version with ``exclusions`` and ``guidance`` to the run; ``catalog`` is a list of (key, name) rows
+    of the source."""
     with session_factory() as s:
-        config = Config(project_id=P, name="Standard", current_version=1)
+        config = Config(project_id=P, name=f"Standard {run_id} {s.query(Config).count()}", current_version=1)
         s.add(config)
         s.flush()
         version = ConfigVersion(project_id=P, config_id=config.id, version=1, sources=[src_id], created_at=utcnow(),
-                                exclusions=exclusions)
+                                exclusions=exclusions, guidance=guidance)
         s.add(version)
         s.add_all(CatalogItem(project_id=P, source_id=src_id, item_key=key, kind="file", name=name)
                   for key, name in catalog)
@@ -1496,3 +1500,366 @@ def test_the_catalog_is_read_the_same_number_of_times_for_one_question_and_for_m
     assert one_reads >= 1
     assert many_searches > one_searches      # the per-question search ran more often, so a read inside it would show
     assert many_reads == one_reads
+
+
+# ------------------------------------------------------------ guidance conflicts and sheet limits
+
+CITE = "Use the Statement of Applicability."
+
+
+def _pick(src_id, name, key=None, **extra):
+    return {"kind": "document", "source_id": src_id, "key": key or name, "name": name, **extra}
+
+
+def _answer_and_continue(session_factory, run_id, **lists):
+    """What the answer route and then Continue write."""
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        config = s.get(Config, run.config_id)
+        version = answer_exclusions(s, P, None, config, validate_answers({"base_version": config.current_version, **lists}))
+        run.config_version_id = version.id
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        s.commit()
+
+
+def _checked_run(session_factory, run_id):
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        return run.progress.get("sheet_check"), (run.settings_snapshot or {}).get("exclusions.applied")
+
+
+def _sheet_run(session_factory, sheets=("Access Control", "Policies")):
+    xlsx = sample_questionnaire_workbook(rows_per_sheet=2, sheets=sheets)
+    srv = services(xlsx=xlsx)
+    return (*_run(session_factory, srv, xlsx), srv)
+
+
+def test_a_run_with_a_conflict_waits_and_finishes_after_the_exclusion_is_kept(session_factory):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, f"{SOA}.pdf")], guidance=CITE)
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    with session_factory() as s:
+        assert s.get(Run, run_id).error == "1 exclusions of the config need an answer."
+        assert s.query(RunAnswer).filter_by(run_id=run_id).count() == 0
+    assert _answer_calls(srv) == [] and _checked_run(session_factory, run_id)[1] is None
+    _answer_and_continue(session_factory, run_id,
+                         conflicts=[{"guidance_line": 0, "position": 0, "text": CITE, "keep": "exclusion"}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+
+
+def test_a_limit_that_names_no_sheet_makes_the_run_ask_and_the_answer_lets_it_go_on(session_factory):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf", sheet="Legacy")])
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    assert _checked_run(session_factory, run_id) == (
+        {"version": 1, "sheets": ["Access Control", "Policies"],
+         "limits": [{"target": "exclusion", "position": 0, "sheet": "Legacy"}]}, None)
+    _answer_and_continue(session_factory, run_id,
+                         limits=[{"target": "exclusion", "position": 0, "sheet": "Legacy", "to": "Access Control"}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    sheet_check, applied = _checked_run(session_factory, run_id)
+    assert sheet_check["limits"] == [] and sheet_check["version"] == 2
+    assert applied == [{"kind": "document", "source_id": src_id, "key": "Zeta.pdf", "name": "Zeta.pdf",
+                        "only": "Access Control", "except": []}]
+
+
+def test_a_pdf_questionnaire_offers_its_pages_as_sheets(session_factory):
+    data = pdf_bytes([{"lines": ["1. Is there a policy for access to the data centre?"]},
+                      {"lines": ["2. Who approves access rights to the data centre?"]}])
+    srv = services(files={"scan.pdf": data})
+    srv.overrides.update({"run.retries": 0})
+    run_id, src_id = _run(session_factory, srv, data, name="scan.pdf")
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf", sheet="Access Control")])
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    assert _checked_run(session_factory, run_id)[0]["sheets"] == ["Page 1", "Page 2"]
+    _answer_and_continue(session_factory, run_id,
+                         limits=[{"target": "exclusion", "position": 0, "sheet": "Access Control", "to": None}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+
+
+def test_a_review_run_asks_for_the_sheet_before_the_hold_and_never_after_confirm(session_factory):
+    run_id, srv = _review_run(session_factory)
+    with session_factory() as s:
+        src_id = s.get(Run, run_id).source_ids[0]
+    limited = [_pick(src_id, "Zeta.pdf", sheet="Legacy")]
+    _with_version(session_factory, run_id, src_id, limited)
+    assert _drive(session_factory, run_id, srv) == lifecycle.WAITING_CLARIFICATION
+    _answer_and_continue(session_factory, run_id,
+                         limits=[{"target": "exclusion", "position": 0, "sheet": "Legacy", "to": None}])
+    assert _drive(session_factory, run_id, srv) == lifecycle.REVIEW_PENDING
+    held = _checked_run(session_factory, run_id)
+    _with_version(session_factory, run_id, src_id, limited)
+    with session_factory() as s:
+        _confirm(s)
+        run = s.query(Run).one()
+        run.progress = {**run.progress, "review_held": True}
+        s.commit()
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    assert _checked_run(session_factory, run_id) == held and held[1][0]["name"] == "Zeta.pdf"
+
+
+def _check_only(session_factory, sheets, exclusions, **version):
+    """A queued run with one stored question per entry of ``sheets``, ``(file, sheet)``, driven through the check."""
+    srv = services()
+    run_id, src_id = _run(session_factory, srv, None, files={"a.pdf": b"%PDF"})
+    with session_factory() as s:
+        s.add_all(RunQuestion(project_id=P, run_id=run_id, ordinal=n, client_number=str(n), text_original="Why?",
+                              location={"file": file, "sheet": sheet, "row": 1}) for n, (file, sheet) in enumerate(sheets, 1))
+        s.commit()
+    _with_version(session_factory, run_id, src_id, exclusions(src_id), **version)
+    return run_id, _drive(session_factory, run_id, srv, [ConfigCheckStage()]), srv
+
+
+def test_the_check_freezes_the_picks_and_the_clear_lines_with_their_sheets(session_factory):
+    def entries(src_id):
+        return [_pick(src_id, "Zeta Handbook.pdf", "zeta"), _text(f"[Sheet: policies] {SOA}"),
+                {"kind": "category", "source_id": src_id, "category": "Templates"}]
+
+    run_id, status, _ = _check_only(session_factory, [("a.xlsx", "Access Control"), ("a.xlsx", "Policies")], entries,
+                                    catalog=[("soa", f"{SOA}.pdf")],
+                                    guidance="[Sheet: Access Control] Use the Zeta Handbook.")
+    assert status == lifecycle.FINISHED
+    applied = _checked_run(session_factory, run_id)[1]
+    src_id = applied[0]["source_id"]
+    assert applied == [
+        {"kind": "document", "source_id": src_id, "key": "zeta", "name": "Zeta Handbook.pdf", "only": None,
+         "except": ["Access Control"]},
+        {"kind": "document", "source_id": src_id, "key": "soa", "name": f"{SOA}.pdf", "only": "policies", "except": []},
+        {"kind": "category", "source_id": src_id, "category": "Templates", "only": None, "except": []}]
+
+
+def test_a_limit_past_the_stored_sheet_names_is_still_a_sheet(session_factory):
+    run_id, status, _ = _check_only(session_factory, [("long.pdf", f"Page {n}") for n in range(1, 301)],
+                                    lambda src: [_pick(src, "Zeta.pdf", sheet="page 250")])
+    sheet_check, applied = _checked_run(session_factory, run_id)
+    assert status == lifecycle.FINISHED and sheet_check["limits"] == [] and applied[0]["only"] == "page 250"
+    assert sheet_check["sheets"] == [f"Page {n}" for n in range(1, 201)]
+
+
+def test_one_limit_matches_two_files_and_a_resumed_check_writes_the_sheets_again(session_factory):
+    run_id, status, srv = _check_only(session_factory, [("a.pdf", "Page 1"), ("b.pdf", "Page 1")],
+                                      lambda src: [_pick(src, "Zeta.pdf", sheet="Page 1")])
+    written = {"version": 1, "sheets": ["Page 1"], "limits": []}
+    assert status == lifecycle.FINISHED and _checked_run(session_factory, run_id)[0] == written
+    with session_factory() as s:
+        run = s.get(Run, run_id)
+        run.progress = {**run.progress, "sheet_check": {"version": 0, "sheets": [], "limits": []}}
+        run.status, run.stage, run.worker_credential = lifecycle.CHECKING_CONFIG, lifecycle.CHECKING_CONFIG, b"fake"
+        run.finished_at = None
+        s.commit()
+    assert _drive(session_factory, run_id, srv, [ConfigCheckStage()]) == lifecycle.FINISHED
+    assert _checked_run(session_factory, run_id)[0] == written
+
+
+# ------------------------------------------------------------ excluded documents in the search
+
+
+class _Paged(_Index):
+    """An index that honours the page size and records each one asked."""
+
+    def __init__(self, hits):
+        super().__init__(hits)
+        self.sizes = []
+
+    def search_index(self, project_id, **kwargs):
+        self.sizes.append(kwargs["search_top"])
+        return list(self.hits[:kwargs["search_top"]])
+
+
+def _held(*values, only=None, lifted=()):
+    return Excluded(frozenset(values), only, tuple(lifted))
+
+
+def _names(hits):
+    return [hit.metadata["name"] for hit, _, _ in hits]
+
+
+def _filtered(platform, excluded, source_ids=("1",), **kwargs):
+    toolkits = [(f"S{source_id}", {}, "idx", source_id) for source_id in source_ids]
+    return AnsweringStage._searcher(platform, P, toolkits, {}, excluded=excluded, **kwargs)
+
+
+def test_an_excluded_top_hit_is_dropped_and_the_query_still_gets_a_full_page():
+    index = _Paged([_hit(name=name) for name in ("Zeta.pdf", "a.pdf", "b.pdf", "c.pdf", "d.pdf")])
+    dropped = Counter()
+    search = _filtered(index, {"1": [_held("Zeta.pdf")]}, dropped=dropped)
+    assert _names(search("q")) == ["a.pdf", "b.pdf", "c.pdf"] and _names(search("again")) == ["a.pdf", "b.pdf", "c.pdf"]
+    assert index.sizes == [12, 12] and dropped["hits"] == 2
+
+
+def test_a_source_with_nothing_excluded_asks_for_the_usual_page():
+    index = _Paged([_hit(name="a.pdf")])
+    assert _names(_filtered(index, {"2": [_held("a.pdf")]})("q")) == ["a.pdf"] and index.sizes == [3]
+
+
+@pytest.mark.parametrize("meta", [
+    {"source": "Zeta.pdf"}, {"source": "https://files.example.com/lib/Zeta.pdf"}, {"file_name": "Zeta.pdf"},
+    {"title": "Zeta.pdf"}, {"issue_key": "ZT-1"}, {"id": 11}, {"name": "Zeta.pdf"}, {"issue_key": "OPS-9"},
+], ids=["source", "source-path", "file_name", "title", "issue_key", "numeric-id", "name", "listed-issue-name"])
+def test_an_excluded_hit_is_known_by_any_of_its_names_and_only_in_its_own_source(meta):
+    search = _filtered(_Index([SearchHit(page_content="text", metadata=meta, score=0.9)]),
+                       {"1": [_held("Zeta.pdf", "ZT-1", "11", "OPS-9: Plan")]}, ("1", "2"),
+                       issue_names={"1": {"OPS-9": "OPS-9: Plan"}})
+    assert [source_id for _, _, source_id in search("q")] == ["2"]
+
+
+def test_a_limited_exclusion_drops_a_hit_only_on_its_sheet():
+    hits = [_hit(name="Zeta.pdf")]
+    only = _filtered(_Index(hits), {"1": [_held("Zeta.pdf", only="Access Control")]})
+    assert only("q", sheet="access control") == [] and len(only("q", sheet="Policies")) == 1 and only("q") == []
+    lifted = _filtered(_Index(hits), {"1": [_held("Zeta.pdf", lifted=["Policies"])]})
+    assert len(lifted("q", sheet="policies")) == 1 and lifted("q", sheet="Access Control") == [] and lifted("q") == []
+
+
+def test_a_second_limited_exclusion_still_drops_what_the_first_lets_through():
+    search = _filtered(_Index([_hit(name="Zeta.pdf")]),
+                       {"1": [_held("Zeta.pdf", lifted=["Policies"]), _held("Zeta.pdf", only="Policies")]})
+    assert search("q", sheet="Policies") == []
+
+
+@pytest.mark.parametrize("excluded_count, sizes, kept", [(12, [12, 50], 3), (2, [12], 1)],
+                         ids=["full-page", "short-page"])
+def test_the_search_asks_once_more_only_when_a_full_page_leaves_too_few(excluded_count, sizes, kept):
+    good = 3 if excluded_count == 12 else 1
+    index = _Paged([_hit(name="Zeta.pdf")] * excluded_count + [_hit(name=f"{n}.pdf") for n in range(good)])
+    dropped = Counter()
+    hits = _filtered(index, {"1": [_held("Zeta.pdf")]}, dropped=dropped)("q")
+    assert index.sizes == sizes and len(hits) == kept and dropped["hits"] == excluded_count
+
+
+def test_a_page_size_above_the_cap_is_asked_once():
+    index = _Paged([_hit(name="Zeta.pdf")] * 80)
+    toolkits = [("S1", {}, "idx", "1")]
+    search = AnsweringStage._searcher(index, P, toolkits, {"search.results_per_query": 60},
+                                      excluded={"1": [_held("Zeta.pdf")]})
+    assert search("q") == [] and index.sizes == [60]
+
+
+def _excluded_of(session_factory, exclusions, items, *, snapshot=None, guidance=None, sheets=("Access Control",)):
+    """What the answering stage holds back for a run of source 1 with a question on each sheet."""
+    with session_factory() as s:
+        s.add(Source(id=1, project_id=P, name="Docs", type="uploaded_files", scope={}))
+        s.flush()
+        s.add_all(items)
+        run = Run(project_id=P, name="r", status=lifecycle.ANSWERING, source_ids=[1], settings_snapshot=snapshot or {})
+        s.add(run)
+        s.flush()
+        s.add_all([RunQuestion(project_id=P, run_id=run.id, ordinal=n, client_number=str(n), text_original="Why?",
+                               location={"sheet": sheet}) for n, sheet in enumerate(sheets, 1)])
+        s.commit()
+        version = ConfigVersion(project_id=P, config_id=1, version=1, sources=[1], exclusions=exclusions,
+                                guidance=guidance)
+        return AnsweringStage._excluded_values(s, P, run, version)
+
+
+def _filed(key, name, category, removed=False):
+    item = _item(1, key, name, removed)
+    item.metadata_ = {"category": category}
+    return item
+
+
+def test_an_excluded_category_covers_its_live_and_removed_rows(session_factory):
+    items = [_filed("k1", "Live.pdf", "Templates"), _filed("k2", "Gone.pdf", "Templates", removed=True),
+             _filed("k3", "Other.pdf", "Policies")]
+    held, count = _excluded_of(session_factory, [{"kind": "category", "source_id": 1, "category": "Templates"}], items)
+    assert count == 1 and held == {"1": [_held("k1", "Live.pdf", "k2", "Gone.pdf")]}
+
+
+def test_a_frozen_list_stays_and_a_newer_document_of_a_clear_line_is_added(session_factory):
+    frozen = [{"kind": "document", "source_id": 1, "key": "soa", "name": f"{SOA}.pdf", "only": None, "except": []},
+              {"kind": "document", "source_id": 1, "key": "old", "name": "Dropped.pdf", "only": None, "except": []}]
+    items = [_item(1, "soa", f"{SOA}.pdf"), _item(1, "soa2", f"{SOA} 2026.pdf")]
+    held, _ = _excluded_of(session_factory, [_text(), _text("Zebra crossing rules")], items,
+                           snapshot={"exclusions.applied": frozen})
+    values = frozenset().union(*(entry.values for entry in held["1"]))
+    assert values == {"soa", f"{SOA}.pdf", "old", "Dropped.pdf", "soa2", f"{SOA} 2026.pdf"}
+
+
+def test_a_run_with_no_frozen_list_resolves_the_picks_and_widens_a_limit_with_no_sheet(session_factory):
+    entries = [{"kind": "document", "source_id": 1, "key": "z", "name": "Zeta.pdf", "sheet": "Legacy"},
+               {"kind": "document", "source_id": 1, "key": "y", "name": "Yard.pdf", "sheet": "access control"}]
+    held, count = _excluded_of(session_factory, entries, [])
+    assert count == 2 and held == {"1": [_held("z", "Zeta.pdf"), _held("y", "Yard.pdf", only="access control")]}
+
+
+def test_a_frozen_limit_stays_limited(session_factory):
+    frozen = [{"kind": "document", "source_id": 1, "key": "z", "name": "Zeta.pdf", "only": "Legacy",
+               "except": ["Policies"]}]
+    held, count = _excluded_of(session_factory, [], [], snapshot={"exclusions.applied": frozen})
+    assert count == 1 and held == {"1": [_held("z", "Zeta.pdf", only="Legacy", lifted=["Policies"])]}
+
+
+COMPOSED, DECOMPOSED = "Résumé.pdf", "Résumé.pdf"
+
+
+@pytest.mark.parametrize("listed, found", [(DECOMPOSED, COMPOSED), (COMPOSED, DECOMPOSED)],
+                         ids=["listed-decomposed", "listed-composed"])
+def test_an_excluded_document_is_matched_in_either_unicode_form(session_factory, listed, found):
+    held, _ = _excluded_of(session_factory, [{"kind": "document", "source_id": 1, "key": "r", "name": listed}], [])
+    assert _filtered(_Index([_hit(name=found)]), held)("q") == []
+
+
+@pytest.mark.parametrize("meta", [{"name": DECOMPOSED}, {"source": f"https://files.example.com/{DECOMPOSED}"}],
+                         ids=["name", "source-path"])
+def test_a_removed_item_is_matched_in_either_unicode_form(session_factory, meta):
+    assert _search(session_factory, [_hit(**meta)], [_item(1, "/a/r", COMPOSED, removed=True)]) == []
+
+
+def test_a_removed_item_listed_again_in_another_unicode_form_does_not_hide_its_hit(session_factory):
+    items = [_item(1, "/old/r", COMPOSED, removed=True), _item(1, "/new/r", DECOMPOSED)]
+    assert len(_search(session_factory, [_hit(name=COMPOSED)], items)) == 1
+
+
+def test_batches_are_cut_per_sheet_only_when_asked(session_factory):
+    run_id, _, _ = _check_only(session_factory, [("a.xlsx", "A"), ("a.xlsx", "A"), ("a.xlsx", "B"), ("a.xlsx", "B")],
+                               lambda src: [])
+    ctx = SimpleNamespace(project_id=P)
+    with session_factory() as s:
+        ids = [row.id for row in s.query(RunQuestion).filter_by(run_id=run_id).order_by(RunQuestion.ordinal)]
+        plain = [[q.sheet for q in batch] for batch in AnsweringStage()._batches(s, ctx, ids, 3, {})]
+        split = [[q.sheet for q in batch] for batch in AnsweringStage()._batches(s, ctx, ids, 3, {}, by_sheet=True)]
+    assert plain == [["A", "A", "B"], ["B"]] and split == [["A", "A"], ["B", "B"]]
+
+
+@pytest.mark.parametrize("limit, cited", [(None, set()), ("Access Control", {"Policies"})], ids=["whole", "one-sheet"])
+def test_a_run_never_shows_an_excluded_document_to_the_model_on_a_covered_sheet(session_factory, limit, cited):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    srv.platform.search_results = [SearchHit(page_content="zeta secret text", metadata={"name": "Zeta.pdf"}, score=0.9),
+                                   _hit(name="Plan.pdf")]
+    _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf", **({"sheet": limit} if limit else {}))])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    with session_factory() as s:
+        rows = {q.id: q.location["sheet"] for q in s.query(RunQuestion).filter_by(run_id=run_id)}
+        answers = s.query(RunAnswer).filter_by(run_id=run_id).all()
+        assert {rows[a.run_question_id] for a in answers
+                if any(ref["name"] == "Zeta.pdf" for ref in a.references)} == cited
+    messages = [message for _, message in _run_events(session_factory, run_id)]
+    prompts = [str(call) for call in _answer_calls(srv)]
+    assert prompts and any("zeta secret text" in prompt for prompt in prompts) == bool(cited)
+    assert "1 exclusions are applied to the search" in messages
+    assert [m for m in messages if m.endswith("search hits of excluded documents were dropped")]
+    assert not any("Zeta" in message for message in messages)
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["no-config", "config"])
+def test_only_a_run_with_a_config_writes_a_sheet_check_and_an_applied_list(session_factory, configured):
+    run_id, src_id, srv = _sheet_run(session_factory)
+    if configured:
+        _with_version(session_factory, run_id, src_id, [_pick(src_id, "Zeta.pdf")])
+    assert _drive(session_factory, run_id, srv) == lifecycle.FINISHED
+    assert _answer_calls(srv)
+    sheet_check, applied = _checked_run(session_factory, run_id)
+    assert (sheet_check is not None, applied is not None) == (configured, configured)
+    messages = [message for _, message in _run_events(session_factory, run_id)]
+    assert [m for m in messages if m.endswith("exclusions are applied to the search")] == (
+        ["1 exclusions are applied to the search"] if configured else [])
+
+
+@pytest.mark.parametrize("guidance, removed", [
+    ("[Sheet: HR] Use Onboarding Template.docx", False), ("[Sheet: HR] Use Onboarding Template.docx", True),
+    ("[Sheet: HR] Use the templates.", False)], ids=["document-name", "removed-document-name", "category-name"])
+def test_a_limited_guidance_line_never_opens_an_excluded_category(session_factory, guidance, removed):
+    items = [_filed("k1", "Onboarding Template.docx", "Templates", removed), _filed("k2", "Salary Table.pdf", "Templates")]
+    held, _ = _excluded_of(session_factory, [{"kind": "category", "source_id": 1, "category": "Templates"}], items,
+                           guidance=guidance, sheets=("HR",))
+    assert _filtered(_Index([_hit(name="Salary Table.pdf")]), held)("q", sheet="HR") == []

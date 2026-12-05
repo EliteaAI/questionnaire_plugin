@@ -55,6 +55,7 @@ class QuestionInput:
     group: str | None
     file_context: str | None
     context: str | None = None     # the joined background text of this question (see core/contexts/join.py)
+    sheet: str | None = None       # the sheet of the questionnaire, which a limited exclusion is matched against
 
 
 @dataclass

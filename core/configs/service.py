@@ -36,7 +36,17 @@ from ..runs import lifecycle
 from ..runs.serialize import MAX_SOURCES_PER_RUN
 from ..runs.settings_store import effective_settings
 from ..sources.service import MAX_CATEGORY_VALUE, MAX_ID
-from .check import MAX_OPTIONS, check_exclusions
+from .check import (
+    MAX_OPTIONS,
+    MAX_SHEET_CHARS,
+    GuidanceLine,
+    check_exclusions,
+    entry_sheet,
+    guidance_lines,
+    same_sheet,
+    sheet_key,
+    sheet_limit,
+)
 
 MAX_EXCLUSIONS = 200
 MAX_EXCLUSION_CHARS = 2000
@@ -73,10 +83,18 @@ def _int_list(value: Any, field: str, limit: int) -> list[int]:
     return list(dict.fromkeys(value))
 
 
+def _sheet_name(value: Any) -> str:
+    """A sheet name that a ``[Sheet: <name>]`` prefix can hold, without the space around it."""
+    if (not isinstance(value, str) or not 0 < len(value.strip()) <= MAX_SHEET_CHARS
+            or any(char in value for char in "]\r\n\x00")):
+        raise ConfigError(f"a sheet name is text of 1 to {MAX_SHEET_CHARS} characters with no ] or line break")
+    return value.strip()
+
+
 def _exclusion(entry: Any) -> dict[str, Any]:
     """One exclusion with an exact key set: a text, or a catalog pick of one document (``source_id`` and the catalog
-    ``key``) or of one category (``source_id`` and ``category``). A ``name`` sent with a document is not kept: the
-    server writes the catalog name when it checks the pick."""
+    ``key``) or of one category (``source_id`` and ``category``), each pick with an optional ``sheet`` it is limited
+    to. A ``name`` sent with a document is not kept: the server writes the catalog name when it checks the pick."""
     bad = ConfigError(f"each exclusion is {{kind: text, text}} with 1 to {MAX_EXCLUSION_CHARS} characters, "
                       f"{{kind: document, source_id, key}} or {{kind: category, source_id, category}}")
     if not isinstance(entry, dict):
@@ -90,7 +108,7 @@ def _exclusion(entry: Any) -> dict[str, Any]:
         raise bad
     field, limit = ("key", MAX_ITEM_KEY) if kind == "document" else ("category", MAX_CATEGORY_VALUE)
     keys = {"kind", "source_id", field}
-    if set(entry) - {"name"} != keys or ("name" in entry and kind != "document"):
+    if set(entry) - {"name", "sheet"} != keys or ("name" in entry and kind != "document"):
         raise bad
     source_id, picked = entry["source_id"], entry[field]
     if isinstance(source_id, bool) or not isinstance(source_id, int) or not 0 < source_id <= MAX_ID:
@@ -100,7 +118,8 @@ def _exclusion(entry: Any) -> dict[str, Any]:
     name = entry.get("name")
     if name is not None and (not isinstance(name, str) or len(name) > MAX_ITEM_KEY or "\x00" in name):
         raise bad
-    return {"kind": kind, "source_id": source_id, field: picked}
+    limit = {"sheet": _sheet_name(entry["sheet"])} if "sheet" in entry else {}
+    return {"kind": kind, "source_id": source_id, field: picked, **limit}
 
 
 def _exclusions(value: Any) -> list[dict[str, Any]]:
@@ -111,7 +130,10 @@ def _exclusions(value: Any) -> list[dict[str, Any]]:
 
 
 def _pick_identity(entry: dict[str, Any]) -> tuple[Any, ...]:
-    return (entry["kind"], entry["source_id"], entry.get("key") or entry["category"])
+    """One document or category may be excluded on two sheets, so the sheet is part of the identity."""
+    sheet = entry.get("sheet")
+    return (entry["kind"], entry["source_id"], entry.get("key") or entry["category"],
+            None if sheet is None else sheet_key(sheet))
 
 
 def _without_repeated_picks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -318,16 +340,23 @@ ANSWER_ACTIONS = ("pick", "remove", "rephrase")
 ANSWER_KEYS = frozenset({"position", "text", *ANSWER_ACTIONS})
 ANSWER_NOTE = "clarifications answered"
 ANSWER_CONFLICT_MESSAGE = "the exclusions or the catalog changed, reload"
+CONFLICT_KEYS = frozenset({"guidance_line", "position", "text", "keep"})
+KEEP_CHOICES = ("exclusion", "guidance", "limit_exclusion", "limit_guidance")
+LIMIT_KEYS = {"guidance": frozenset({"target", "guidance_line", "sheet", "to"}),
+              "exclusion": frozenset({"target", "position", "sheet", "to"})}
+OVERLAP_MESSAGE = "two choices of the body change the same item in different ways"
 
 
 class AnswerConflict(Exception):
-    """An answer does not fit the current check: the line has another text, or an option is no longer offered."""
+    """A choice does not fit the current check: a text or a written sheet differs, a conflict is gone, or an option is
+    no longer offered."""
 
 
 def _answer_pick(option: Any) -> dict[str, Any]:
     """One option by its identity: ``{kind, source_id, key}`` or ``{kind, source_id, category}``, and nothing else."""
     bad = ConfigError("each pick is {kind: document, source_id, key} or {kind: category, source_id, category}")
-    if not isinstance(option, dict) or option.get("kind") not in ("document", "category") or "name" in option:
+    if (not isinstance(option, dict) or option.get("kind") not in ("document", "category")
+            or "name" in option or "sheet" in option):     # the sheet of a pick comes from the line it answers
         raise bad
     try:
         return _exclusion(option)
@@ -363,62 +392,243 @@ def _answer(entry: Any) -> dict[str, Any]:
     return {"position": position, "text": text, "action": action, "value": value}
 
 
+def _is_index(value: Any, end: int) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and 0 <= value < end
+
+
+def _conflict_choice(entry: Any) -> dict[str, Any]:
+    """One choice for a conflict; ``sheet`` belongs to the two limit choices only."""
+    bad = ConfigError(f"each conflict is {{guidance_line, position, text, keep}} with keep one of "
+                      f"{', '.join(KEEP_CHOICES)}, and a sheet for a limit choice only")
+    if not isinstance(entry, dict) or entry.get("keep") not in KEEP_CHOICES:
+        raise bad
+    keys = CONFLICT_KEYS | {"sheet"} if entry["keep"].startswith("limit_") else CONFLICT_KEYS
+    if (set(entry) != keys or not _is_index(entry["guidance_line"], MAX_CONTEXT_CHARS)
+            or not _is_index(entry["position"], MAX_EXCLUSIONS) or not isinstance(entry["text"], str)
+            or len(entry["text"]) > MAX_CONTEXT_CHARS or "\x00" in entry["text"]):
+        raise bad
+    return {**entry, "sheet": _sheet_name(entry["sheet"]) if "sheet" in entry else None}
+
+
+def _limit_choice(entry: Any) -> dict[str, Any]:
+    """One change of a written sheet limit: ``sheet`` is the limit as written, ``to`` the new name or null."""
+    bad = ConfigError("each limit is {target: guidance, guidance_line, sheet, to} or {target: exclusion, position, sheet, to}")
+    target = entry.get("target") if isinstance(entry, dict) else None
+    if not isinstance(target, str) or target not in LIMIT_KEYS or set(entry) != LIMIT_KEYS[target]:
+        raise bad
+    index = entry["guidance_line" if target == "guidance" else "position"]
+    written = entry["sheet"]
+    if (not _is_index(index, MAX_CONTEXT_CHARS if target == "guidance" else MAX_EXCLUSIONS)
+            or not isinstance(written, str) or not 0 < len(written) <= MAX_SHEET_CHARS or "\x00" in written):
+        raise bad
+    return {**entry, "to": None if entry["to"] is None else _sheet_name(entry["to"])}
+
+
+def _limit_target(limit: dict[str, Any]) -> tuple[str, int]:
+    return limit["target"], limit["guidance_line" if limit["target"] == "guidance" else "position"]
+
+
+def _refuse_overlaps(answers: list[dict[str, Any]], conflicts: list[dict[str, Any]], limits: list[dict[str, Any]]) -> None:
+    """Choices that change one item in two ways. Two limits of one guidance text line need the stored guidance, so
+    ``answer_exclusions`` checks those."""
+    removed = {c["position"] for c in conflicts if c["keep"] == "guidance"}
+    limited: dict[int, set[str]] = {}       # position -> the sheets that limit_exclusion choices name
+    moved: dict[int, set[str]] = {}         # guidance line -> the sheets that limit_guidance choices name
+    for c in conflicts:
+        if c["keep"] == "limit_exclusion":
+            limited.setdefault(c["position"], set()).add(sheet_key(c["sheet"]))
+        elif c["keep"] == "limit_guidance":
+            moved.setdefault(c["guidance_line"], set()).add(sheet_key(c["sheet"]))
+    cut = {c["guidance_line"] for c in conflicts if c["keep"] == "exclusion"}
+    answered = {a["position"] for a in answers}
+    rewritten = {index for target, index in map(_limit_target, limits) if target == "exclusion"}
+    if (any(len(sheets) > 1 for sheets in (*limited.values(), *moved.values())) or removed & set(limited)
+            or cut & set(moved) or answered & (removed | set(limited)) or rewritten & (removed | set(limited))):
+        raise ConfigError(OVERLAP_MESSAGE)
+
+
 def validate_answers(payload: Any) -> dict[str, Any]:
-    """Body of ``POST /backend/configs/<id>/exclusions/answers``: ``base_version`` and 1 to ``MAX_EXCLUSIONS`` answers,
-    each position once. The result has ``base_version`` and ``answers`` (position, text, action, value)."""
+    """Body of ``POST /backend/configs/<id>/exclusions/answers``: ``base_version`` and the lists ``answers``,
+    ``conflicts`` and ``limits``, each of at most ``MAX_EXCLUSIONS`` items and together at least one. A position is
+    answered once, a conflict pair and a limit target are chosen once, and no two choices may disagree. The result
+    has ``base_version`` and the three checked lists."""
     if not isinstance(payload, dict):
         raise ConfigError("body must be a JSON object")
-    unknown = sorted(str(key)[:50] for key in set(payload) - {"base_version", "answers"})
+    parsers = {"answers": _answer, "conflicts": _conflict_choice, "limits": _limit_choice}
+    unknown = sorted(str(key)[:50] for key in set(payload) - {"base_version", *parsers})
     if unknown:
         raise ConfigError(f"unknown field in the body: {', '.join(unknown[:10])}")
     base = payload.get("base_version")
     if isinstance(base, bool) or not isinstance(base, int) or base < 0:
         raise ConfigError("base_version is required: the version number the form was loaded from")
-    raw = payload.get("answers")
-    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_EXCLUSIONS:
-        raise ConfigError(f"answers must be a list of 1 to {MAX_EXCLUSIONS} answers")
-    answers = [_answer(entry) for entry in raw]
+    lists: dict[str, list[dict[str, Any]]] = {}
+    for key, parse in parsers.items():
+        raw = payload.get(key, [])
+        if not isinstance(raw, list) or len(raw) > MAX_EXCLUSIONS:
+            raise ConfigError(f"{key} must be a list of at most {MAX_EXCLUSIONS} items")
+        lists[key] = [parse(entry) for entry in raw]
+    answers, conflicts, limits = lists["answers"], lists["conflicts"], lists["limits"]
+    if not (answers or conflicts or limits):
+        raise ConfigError("the body needs at least one of answers, conflicts or limits")
     if len({a["position"] for a in answers}) != len(answers):
         raise ConfigError("each position is answered once")
-    return {"base_version": base, "answers": answers}
+    if len({(c["guidance_line"], c["position"]) for c in conflicts}) != len(conflicts):
+        raise ConfigError("each conflict is chosen once")
+    if len({_limit_target(limit) for limit in limits}) != len(limits):
+        raise ConfigError("each limit is changed once")
+    _refuse_overlaps(answers, conflicts, limits)
+    return {"base_version": base, **lists}
+
+
+def _match_choices(found: list[dict[str, Any]], pieces: list[GuidanceLine], exclusions: list[dict[str, Any]],
+                   data: dict[str, Any]) -> None:
+    """Refuse choices that do not fit the fresh check. Each conflict choice names one of its conflicts. Each limit
+    choice names a written sheet as it is. No other choice changes a guidance text line that gets a new limit. A
+    guidance limit needs a conflict whose line can lift the exclusion. An exclusion limit must not name the sheet
+    that its guidance line has after the ``limits`` of the body, because the conflict would stay. A sentence that
+    another choice cuts has no sheet."""
+    fresh = {(c["guidance_line"], c["position"]): c for c in found}
+    if any(fresh.get((c["guidance_line"], c["position"]), {}).get("guidance_text") != c["text"] for c in data["conflicts"]):
+        raise AnswerConflict
+    for limit in data["limits"]:
+        target, index = _limit_target(limit)
+        if target == "guidance":
+            written = pieces[index].sheet if index < len(pieces) else None
+        else:
+            written = entry_sheet(exclusions[index]) if index < len(exclusions) else None
+        if written != limit["sheet"]:
+            raise AnswerConflict
+    relimited = [(pieces[limit["guidance_line"]].line, limit["to"]) for limit in data["limits"] if limit["target"] == "guidance"]
+    new_sheets = dict(relimited)       # guidance text line -> its sheet after the limits, None for no limit
+    changed = {pieces[c["guidance_line"]].line for c in data["conflicts"] if c["keep"] in ("exclusion", "limit_guidance")}
+    if len(new_sheets) != len(relimited) or changed.intersection(new_sheets):
+        raise ConfigError(OVERLAP_MESSAGE)
+    for choice in data["conflicts"]:
+        if choice["keep"] == "limit_guidance" and not fresh[(choice["guidance_line"], choice["position"])]["lifts"]:
+            raise ConfigError("this guidance line lifts no exclusion; keep the exclusion, keep the guidance or limit the exclusion")
+        piece = pieces[choice["guidance_line"]]
+        cut = any(c["guidance_line"] == piece.index and c["keep"] == "exclusion" for c in data["conflicts"])
+        held = None if cut else new_sheets.get(piece.line, piece.sheet)
+        if choice["keep"] == "limit_exclusion" and held is not None and same_sheet(held, choice["sheet"]):
+            raise ConfigError("the item is already limited to that sheet; name another sheet")
+
+
+def _with_limit(entry: dict[str, Any], sheet: str | None) -> dict[str, Any] | None:
+    """The exclusion limited to ``sheet``, or with no limit for ``None``. ``None`` when nothing is left of a text line."""
+    if entry["kind"] != "text":
+        rest = {key: value for key, value in entry.items() if key != "sheet"}
+        return rest if sheet is None else {**rest, "sheet": sheet}
+    body = sheet_limit(entry["text"])[1]
+    if sheet is None and not body.strip():
+        return None
+    text = body if sheet is None else f"[Sheet: {sheet}] {body}".rstrip()
+    if len(text) > MAX_EXCLUSION_CHARS:
+        raise ConfigError(f"an exclusion text is at most {MAX_EXCLUSION_CHARS} characters with its sheet")
+    return {"kind": "text", "text": text}
+
+
+def _answered(session: Session, project_id: int, latest: ConfigVersion, answer: dict[str, Any], sheet: str | None
+              ) -> list[dict[str, Any]]:
+    """The entries that replace an answered text line; they keep its sheet, unless a new text brings its own."""
+    if answer["action"] == "remove":
+        return []
+    if answer["action"] == "pick":
+        picks = _checked_exclusions(session, project_id, version_source_ids(latest), answer["value"])
+        return picks if sheet is None else [{**pick, "sheet": sheet} for pick in picks]
+    if sheet is None or sheet_limit(answer["value"])[0] is not None:
+        return [{"kind": "text", "text": answer["value"]}]
+    return [_with_limit({"kind": "text", "text": answer["value"]}, sheet)]
+
+
+def _answered_guidance(guidance: str | None, pieces: list[GuidanceLine], conflicts: list[dict[str, Any]],
+                       limits: list[dict[str, Any]]) -> str | None:
+    """The guidance after the choices. A text line that no choice changes stays as it is. A cut sentence leaves its
+    line; a sentence limited to a sheet becomes a line of its own at its place, and the others keep the old sheet."""
+    cut = {c["guidance_line"] for c in conflicts if c["keep"] == "exclusion"}
+    moved = {c["guidance_line"]: c["sheet"] for c in conflicts if c["keep"] == "limit_guidance"}
+    relimited = {pieces[limit["guidance_line"]].line: limit["to"] for limit in limits if limit["target"] == "guidance"}
+    if not (cut or moved or relimited):
+        return guidance
+    own: dict[int, list[GuidanceLine]] = {}
+    for piece in pieces:
+        own.setdefault(piece.line, []).append(piece)
+    out: list[str] = []
+    offset = 0
+    for number, line in enumerate(guidance.split("\n")):
+        here = own.get(number, [])
+        if number in relimited:
+            body = sheet_limit(line)[1]
+            out.append(body if relimited[number] is None else f"[Sheet: {relimited[number]}] {body}")
+        elif not any(p.index in cut or p.index in moved for p in here):
+            out.append(line)
+        else:
+            head = line[:here[0].start - offset]
+            kept = ""
+            for at, piece in enumerate(here):
+                if piece.index in moved:
+                    out.extend([head + kept] if kept else [])
+                    out.append(f"[Sheet: {moved[piece.index]}] {piece.text}")
+                    kept = ""
+                elif piece.index not in cut:
+                    kept += (guidance[here[at - 1].end:piece.start] if kept else "") + piece.text
+            out.extend([head + kept] if kept else [])
+        offset += len(line) + 1
+    text = "\n".join(out)
+    if len(text) > MAX_CONTEXT_CHARS:
+        raise ConfigError(f"guidance must be text of at most {MAX_CONTEXT_CHARS} characters")
+    return text if text.strip() else None
 
 
 def answer_exclusions(session: Session, project_id: int, user_id: int | None, config: Config, data: dict[str, Any]
                       ) -> ConfigVersion:
-    """Write one version of the latest one with the answers laid over its exclusions.
+    """Write one version of the latest one with the answers and the choices laid over its exclusions and guidance.
 
-    A pick replaces the line with the picked catalog entries, a removal drops the line and a rephrase replaces its text
-    (the next check reads the new text). ``VersionConflict`` when ``base_version`` is not the current one;
-    ``AnswerConflict`` when a line has another text now or an option is not offered by the check of the current catalog;
-    ``ConfigError`` when the new list is longer than ``MAX_EXCLUSIONS``. No row is written in any of these cases.
+    All three lists name positions and guidance lines of the base version and are applied in one rebuild. An answer
+    replaces a text line with picks, removes it or rephrases it. A conflict choice cuts the guidance line, removes the
+    exclusion, or limits one of the two to a sheet. A limit choice replaces or removes a written sheet.
+    ``VersionConflict`` when ``base_version`` is not the current one; ``AnswerConflict`` when a text, a written sheet,
+    a conflict or an offered option differs in the check of the current catalog. ``ConfigError`` when two choices
+    disagree or a new value is too long. Also when a guidance limit would lift nothing, or an exclusion limit names
+    the sheet that its guidance line has after the limits. No row is written in any of these cases.
     """
     latest = latest_config_version(session, project_id, config)
     if latest is None or data["base_version"] != config.current_version:
         raise VersionConflict
     exclusions = list(latest.exclusions or [])
-    lines = {line["position"]: line for line in check_exclusions(session, project_id, latest)["lines"]}
-    replaced: dict[int, list[dict[str, Any]]] = {}
-    for answer in data["answers"]:
-        line = lines.get(answer["position"])
+    check = check_exclusions(session, project_id, latest)
+    lines = {line["position"]: line for line in check["lines"]}
+    pieces = guidance_lines(latest.guidance)
+    _match_choices(check["conflicts"], pieces, exclusions, data)
+    sheets = {limit["position"]: limit["to"] for limit in data["limits"] if limit["target"] == "exclusion"}
+    sheets.update({c["position"]: c["sheet"] for c in data["conflicts"] if c["keep"] == "limit_exclusion"})
+    removed = {c["position"] for c in data["conflicts"] if c["keep"] == "guidance"}
+    answers = {answer["position"]: answer for answer in data["answers"]}
+    for position, answer in answers.items():
+        line = lines.get(position)
         if line is None or line["text"] != answer["text"]:
             raise AnswerConflict
         if answer["action"] == "pick":
             offered = {_pick_identity(option) for option in line["options"]}
             if any(_pick_identity(pick) not in offered for pick in answer["value"]):
                 raise AnswerConflict
-            replaced[answer["position"]] = _checked_exclusions(session, project_id, version_source_ids(latest), answer["value"])
-        elif answer["action"] == "remove":
-            replaced[answer["position"]] = []
-        else:
-            replaced[answer["position"]] = [{"kind": "text", "text": answer["value"]}]
     new: list[dict[str, Any]] = []
     for position, entry in enumerate(exclusions):
-        new.extend(replaced.get(position, [entry]))
+        if position in removed:
+            continue
+        if position in answers:
+            sheet = sheets[position] if position in sheets else entry_sheet(entry)
+            new.extend(_answered(session, project_id, latest, answers[position], sheet))
+        elif position in sheets:
+            limited = _with_limit(entry, sheets[position])
+            new.extend([limited] if limited else [])
+        else:
+            new.append(entry)
     new = _without_repeated_picks(new)
     if len(new) > MAX_EXCLUSIONS:
         raise ConfigError(f"exclusions must be a list of at most {MAX_EXCLUSIONS} items")
     values = {field: deepcopy(getattr(latest, field)) for field in COPIED_FIELDS}
     values["exclusions"] = new
+    values["guidance"] = _answered_guidance(latest.guidance, pieces, data["conflicts"], data["limits"])
     values["change_note"] = ANSWER_NOTE
     return _write_version(session, project_id, user_id, config, values)
 

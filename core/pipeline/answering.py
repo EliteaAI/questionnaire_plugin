@@ -7,34 +7,46 @@ lease owner, so a killed worker leaves no half-written batch and a resumed run a
 only what is still pending. Transport errors are retried with backoff ``run.retries``
 times, then the batch's questions get status ``error`` with the reason. A credential
 or budget refusal pauses the run; cancel and pause requests are honoured between
-batches.
+batches. A search hit of a document that the config of the run excludes is dropped
+before the model sees it.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+import unicodedata
+from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
-from typing import Any, Iterator
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Any, NamedTuple
 
 from sqlalchemy import exists, select
 
-from ..answering.engine import QuestionInput, QuestionResult, R0Engine, STATUS_ERROR
+from ..answering.engine import QuestionInput, QuestionResult, R0Engine, STATUS_ERROR, reference_from_hit
+from ..configs.check import resolve_exclusions, same_sheet, sheet_key
 from ..contexts.join import build_snapshot, clamp_limit, cut_questions, join_question_context, over_limit_questions
 from ..db.base import utcnow
-from ..db.models import CatalogItem, Run, RunAnswer, RunQuestion
-from ..db.scoped import new_scoped, scoped_query, scoped_select
+from ..db.models import CatalogItem, ConfigVersion, Run, RunAnswer, RunQuestion
+from ..db.scoped import new_scoped, scoped_get, scoped_query, scoped_select
 from ..platform.client import SearchHit
 from ..platform.errors import BudgetExceeded, CredentialExpired, GovernanceRefused, PlatformError
 from ..platform.llm import LlmJsonError
 from ..runs import lifecycle
 from ..runs.leasing import LeaseLost, fenced_update
 from ..sources.service import ITEM_KINDS, SOURCE_TYPE_JIRA
+from .config_check import APPLIED_EXCLUSIONS, run_sheet_names
 from .stages import RunCancelled, RunContext, RunPaused
 
 MAX_PARALLEL_CALLS = 16
 MAX_QUESTIONS_PER_CALL = 10
+# A source with excluded documents is asked for more hits, so dropping theirs still leaves a full page.
+EXCLUSION_PAGE_FACTOR = 4
+MAX_EXCLUSION_PAGE = 50
+# Where a hit can carry the key or the name of its document: each loader fills other fields.
+HIT_ITEM_FIELDS = ("issue_key", "id", "name", "file_name", "title", "source")
 BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0)
 # The two answer settings a config version can hold, as keys of run.settings_snapshot.
 CONFIG_SETTING_KEYS = ("run.max_references", "run.show_suggestions")
@@ -55,8 +67,28 @@ def config_answer_settings(answer_settings: Any) -> dict[str, Any]:
     return out
 
 
+def _composed(value: object) -> str:
+    """One Unicode form: a catalog can list a name composed and the index hold it decomposed, or the reverse."""
+    return unicodedata.normalize("NFC", str(value))
+
+
 class AnsweringMisconfigured(RuntimeError):
     pass
+
+
+class Excluded(NamedTuple):
+    """The keys and names of one excluded entry of a source, and the sheets it holds on."""
+
+    values: frozenset[str]
+    only: str | None = None                # the one sheet the exclusion is limited to
+    lifted: tuple[str, ...] = ()           # sheets where a guidance line lets the documents in
+
+    def covers(self, sheet: str | None) -> bool:
+        """A question with an unknown sheet is covered: the exclusion wins."""
+        if sheet is None:
+            return True
+        return ((self.only is None or same_sheet(self.only, sheet))
+                and not any(same_sheet(lifted, sheet) for lifted in self.lifted))
 
 
 @dataclass
@@ -80,6 +112,12 @@ class AnsweringStage:
                                      CatalogItem.removed_at.is_(None)):
                 issue_names.setdefault(str(item.source_id), {})[item.item_key] = item.name
             gone = self._gone_values(session, ctx.project_id, [int(source_id) for source_id in sources])
+            version = None
+            if run.config_version_id is not None:
+                version = scoped_get(session, ConfigVersion, ctx.project_id, run.config_version_id)
+            excluded, applied = self._excluded_values(session, ctx.project_id, run, version)
+            # A limited exclusion holds on some sheets only, so questions of two sheets must not share their hits.
+            by_sheet = any(entry.only is not None or entry.lifted for entries in excluded.values() for entry in entries)
             language = run.language or "en"
             pending_ids = [row.id for row in self._pending(session, ctx)]
             total = scoped_query(session, RunQuestion, ctx.project_id, RunQuestion.run_id == ctx.run_id,
@@ -99,8 +137,11 @@ class AnsweringStage:
             if not model:
                 raise AnsweringMisconfigured("no answering model is configured and the project has no default model")
             toolkits = self._toolkit_configs(clients.platform, ctx.project_id, sources)
+            dropped: Counter = Counter()
+            search = self._searcher(clients.platform, ctx.project_id, toolkits, settings, gone, ctx.event,
+                                    excluded=excluded, issue_names=issue_names, dropped=dropped)
             engine = R0Engine(
-                llm=clients.llm, search=self._searcher(clients.platform, ctx.project_id, toolkits, settings, gone, ctx.event),
+                llm=clients.llm, search=search,
                 prompts={"prompt.understanding": settings["prompt.understanding"], "prompt.answering": settings["prompt.answering"]},
                 settings=settings, model=model, source_language=self._source_language(settings, language),
                 issue_names=issue_names,
@@ -119,7 +160,14 @@ class AnsweringStage:
                 fenced_update(session, ctx.run_id, ctx.lease.worker_id, settings_snapshot=snapshot)
                 session.commit()
             ctx.event(f"answering {len(pending_ids)} of {total} questions with {model}, {per_call} per call, {parallel} in parallel")
-            self._run_batches(ctx, engine, pending_ids, per_call, parallel, retries, model, context_snapshot)
+            if applied:
+                ctx.event(f"{applied} exclusions are applied to the search")
+            try:
+                self._run_batches(ctx, engine, pending_ids, per_call, parallel, retries, model, context_snapshot, by_sheet)
+            finally:
+                # A paused run counts again from zero after Resume, so each entry of the stage reports its own count.
+                if applied:
+                    ctx.event(f"{dropped['hits']} search hits of excluded documents were dropped")
         finally:
             clients.close()
 
@@ -203,19 +251,64 @@ class AnsweringStage:
         removed: dict[str, set[str]] = {}
         for source_id, key, name in scoped_query(session, CatalogItem, project_id, CatalogItem.source_id.in_(source_ids),
                                                  CatalogItem.removed_at.is_not(None)).with_entities(*columns):
-            removed.setdefault(str(source_id), set()).update((key, name))
+            removed.setdefault(str(source_id), set()).update((_composed(key), _composed(name)))
         if not removed:
             return {}
         for source_id, key, name in scoped_query(session, CatalogItem, project_id,
                                                  CatalogItem.source_id.in_([int(s) for s in removed]),
                                                  CatalogItem.removed_at.is_(None)).with_entities(*columns):
-            removed[str(source_id)].difference_update((key, name))
+            removed[str(source_id)].difference_update((_composed(key), _composed(name)))
         return {source_id: frozenset(values) for source_id, values in removed.items() if values}
 
     @staticmethod
+    def _excluded_values(session, project_id: int, run: Run,
+                         version: ConfigVersion | None) -> tuple[dict[str, list[Excluded]], int]:
+        """Per source id: what the exclusions of the run name, and the number of entries behind it.
+
+        The list that the config check kept on the run stays, and every text line of the pinned version is read again,
+        so a document that a later sync added is held back too. A run with no kept list (held for review before the
+        check kept one) reads its catalog picks from the version as well, and a limit that names none of its sheets
+        covers all of them."""
+        if version is None:
+            return {}, 0
+        frozen = (run.settings_snapshot or {}).get(APPLIED_EXCLUSIONS)
+        fresh = resolve_exclusions(session, project_id, version, picks=frozen is None, outcomes=("clear", "choose"))
+        if frozen is None:
+            sheets = {sheet_key(sheet) for sheet in run_sheet_names(session, project_id, run.id)}
+            fresh = [{**entry, "only": None} if entry["only"] is not None and sheet_key(entry["only"]) not in sheets
+                     else entry for entry in fresh]
+        entries: dict[tuple, dict[str, Any]] = {}
+        for entry in [*(frozen or []), *fresh]:
+            named = entry["category"] if entry["kind"] == "category" else entry["key"]
+            entries[(entry["kind"], entry["source_id"], named, entry["only"], tuple(entry["except"]))] = entry
+        by_category = [e for e in entries.values() if e["kind"] == "category"]
+        members: dict[tuple[int, str], set[str]] = {}
+        if by_category:
+            # Removed rows count too: the index can still hold their chunks.
+            category_of = CatalogItem.metadata_["category"].as_string()
+            rows = scoped_query(session, CatalogItem, project_id,
+                                CatalogItem.source_id.in_({e["source_id"] for e in by_category}),
+                                category_of.in_({e["category"] for e in by_category})).with_entities(
+                CatalogItem.source_id, CatalogItem.item_key, CatalogItem.name, category_of)
+            for source_id, key, name, category in rows:
+                members.setdefault((source_id, category), set()).update((_composed(key), _composed(name)))
+        out: dict[str, list[Excluded]] = {}
+        for entry in entries.values():
+            values = (members.get((entry["source_id"], entry["category"]), set()) if entry["kind"] == "category"
+                      else {_composed(value) for value in (entry["key"], entry["name"]) if value})
+            out.setdefault(str(entry["source_id"]), []).append(
+                Excluded(frozenset(values), entry["only"], tuple(entry["except"])))
+        return out, len(entries)
+
+    @staticmethod
     def _searcher(platform, project_id: int, toolkits: list[tuple[str, dict, str, str]], settings: dict,
-                  gone: dict[str, frozenset[str]] | None = None, event=None):
+                  gone: dict[str, frozenset[str]] | None = None, event=None, *,
+                  excluded: dict[str, list[Excluded]] | None = None,
+                  issue_names: dict[str, dict[str, str]] | None = None, dropped: Counter | None = None):
+        """``search(query, sheet=None)`` over every source of the run, without the hits of removed items and of the
+        documents excluded on ``sheet``. ``dropped["hits"]`` counts the excluded ones."""
         top = max(1, int(settings.get("search.results_per_query", 3)))
+        wide = max(top, min(MAX_EXCLUSION_PAGE, EXCLUSION_PAGE_FACTOR * top))
         cut_off = float(settings.get("search.cut_off", 0.1))
         # A source whose own sign-in ended is left out for the rest of the run, so the other sources still answer.
         # The batches search from several threads, so the set has a lock and each source is reported once.
@@ -229,21 +322,50 @@ class AnsweringStage:
             if first and event is not None:
                 event(f"{name}: needs a new sign-in, left out of the search", level="warning")
 
-        def names_a_removed_item(hit: SearchHit, source_id: str) -> bool:
-            removed = (gone or {}).get(source_id)
+        def document_values(hit: SearchHit, source_id: str) -> set[str]:
+            """Every key and name under which a hit can be listed, with the name a reference would cite."""
             meta = hit.metadata or {}
-            return bool(removed) and any(isinstance(meta.get(field), (str, int)) and str(meta[field]) in removed
-                                         for field in ("issue_key", "id", "name"))
+            values = {_composed(meta[name]) for name in HIT_ITEM_FIELDS if isinstance(meta.get(name), (str, int))}
+            if isinstance(meta.get("source"), str):
+                values.add(_composed(meta["source"].rsplit("/", 1)[-1]))
+            values.add(_composed(reference_from_hit(hit, 0, issue_names=issue_names, source_id=source_id).name))
+            return values
 
-        def search(query: str) -> list[tuple[SearchHit, str | None, str]]:
+        def find(config: dict, index: str, query: str, source_id: str, held_back: set[str]) -> list[SearchHit]:
+            removed = (gone or {}).get(source_id, frozenset())
+            size = wide if held_back else top
+            while True:
+                found = platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
+                                              search_top=size, cut_off=cut_off)
+                kept: list[SearchHit] = []
+                lost = 0
+                for hit in found:
+                    values = document_values(hit, source_id) if removed or held_back else set()
+                    if values & removed:
+                        continue
+                    if values & held_back:
+                        lost += 1
+                    else:
+                        kept.append(hit)
+                # Ask once more only when a full page left too few: a short page has no further hits.
+                if not held_back or len(kept) >= top or len(found) < size or size >= MAX_EXCLUSION_PAGE:
+                    break
+                size = MAX_EXCLUSION_PAGE
+            if lost and dropped is not None:
+                with left_out_lock:
+                    dropped["hits"] += lost
+            return kept[:top] if held_back else kept
+
+        def search(query: str, sheet: str | None = None) -> list[tuple[SearchHit, str | None, str]]:
             hits: list[tuple[SearchHit, str | None, str]] = []
             searched = 0
             for name, config, index, source_id in toolkits:
                 if source_id in left_out:
                     continue
+                held_back = set().union(*(entry.values for entry in (excluded or {}).get(source_id, ())
+                                          if entry.covers(sheet)))
                 try:
-                    found = platform.search_index(project_id, toolkit_config=config, query=query, index_name=index,
-                                                  search_top=top, cut_off=cut_off)
+                    found = find(config, index, query, source_id, held_back)
                 except PlatformError as exc:
                     # Only a source that asks for its own sign-in is left out. An error of the run user's sign-in
                     # (CredentialExpired) has another kind and still reaches the pause.
@@ -252,9 +374,7 @@ class AnsweringStage:
                     leave_out(name, source_id)
                     continue
                 searched += 1
-                for hit in found:
-                    if not names_a_removed_item(hit, source_id):
-                        hits.append((hit, name, source_id))
+                hits.extend((hit, name, source_id) for hit in found)
             if toolkits and not searched:
                 # With no source left to search, empty hits would read as "not found" for every question and the run
                 # would finish with useless answers. The error gives the batch an error answer that Resume retries.
@@ -264,23 +384,27 @@ class AnsweringStage:
         return search
 
     def _batches(self, session, ctx: RunContext, ids: list[int], per_call: int,
-                 context_snapshot: dict[str, Any]) -> Iterator[list[QuestionInput]]:
+                 context_snapshot: dict[str, Any], by_sheet: bool = False) -> Iterator[list[QuestionInput]]:
+        """The questions of ``ids`` per group, and per sheet of the group with ``by_sheet``, in cuts of ``per_call``."""
         rows = {r.id: r for r in session.execute(scoped_select(RunQuestion, ctx.project_id, RunQuestion.id.in_(ids))).scalars()}
-        by_group: dict[str, list[QuestionInput]] = {}
+        by_group: dict[tuple[str, str | None], list[QuestionInput]] = {}
         for qid in ids:
             row = rows.get(qid)
             if row is None:
                 continue
-            by_group.setdefault(row.group or "", []).append(
+            sheet = (row.location or {}).get("sheet")
+            sheet = sheet if isinstance(sheet, str) and sheet else None
+            by_group.setdefault((row.group or "", sheet if by_sheet else None), []).append(
                 QuestionInput(row.id, row.client_number, row.text_original, row.group, row.file_context,
-                              join_question_context(context_snapshot, row).text or None))
+                              join_question_context(context_snapshot, row).text or None, sheet))
         for group_questions in by_group.values():
             for i in range(0, len(group_questions), per_call):
                 yield group_questions[i:i + per_call]
 
-    def _run_batches(self, ctx, engine, pending_ids, per_call, parallel, retries, model, context_snapshot) -> None:
+    def _run_batches(self, ctx, engine, pending_ids, per_call, parallel, retries, model, context_snapshot,
+                     by_sheet: bool = False) -> None:
         with ctx.session_factory() as session:
-            batches = list(self._batches(session, ctx, pending_ids, per_call, context_snapshot))
+            batches = list(self._batches(session, ctx, pending_ids, per_call, context_snapshot, by_sheet))
         stop = threading.Event()
         pause: list[RunPaused] = []
         lock = threading.Lock()
@@ -288,8 +412,9 @@ class AnsweringStage:
         def work(batch: list[QuestionInput]) -> None:
             if stop.is_set():
                 return
+            answerer = replace(engine, search=partial(engine.search, sheet=batch[0].sheet)) if by_sheet else engine
             try:
-                outcome = self._answer_with_retries(engine, batch, retries)
+                outcome = self._answer_with_retries(answerer, batch, retries)
             except RunPaused as paused:
                 with lock:
                     pause.append(paused)

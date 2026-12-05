@@ -242,8 +242,49 @@ function checkAnswers() {
   }
 }
 
+// The conflict rows, the sheet limit rows and the picks that hold a sheet.
+function conflictAnswers() {
+  const conflict = { guidance_line: 1, guidance_text: 'Use the SoA.', position: 0, exclusion: 'SoA', name: 'SoA 2024.pdf', sheet: null, lifts: true }
+  const second = { ...conflict, position: 2 }
+  const limits = [{ target: 'guidance', guidance_line: 0, sheet: 'Legacy' }, { target: 'exclusion', position: 3, sheet: 'Régi 日本' }]
+  const key = configs.conflictKey(conflict)
+  const body = (choices, conflicts = [conflict, second], written = limits) => configs.answersBody(4, [], choices, conflicts, written)
+  const missing = choice => configs.sheetMissing([conflict, second], { [key]: choice })
+  const limited = { ...doc(1, 'k1', 'Doc 1'), sheet: 'Legacy' }
+  const stored = [limited, doc(1, 'k1', 'Doc 1'), { ...cat(3, 'Légal'), sheet: 'Page 1' }, cat(3, 'x')]
+  const form = configs.formFromConfig({ ...catalogConfig, latest: { ...catalogConfig.latest, exclusions: stored }, missing_exclusions: [] }, {}, roles)
+  return {
+    label: configs.conflictLabel(conflict),
+    values: configs.CONFLICT_CHOICES.map(choice => choice.value),
+    labels: configs.CONFLICT_CHOICES.map(choice => choice.label),
+    questions: limits.map(configs.limitQuestion),
+    summaries: [
+      configs.checkSummary({ lines: [{ outcome: 'clear' }], conflicts: [] }, null),
+      configs.checkSummary({ lines: [{ outcome: 'none' }, { outcome: 'clear' }], conflicts: [conflict] }, { limits: [limits[0]] }),
+      configs.checkSummary({ lines: [{ outcome: 'none' }, { outcome: 'choose' }], conflicts: [conflict, second] }, { limits }),
+      configs.checkSummary(undefined, undefined),
+    ],
+    pickLabels: [limited, stored[2], stored[1]].map(configs.exclusionLabel),
+    twoSheets: configs.pickExclusion([limited], doc(1, 'k1', 'Doc 1')).length,
+    sameSheet: configs.pickExclusion([limited], { ...limited, name: 'Renamed' }).length,
+    saved: configs.saveBody(form, 3).exclusions,
+    none: body({}),
+    keep: body({ [key]: { keep: 'exclusion', typed: 'not sent' } }),
+    noSheet: body({ [key]: { keep: 'limit_guidance', typed: '  ' } }),
+    typed: body({ [key]: { keep: 'limit_exclusion', typed: ' Legacy ' } }),
+    picked: body({ [configs.conflictKey(second)]: { keep: 'limit_guidance', picked: 'Page 1', typed: '' } }),
+    limits: body({ [configs.limitKey(limits[0])]: { typed: ' Page 250 ' }, [configs.limitKey(limits[1])]: { remove: true } }),
+    limitUnset: body({ [configs.limitKey(limits[0])]: { remove: false }, [configs.limitKey(limits[1])]: { picked: '' } }),
+    stale: body({ [key]: { keep: 'exclusion' } }, [{ ...conflict, guidance_text: 'Use the SoA 2024.' }], []),
+    lostLift: body({ [key]: { keep: 'limit_guidance', typed: 'Legacy' } }, [{ ...conflict, lifts: false }], []),
+    missing: [missing(undefined), missing({ keep: 'guidance' }), missing({ keep: 'limit_guidance' }), missing({ keep: 'limit_exclusion', picked: 'A' })],
+    counts: [body({}), body({ [key]: { keep: 'guidance' }, [configs.limitKey(limits[0])]: { remove: true } })].map(configs.answerCount),
+  }
+}
+
 function configsAnswers() {
   return {
+    conflicts: guarded(conflictAnswers),
     catalog: guarded(catalogAnswers),
     routes: ['#runs', '#runs/new', '#runs/new?config=5', '#runs/new?config=abc', '#runs/new?config=0', '#runs/12', '#runs/x', '#configs',
       '#configs/new', '#configs/7', '#configs/abc', '#configs/3/versions/2', '#configs/3/versions/0', '#configs/3/versions/x',

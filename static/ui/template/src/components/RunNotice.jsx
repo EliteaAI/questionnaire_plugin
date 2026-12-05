@@ -40,8 +40,9 @@ function SyncFailedNotice({ run, canEdit, busy, onContinue, onCancel }) {
 
 export const CONFIG_DELETED_TEXT = 'The config of this run was deleted.'
 
-// A run that waits for answers about the exclusions of its config: the questions are the lines of the latest version
-// that are not clear. Continue is off while a line is open; a deleted config leaves Cancel only.
+// A run that waits for answers about the exclusions of its config: the lines of the latest version that are not clear,
+// its conflicts with the guidance, and the sheet limits that name no sheet of the run. Continue is off while one is
+// open; a deleted config leaves Cancel only.
 function ClarificationNotice({ run, canEdit, busy, onContinue, onCancel }) {
   const [state, setState] = useState({ status: 'loading', config: null, error: null })
   const load = useCallback(signal => apiGet(`/configs/${run.config_id}`, { signal })
@@ -57,7 +58,11 @@ function ClarificationNotice({ run, canEdit, busy, onContinue, onCancel }) {
   }, [load])
 
   const check = state.config?.exclusion_check
-  const canContinue = state.status === 'ready' && !(check?.open > 0)
+  // The sheet check of the run names items of one config version; the answer route refuses them on a newer one, and
+  // Continue computes them again.
+  const stored = run.progress?.sheet_check
+  const sheetCheck = stored && stored.version === state.config?.current_version ? stored : null
+  const canContinue = state.status === 'ready' && !(check?.open > 0) && !(sheetCheck?.limits?.length > 0)
   return (
     <Alert
       severity="warning" variant="outlined"
@@ -74,8 +79,8 @@ function ClarificationNotice({ run, canEdit, busy, onContinue, onCancel }) {
       {state.status === 'loading' && 'Loading the questions.'}
       {state.status === 'ready' && (
         <ExclusionCheck
-          configId={state.config.id} baseVersion={state.config.current_version} check={check} canEdit={canEdit}
-          onAnswered={config => setState({ status: 'ready', config, error: null })} onConflict={() => load()}
+          configId={state.config.id} baseVersion={state.config.current_version} check={check} sheetCheck={sheetCheck}
+          canEdit={canEdit} onAnswered={config => setState({ status: 'ready', config, error: null })} onConflict={() => load()}
         />
       )}
     </Alert>
