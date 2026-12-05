@@ -5,6 +5,8 @@ Ceilings (PLAN.md §4.1): at most ``worker_max_runs`` runs in this process and
 ``lease_seconds`` and is renewed every ``heartbeat_seconds``; a worker that dies stops
 renewing, and any other worker claims the run once the lease expires.
 
+Besides the runs, a worker refreshes one due source knowledge map at a time, in its own thread.
+
 Run with ``WORKER_MODE=1`` (refuses to start otherwise, so the API container cannot
 start a worker loop by accident).
 """
@@ -30,6 +32,7 @@ from ..core.pipeline.runtime import RunServices
 from ..core.pipeline.stages import LeaseHandle, RunContext, StageRunner, stage_set_by_name
 from ..core.runs.leasing import claim_run, heartbeat
 from ..core.settings import Settings, SettingsError
+from ..core.sources.knowledge_map import claim_map_refresh, run_map_refresh
 
 log = logging.getLogger("questionnaire.worker")
 
@@ -58,6 +61,7 @@ class Worker:
         self._lock = threading.Lock()
         self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, name="heartbeat", daemon=True)
         self.claimed_total = 0
+        self._map_thread: threading.Thread | None = None
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -71,6 +75,7 @@ class Worker:
         self._heartbeat_thread.start()
         try:
             while not self.stop_event.is_set():
+                self._refresh_map_if_due()
                 claimed = self._claim_if_capacity()
                 if not claimed:
                     self.stop_event.wait(self.settings.poll_seconds)
@@ -90,6 +95,9 @@ class Worker:
                 # Hand the run over: stop renewing, the lease expires, another worker resumes.
                 handle.stop.set()
                 log.warning("worker %s: run %s not finished within grace; lease will expire", self.worker_id, run_id)
+        if self._map_thread is not None:
+            # A refresh cut off here is claimed again once its map lease runs out.
+            self._map_thread.join(max(0.0, deadline - time.monotonic()))
         log.info("worker %s: stopped", self.worker_id)
 
     # ------------------------------------------------------------------- claiming
@@ -129,6 +137,30 @@ class Worker:
         finally:
             with self._lock:
                 self._active.pop(ctx.run_id, None)
+
+    # ------------------------------------------------------------- knowledge map
+
+    def _refresh_map_if_due(self) -> bool:
+        """Claim one due map refresh and run it beside the runs; the next one waits until it ends."""
+        if self.services is None or self.stop_event.is_set():
+            return False
+        if self._map_thread is not None and self._map_thread.is_alive():
+            return False
+        try:
+            with self.session_factory() as session:
+                claim = claim_map_refresh(session)
+                session.commit()
+        except Exception:  # pylint: disable=W0703
+            log.exception("worker %s: map claim failed", self.worker_id)
+            return False
+        if claim is None:
+            return False
+        log.info("worker %s: refreshing the map of source %s (sync %s)", self.worker_id, claim.source_id,
+                 claim.sync_id)
+        self._map_thread = threading.Thread(target=run_map_refresh, args=(self.session_factory, claim, self.services),
+                                            name=f"map-{claim.sync_id}", daemon=True)
+        self._map_thread.start()
+        return True
 
     # ------------------------------------------------------------------ heartbeat
 

@@ -36,7 +36,7 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -44,7 +44,18 @@ from sqlalchemy import distinct, func, insert, literal, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from ..db.base import as_utc, utcnow
-from ..db.models import CatalogItem, Run, Source, SourceSync, SourceSyncItem
+from ..db.models import (
+    MAP_DONE,
+    MAP_DUE,
+    MAP_UNCHANGED,
+    CatalogItem,
+    CatalogRelation,
+    Run,
+    Source,
+    SourceSync,
+    SourceSyncItem,
+    Topic,
+)
 from ..db.scoped import new_scoped, scoped_query, scoped_select
 from ..export.xlsx import safe_link
 from ..platform.client import IndexMeta, ToolInvocation, normalize_bucket_name
@@ -56,6 +67,8 @@ from ..platform.errors import (
     PlatformTimeout,
 )
 from ..runs import lifecycle
+from ..runs.settings_store import effective_settings
+from .map_topics import TopicCost, clean_text, prompt_version
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +157,9 @@ SCOPE_KEYS = {
     SOURCE_TYPE_CONFLUENCE: SETTING_FIELDS[SOURCE_TYPE_CONFLUENCE],
     SOURCE_TYPE_JIRA: SETTING_FIELDS[SOURCE_TYPE_JIRA],
 }
+JIRA_MAP_FIELDS = "parent,components"
+MAX_LISTING_LINKS = 50         # links and components of one listing row that the catalog keeps
+_JIRA_KEY = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
 UNSUPPORTED_TYPE = "this source type is not supported"
 STATUS_SETTINGS_CHANGED = "settings_changed"
 SIGN_IN_HINT = "sign in to this credential in ELITEA, then sync again"
@@ -279,6 +295,9 @@ def _toolkit_settings(source: Source) -> dict[str, Any]:
     if source.type == SOURCE_TYPE_SHAREPOINT:
         scope = source.scope or {}
         settings.update(site_url=scope.get("site_url") or "", site_path=scope.get("site_path") or "")
+    if source.type == SOURCE_TYPE_JIRA:
+        # The knowledge map reads the parent and the components of each issue from the listing rows.
+        settings["additional_fields"] = JIRA_MAP_FIELDS
     return settings
 
 
@@ -517,7 +536,8 @@ class SourceService:
 
     def start_sync(self, session: Session, project_id: int, source: Source, *, trigger: str,
                    run_id: int | None = None, clean: bool | None = None,
-                   mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
+                   mcp_tokens: dict[str, dict[str, str]] | None = None,
+                   map_credential: bytes | None = None) -> SyncOutcome:
         """Start ``index_data`` and record a running ``source_sync``. Caller commits.
 
         Refuses with ``SyncRunning`` when a sync is already running (PLAN.md §4: one sync per source). Every source
@@ -525,6 +545,8 @@ class SourceService:
         old index and its status stay when the index was fine.
         ``mcp_tokens`` are the signed-in user's Microsoft tokens for a SharePoint source; they go to the
         platform with each toolkit call of this sync and are never stored. Other source types ignore them.
+        ``map_credential`` is the sealed session for the map refresh of this sync. It is stored on the sync row until
+        the refresh ends; an Other toolkit source has no map, so its row never gets it.
 
         For uploaded files the catalog is written here, from the listing ``index_data`` is started for. With trigger
         ``run`` a platform error before the decision (the toolkit, the listing, the index state) raises
@@ -536,7 +558,8 @@ class SourceService:
         if source.type in listers:
             return self._sync_listed(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
                                      lister=listers[source.type],
-                                     mcp_tokens=mcp_tokens if source.type == SOURCE_TYPE_SHAREPOINT else None)
+                                     mcp_tokens=mcp_tokens if source.type == SOURCE_TYPE_SHAREPOINT else None,
+                                     map_credential=map_credential)
         if source.type not in (SOURCE_TYPE_OTHER_TOOLKIT, SOURCE_TYPE_UPLOADED_FILES):
             raise SourceError(UNSUPPORTED_TYPE)
         # One conditional UPDATE decides who starts, so a run start and "Sync now" cannot both pass a read of the state.
@@ -545,14 +568,15 @@ class SourceService:
         try:
             if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
                 return self._sync_other_toolkit(session, project_id, source, trigger=trigger, run_id=run_id, owner=owner)
-            return self._sync_uploaded(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean)
+            return self._sync_uploaded(session, project_id, source, trigger=trigger, run_id=run_id, clean=clean,
+                                       map_credential=map_credential)
         except Exception as exc:
             # Every exit that sets no index lock frees the claim; the callers roll the session back.
             self._release_failed(session, project_id, source_id, _error_text(exc), keep_index_status=True, owner=owner)
             raise
 
     def _sync_uploaded(self, session: Session, project_id: int, source: Source, *, trigger: str, run_id: int | None,
-                       clean: bool | None) -> SyncOutcome:
+                       clean: bool | None, map_credential: bytes | None) -> SyncOutcome:
         """The start of an uploaded files sync, after the claim of ``start_sync``. Caller commits."""
         try:
             toolkit = self.ensure_toolkit(project_id, source)
@@ -571,7 +595,7 @@ class SourceService:
         if decision == DECISION_UP_TO_DATE:
             sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
                               decision=decision, started_at=utcnow(), status="running",
-                              report={"files": len(files), "check": check})
+                              map_credential=map_credential, report={"files": len(files), "check": check})
             session.add(sync)
             session.flush()
             self._write_catalog(session, project_id, source, sync, uploaded_entries(files))
@@ -588,7 +612,7 @@ class SourceService:
             raise PlatformError(invocation.error or "index_data refused", kind="tool_failed")
         now = utcnow()
         sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
-                          decision=decision, started_at=now, status="running",
+                          decision=decision, started_at=now, status="running", map_credential=map_credential,
                           report={"task_id": invocation.task_id, "files": len(files),
                                   **({"check": check} if check else {})})
         session.add(sync)
@@ -648,7 +672,8 @@ class SourceService:
 
     def _sync_listed(self, session: Session, project_id: int, source: Source, *, trigger: str,
                      run_id: int | None, clean: bool | None, lister: Callable,
-                     mcp_tokens: dict[str, dict[str, str]] | None = None) -> SyncOutcome:
+                     mcp_tokens: dict[str, dict[str, str]] | None = None,
+                     map_credential: bytes | None = None) -> SyncOutcome:
         """List the files, pages or issues into the catalog, ask the toolkit what changed, then act. Caller commits.
 
         After the listing and the read of the index state, the toolkit tool ``check_for_changes`` decides:
@@ -786,7 +811,7 @@ class SourceService:
                 self._refuse_while_a_run_uses_the_source(session, project_id, source, trigger=trigger)
             now = utcnow()
             sync = new_scoped(SourceSync, project_id, source_id=source.id, trigger=trigger, run_id=run_id,
-                              decision=decision, started_at=now, status="running",
+                              decision=decision, started_at=now, status="running", map_credential=map_credential,
                               report={"files": len(entries), **({"check": check} if check else {})})
             session.add(sync)
             session.flush()
@@ -934,7 +959,7 @@ class SourceService:
         now = utcnow()
         for row in scoped_query(session, SourceSync, project_id, SourceSync.source_id == source_id,
                                 SourceSync.status == "running").all():
-            row.status, row.finished_at = "failed", now
+            row.status, row.finished_at, row.map_credential = "failed", now, None
             row.report = {**(row.report or {}), "error": STOPPED_SYNC_MESSAGE}
 
     def _release_failed(self, session: Session, project_id: int, source_id: int, message: str, *,
@@ -1095,7 +1120,10 @@ class SourceService:
                                        metadata_=entry["metadata"], first_seen_sync_id=sync.id,
                                        last_seen_sync_id=sync.id))
             else:
-                row.name, row.url, row.version, row.metadata_ = entry["name"], entry["url"], entry["version"], entry["metadata"]
+                # ``map`` belongs to the knowledge map, not to the listing: a rewrite of the row must not lose it.
+                built = (row.metadata_ or {}).get("map")
+                row.name, row.url, row.version = entry["name"], entry["url"], entry["version"]
+                row.metadata_ = entry["metadata"] if built is None else {**entry["metadata"], "map": built}
                 row.last_seen_sync_id = sync.id
                 row.removed_at = None
         removed = 0
@@ -1129,7 +1157,9 @@ class SourceService:
         A sync that ends in ``up_to_date`` comes here with no ``index_data`` behind it; the index state read
         before the decision is ``meta``. An Other toolkit source has no catalog, so it gets no item list. The
         catalog was written when the sync started, from the listing the sync indexed: it is not read again here,
-        or a file that came in since would count as indexed.
+        or a file that came in since would count as indexed. The knowledge map is only marked for a refresh here
+        (``_mark_map``), because this can run inside a web request. The map report it carries over is read under a
+        lock on the source row, which stays until the commit.
         """
         now = utcnow()
         if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
@@ -1152,9 +1182,17 @@ class SourceService:
         source.sync_lock_owner = None
         source.sync_lock_until = None
         source.last_sync_at = now
+        # Read from the database, not the object: a refresh may have ended since the source was loaded. The row lock
+        # is the one the end of a refresh takes, so no report lands between this read and the commit.
+        stored = session.execute(select(Source.last_sync_report)
+                                 .where(Source.project_id == project_id, Source.id == source.id)
+                                 .with_for_update(key_share=True)).scalar_one()
+        mapped = (stored or {}).get("map")
         source.last_sync_report = {"sync_id": sync.id, "state": meta.state, "added": added, "changed": changed,
                                    "removed": removed, "indexed_chunks": meta.indexed_chunks,
-                                   "index_updated_at": index_updated_at}
+                                   "index_updated_at": index_updated_at,
+                                   **({"map": mapped} if mapped is not None else {})}
+        self._mark_map(session, project_id, source, sync, mapped)
         source.item_count = count
         source.error = capped_message
         source.status = "ok" if meta.state == "completed" and not capped else "partial"
@@ -1162,9 +1200,48 @@ class SourceService:
         done = f"{count} {_item_kind(source.type)}s, {meta.indexed_chunks or 0} chunks ({meta.state})"
         return SyncOutcome(sync.id, "finished", sync.decision or "", count, capped_message or done)
 
+    @staticmethod
+    def _mark_map(session: Session, project_id: int, source: Source, sync: SourceSync, mapped: Any) -> None:
+        """Mark the map refresh of a finished sync as due, or report the counts of the last one as ``unchanged``.
+
+        A refresh is due when the sync changed items, when the sync of the source before it did not finish, when
+        the last refresh did not end well or left items out, and when the topic prompt is not the one the map was
+        built with. It is also due while a removed item still has a topic or a link. It reads only the database.
+        An Other toolkit source has no catalog and so no map.
+        """
+        if source.type == SOURCE_TYPE_OTHER_TOOLKIT:
+            sync.map_credential = None
+            return
+        settled = isinstance(mapped, dict) and mapped.get("state") in (MAP_DONE, MAP_UNCHANGED)
+        # A sync writes the catalog when it starts, so the changes of one that did not finish are not counted here.
+        earlier = session.execute(select(SourceSync.status)
+                                  .where(SourceSync.project_id == project_id, SourceSync.source_id == source.id,
+                                         SourceSync.id < sync.id)
+                                  .order_by(SourceSync.id.desc()).limit(1)).scalar_one_or_none()
+        # A start can commit removals and then fail with no sync row. Only the map data of those items shows it.
+        has_topic = select(Topic.id).where(Topic.project_id == project_id, Topic.item_id == CatalogItem.id)
+        has_link = select(CatalogRelation.id).where(
+            CatalogRelation.project_id == project_id,
+            or_(CatalogRelation.from_item_id == CatalogItem.id, CatalogRelation.to_item_id == CatalogItem.id))
+        left_over = (scoped_select(CatalogItem, project_id, CatalogItem.source_id == source.id,
+                                   CatalogItem.removed_at.is_not(None), or_(has_topic.exists(), has_link.exists()))
+                     .with_only_columns(CatalogItem.id).limit(1))
+        if (sync.added + sync.changed + sync.removed > 0 or earlier not in (None, "finished") or not settled
+                or mapped.get("items_failed")
+                or mapped.get("prompt_version") != _topic_prompt_version(session, project_id)
+                or session.execute(left_over).first() is not None):
+            sync.map_state = MAP_DUE
+            return
+        unchanged = {**mapped, "state": MAP_UNCHANGED, "items_refreshed": 0, "items_failed": 0,
+                     "topic_cost": asdict(TopicCost())}
+        sync.map_credential = None
+        sync.report = {**(sync.report or {}), "map": unchanged}
+        source.last_sync_report = {**source.last_sync_report, "map": unchanged}
+
     def _fail(self, session: Session, project_id: int, source: Source, sync: SourceSync, message: str) -> SyncOutcome:
         sync.status = "failed"
         sync.finished_at = utcnow()
+        sync.map_credential = None
         sync.report = {**(sync.report or {}), "error": message[:500]}
         source.sync_state = SYNC_STATE_ERROR
         source.sync_lock_owner = None
@@ -1387,9 +1464,12 @@ def _sharepoint_entries(rows: list[Any]) -> list[dict[str, Any]]:
         url = None
         with contextlib.suppress(ValueError):     # a host that does not parse leaves the item without a link
             url = link.strip() if safe_link(link) else None
+        # The id of the document is how the "related documents" of another document name it.
+        doc_id = clean_text(str(row.get("id") or ""), 255)
         entries.append({"key": key[:1024], "name": name[:1024], "url": url,
                         "version": str(row.get("Modified") or row.get("modified") or "")[:255],
-                        "metadata": {"category": category} if category else {}})
+                        "metadata": {**({"category": category} if category else {}),
+                                     **({"doc_id": doc_id} if doc_id else {})}})
     return entries
 
 
@@ -1406,8 +1486,30 @@ def _jira_entries(rows: list[Any]) -> list[dict[str, Any]]:
         with contextlib.suppress(ValueError):     # a host that does not parse leaves the item without a link
             url = link.strip() if safe_link(link) else None
         entries.append({"key": key[:1024], "name": (f"{key}: {summary}" if summary else key)[:1024], "url": url,
-                        "version": str(row.get("updated") or "")[:255], "metadata": {}})
+                        "version": str(row.get("updated") or "")[:255], "metadata": _jira_facts(row)})
     return entries
+
+
+def _jira_key(value: Any) -> str:
+    """An issue key read from free text; empty when it has another shape."""
+    key = value.strip() if isinstance(value, str) else ""
+    return key if len(key) <= 255 and _JIRA_KEY.match(key) else ""
+
+
+def _jira_facts(row: dict[str, Any]) -> dict[str, Any]:
+    """Parent, components and linked issue keys of a search row; a fact the row does not show is left out."""
+    links = row.get("related_issues")
+    links = links if isinstance(links, list) else [links]
+    components = row.get("components")
+    components = components if isinstance(components, list) else []
+    facts = {
+        "parent": _jira_key(_as_dict(row.get("parent")).get("key")),
+        "components": list(dict.fromkeys(filter(None, (
+            clean_text(_as_dict(item).get("name"), 255) for item in components))))[:MAX_LISTING_LINKS],
+        "links": list(dict.fromkeys(filter(None, (
+            _jira_key(_as_dict(item).get("key")) for item in links))))[:MAX_LISTING_LINKS],
+    }
+    return {name: value for name, value in facts.items() if value}
 
 
 def _confluence_entries(rows: list[Any], base: Any) -> tuple[list[dict[str, Any]], set[str]]:
@@ -1440,13 +1542,22 @@ def _confluence_entries(rows: list[Any], base: Any) -> tuple[list[dict[str, Any]
         url = None
         with contextlib.suppress(ValueError):     # a host that does not parse leaves the item without a link
             url = link.strip() if safe_link(link) else None
+        # The ancestors run from the root down, so the last one is the parent page.
+        parent_id = clean_text(str(_as_dict(parents[-1]).get("id") or "") if parents else "", 1024)
         entries.append({"key": key[:1024], "name": name[:1024], "url": url,
-                        "version": "" if number is None else str(number)[:255], "metadata": {}})
+                        "version": "" if number is None else str(number)[:255],
+                        "metadata": {"parent_id": parent_id} if parent_id else {}})
     return entries, restricted
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _topic_prompt_version(session: Session, project_id: int) -> int:
+    """The version of the topic prompt in use, the shipped one or the override of the project."""
+    return prompt_version(next(row["value"] for row in effective_settings(session, project_id)
+                               if row["key"] == "prompt.topics"))
 
 
 @dataclass(frozen=True)

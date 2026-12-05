@@ -93,9 +93,9 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
     import flask
     import importlib
     from pylon.core.tools import web as web_stub
-    from plugins.questionnaire_plugin.core.crypto import CredentialBox
     from plugins.questionnaire_plugin.core.platform.fake import FakePlatformClient
     from plugins.questionnaire_plugin.methods.descriptor import Method as DescriptorMethod
+    from plugins.questionnaire_plugin.methods.platform import Method as PlatformMethod
     from plugins.questionnaire_plugin.web.auth import install_guard
 
     # Importing a route module registers its routes in the stub registry; the app binds each one to the module below.
@@ -116,7 +116,7 @@ def make_plugin_app(session_factory, settings, role_resolver, platform=None, llm
     module.llm_client = (lambda project_id: module.llm) if llm is not None else None
     if llm is None:
         del module.llm_client
-    module.credential_box = lambda: CredentialBox(settings.credential_key) if settings.credential_key else None
+    module.credential_box = functools.partial(PlatformMethod.credential_box, module)
     module.user_name_of = user_name_of if user_name_of is not None else (lambda _user_id: None)
     app = flask.Flask("questionnaire-test")
     app.config["TESTING"] = True

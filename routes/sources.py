@@ -27,12 +27,13 @@ DELETE /backend/sources/<id>               admin: soft delete (toolkit and bucke
 """
 
 import flask
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from pylon.core.tools import log, web
 
 from ..core.configs.service import ConfigError, parse_config_ids, remove_source_from_configs, sources_used_by
 from ..core.contexts.service import VersionConflict
+from ..core.crypto import CredentialError
 from ..core.db.base import utcnow
 from ..core.db.models import Source, SourceSync
 from ..core.db.scoped import scoped_get, scoped_select
@@ -44,7 +45,7 @@ from ..core.sources.service import (
     validate_mcp_tokens, validate_new_source, validate_source_patch,
 )
 from ..web.auth import current_actor
-from ..web.platform import NoSession
+from ..web.platform import NoSession, current_session_material
 from .api import _error, _json_body
 from .contexts import CONFLICT_MESSAGE
 
@@ -61,6 +62,18 @@ def _platform(module):
 
 def _service(module, platform) -> SourceService:
     return SourceService(platform)
+
+
+def _sealed_session(module) -> bytes | None:
+    """The caller's session, sealed for the map refresh a sync may ask for; ``None`` when it cannot be sealed.
+
+    A sync never fails for this, also not for a missing or unusable ``credential_key``: the refresh then waits for a
+    sync that does carry a session.
+    """
+    try:
+        return module.credential_box().seal(current_session_material())
+    except (NoSession, CredentialError):
+        return None
 
 
 def _with_upload(body: dict, project_id: int) -> dict:
@@ -250,7 +263,7 @@ class Route:
             service = _service(self, _platform(self))
             try:
                 outcome = service.start_sync(session, actor.project_id, source, trigger="manual", clean=clean,
-                                             mcp_tokens=mcp_tokens)
+                                             mcp_tokens=mcp_tokens, map_credential=_sealed_session(self))
                 session.commit()
             except SourceError as exc:
                 session.rollback()
@@ -286,7 +299,8 @@ class Route:
     @web.route("/backend/sources/<int:source_id>", methods=["DELETE"])
     def api_source_delete(self, source_id):
         """Soft delete. A config whose current version lists the source refuses the first call (409 with the
-        configs); the confirm names the configs the admin saw and gives each a new version without the source."""
+        configs); the confirm names the configs the admin saw and gives each a new version without the source.
+        The sealed sessions on its sync rows are dropped: a sync whose lock expired may never end and clear its own."""
         actor = current_actor()   # admin-only (guard)
         confirmed = flask.request.args.get("confirm") == "true"
         raw_configs = flask.request.args.get("configs")
@@ -312,6 +326,8 @@ class Route:
             source.is_deleted = True
             source.enabled = False
             source.updated_at = utcnow()
+            session.execute(update(SourceSync).where(SourceSync.project_id == actor.project_id,
+                                                     SourceSync.source_id == source.id).values(map_credential=None))
             session.commit()
         log.info("project %s: source %s deleted by user %s, removed from %s config(s)", actor.project_id, source_id,
                  actor.user_id, len(users))

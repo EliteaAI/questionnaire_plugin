@@ -31,7 +31,7 @@ NEW_COLUMNS = {"cloned_from_id", "started_by_name", "file_names"}
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("migration_0010", VERSIONS / "0010_run_history.py")
+    spec = importlib.util.spec_from_file_location("migration_0011", VERSIONS / "0011_run_history.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -111,9 +111,9 @@ def test_upgrade_sql_for_postgresql_and_downgrade_drop_the_columns():
     assert "ADD COLUMN" not in down and "DROP TABLE" not in down
 
 
-def test_migration_follows_0009_and_is_on_the_path_to_the_one_head():
+def test_migration_follows_0010_and_is_on_the_path_to_the_one_head():
     module = _load()
-    assert module.revision == "0010_run_history" and module.down_revision == "0009_review_revision"
+    assert module.revision == "0011_run_history" and module.down_revision == "0010_map_refresh"
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
     assert script.get_revision(module.revision).down_revision == module.down_revision
     heads = script.get_heads()

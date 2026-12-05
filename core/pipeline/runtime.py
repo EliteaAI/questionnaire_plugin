@@ -54,13 +54,17 @@ class RunServices:
     def clients(self, run: Run) -> Clients:
         """Clients authenticated with the run's stored session (PLAN.md §9.6 step 2).
         A missing or undecryptable credential pauses the run instead of failing it."""
+        return self.clients_for(run.worker_credential, run.project_id)
+
+    def clients_for(self, sealed: bytes | None, project_id: int) -> Clients:
+        """Clients of one project, authenticated with a sealed session; ``RunPaused`` when it does not open."""
         try:
-            material = self.credential_box.open(run.worker_credential)
+            material = self.credential_box.open(sealed)
         except CredentialError as exc:
             raise RunPaused("credential_expired", f"run credential unavailable: {exc}") from exc
         auth = material.to_auth()
         platform = PlatformClient(self.platform_api_url, auth, verify=self.verify_tls)
-        llm = LlmClient(self.platform_api_url, auth, run.project_id, timeout=self.llm_timeout)
+        llm = LlmClient(self.platform_api_url, auth, project_id, timeout=self.llm_timeout)
         return Clients(platform=platform, llm=llm)
 
     def settings(self, session: Session, project_id: int) -> dict[str, Any]:
@@ -74,6 +78,9 @@ class FakeRunServices:
     overrides: dict[str, Any] = field(default_factory=dict)
 
     def clients(self, run: Run) -> Clients:
+        return self.clients_for(run.worker_credential, run.project_id)
+
+    def clients_for(self, sealed: bytes | None, project_id: int) -> Clients:
         return Clients(platform=self.platform, llm=self.llm)
 
     def settings(self, session: Session, project_id: int) -> dict[str, Any]:

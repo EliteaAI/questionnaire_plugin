@@ -10,8 +10,8 @@ The upgrade fills ``cloned_from_id`` from ``parent_run_id`` and ``file_names`` f
 ``started_by_name`` stays empty for old runs: a name needs a platform call for each user. The downgrade drops the
 three columns with their values.
 
-Revision ID: 0010_run_history
-Revises: 0009_review_revision
+Revision ID: 0011_run_history
+Revises: 0010_map_refresh
 
 """
 from collections.abc import Sequence
@@ -20,8 +20,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # Alembic reads these four names from the module by name; no code in this file uses them.
-revision: str = "0010_run_history"  # NOSONAR
-down_revision: str | None = "0009_review_revision"  # NOSONAR
+revision: str = "0011_run_history"  # NOSONAR
+down_revision: str | None = "0010_map_refresh"  # NOSONAR
 branch_labels: str | Sequence[str] | None = None  # NOSONAR
 depends_on: str | Sequence[str] | None = None  # NOSONAR
 # Listed as exports so that code analysis does not report them as unused.
