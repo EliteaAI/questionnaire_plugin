@@ -22,6 +22,70 @@ export const latestExport = (exports, languageChangedAt) => (exports || [])
   .filter(item => !isStaleExport(item, languageChangedAt))
   .reduce((best, item) => (!best || item.id > best.id ? item : best), null)
 
+// The seven choices of the Status filter; "All statuses" is no key. The keys are the `state` values of GET /backend/runs
+// (STATE_GROUPS in core/runs/history.py). The labels are the filter's own, the chip labels stay in StatusChip.jsx.
+export const STATUS_FILTERS = [
+  { key: 'review', label: 'Review questions' },
+  { key: 'running', label: 'Running' },
+  { key: 'paused', label: 'Paused' },
+  { key: 'waiting', label: 'Waiting for you' },
+  { key: 'finished', label: 'Finished' },
+  { key: 'cancelled', label: 'Cancelled' },
+  { key: 'failed', label: 'Failed' },
+]
+
+// The choices of the Date range filter: the number of UTC days back from today, today included. "Any time" sends no date.
+export const DATE_PRESETS = [
+  { key: 'any', label: 'Any time', days: null },
+  { key: 'today', label: 'Today', days: 1 },
+  { key: 'last7', label: 'Last 7 days', days: 7 },
+  { key: 'last30', label: 'Last 30 days', days: 30 },
+  { key: 'last90', label: 'Last 90 days', days: 90 },
+]
+
+// The server cuts a search at this many characters and refuses a longer text (MAX_SEARCH_CHARS in core/runs/history.py).
+export const MAX_SEARCH_CHARS = 200
+// The server takes ids up to this value (MAX_ID in core/sources/service.py).
+const MAX_FILTER_ID = 2 ** 31 - 1
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const ID_TEXT = /^[1-9]\d{0,9}$/
+// A control character, a lone surrogate or U+FFFE and U+FFFF: the server answers 400 for each of them.
+const UNSAFE_CHARS = /[\p{Cc}\p{Cs}￾￿]/gu
+
+const idFilter = value => {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const text = String(value)
+  return ID_TEXT.test(text) && Number(text) <= MAX_FILTER_ID ? text : null
+}
+
+// The query text of GET /backend/runs for the filters of the Runs page, without a leading "?" ("" when nothing is set).
+// filters: {state, configId, startedBy, datePreset, search}. A value that the server would refuse is left out, so
+// the list never answers 400 for a filter the screen offered. `now` is a Date, the clock of the day presets.
+export function runFilterQuery(filters, now = new Date()) {
+  const { state, configId, startedBy, datePreset, search } = filters || {}
+  const params = new URLSearchParams()
+  if (STATUS_FILTERS.some(item => item.key === state)) params.set('state', state)
+  const config = idFilter(configId)
+  if (config) params.set('config_id', config)
+  const starter = idFilter(startedBy)
+  if (starter) params.set('started_by', starter)
+  const preset = DATE_PRESETS.find(item => item.key === datePreset)
+  if (preset?.days) params.set('from', new Date(now.getTime() - (preset.days - 1) * DAY_MS).toISOString().slice(0, 10))
+  if (typeof search === 'string') {
+    const text = Array.from(search.replace(UNSAFE_CHARS, ' ').trim()).slice(0, MAX_SEARCH_CHARS).join('').trim()
+    if (text) params.set('q', text)
+  }
+  return params.toString()
+}
+
+// "Started by" of a run: the stored name, else "User <id>" for a run made before names were stored, else a dash.
+export function starterLabel(run) {
+  const name = typeof run?.started_by_name === 'string' ? run.started_by_name.trim() : ''
+  if (name) return name
+  return run?.started_by == null ? '–' : `User ${run.started_by}`
+}
+
 // Starts a browser download without leaving the page.
 export function startDownload(url) {
   const link = document.createElement('a')

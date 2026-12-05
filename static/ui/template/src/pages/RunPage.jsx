@@ -2,22 +2,25 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Box, Button, CircularProgress, Link, Paper, Typography } from '@mui/material'
 import ContentCopyOutlined from '@mui/icons-material/ContentCopyOutlined'
 import FileDownloadOutlined from '@mui/icons-material/FileDownloadOutlined'
+import AddIcon from '@mui/icons-material/Add'
+import DeleteNotice from '../components/DeleteNotice.jsx'
 import PageHeader from '../components/PageHeader.jsx'
 import StatusChip from '../components/StatusChip.jsx'
 import ProgressCard from '../components/ProgressCard.jsx'
 import ResultsSection from '../components/ResultsSection.jsx'
 import ReviewTable from '../components/ReviewTable.jsx'
+import RunFilesSection from '../components/RunFilesSection.jsx'
 import RunNotice from '../components/RunNotice.jsx'
 import Stepper from '../components/Stepper.jsx'
 import SourcesUsed from '../components/SourcesUsed.jsx'
 import SkippedRows from '../components/SkippedRows.jsx'
 import LanguagePicker from '../components/LanguagePicker.jsx'
-import { ACCESS_DENIED_MESSAGE, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
+import { ACCESS_DENIED_MESSAGE, apiDelete, apiDownloadUrl, apiGet, apiPost } from '../lib/api.js'
 import { configLabel } from '../lib/configs.js'
-import { formatDate, formatDuration, formatLanguage } from '../lib/format.js'
+import { formatCost, formatDate, formatDuration, formatLanguage } from '../lib/format.js'
 import { isReadOnly, lockText, summaryText } from '../lib/review.js'
 import {
-  CLONABLE_STATUSES, LIVE_STATUSES, SETTLED_STATUSES, canChangeLanguage, latestExport, runStep, startDownload,
+  CLONABLE_STATUSES, LIVE_STATUSES, SETTLED_STATUSES, canChangeLanguage, latestExport, runStep, startDownload, starterLabel,
 } from '../lib/runs.js'
 
 const POLL_MS = 3000
@@ -206,6 +209,7 @@ export default function RunPage({ id, me }) {
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState(null)
   const [notice, setNotice] = useState(null)
+  const [confirmDelete, setConfirmDelete] = useState(false)
 
   const load = useCallback(signal => apiGet(`/runs/${id}`, { signal })
     .then(run => setState({ status: 'ready', run, error: null }))
@@ -264,6 +268,20 @@ export default function RunPage({ id, me }) {
     }
   }
 
+  // The server refuses a run that a worker holds (409) and a run that is gone (404); the page then shows its text.
+  async function deleteRun() {
+    setConfirmDelete(false)
+    setBusy(true)
+    setActionError(null)
+    try {
+      await apiDelete(`/runs/${id}`)
+      window.location.hash = '#runs'
+    } catch (error) {
+      setActionError(error.isAccessDenied ? ACCESS_DENIED_MESSAGE : error.message)
+      setBusy(false)
+    }
+  }
+
   async function exportExcel() {
     setBusy(true)
     setActionError(null)
@@ -289,13 +307,16 @@ export default function RunPage({ id, me }) {
   // In review the editor changes only the label of the review. The answers and the Excel keep the language of the run.
   const shownLanguage = run.status === 'review_pending' ? run.review_language || run.language : run.language
   const meta = [
-    `Started by ${run.started_by || '–'}`,
+    `Started by ${starterLabel(run)}`,
     `Started ${formatDate(run.started_at || run.created_at)}`,
     `Duration ${formatDuration(run.duration_seconds)}`,
     `Language ${formatLanguage(shownLanguage)}`,
+    `Cost ${formatCost(run.cost)}`,
   ].join(' · ')
 
   const configLine = configLabel(run)
+  // The new run starts from the config version of this run; a run with no version (a config with none saved) links the config only.
+  const newRunHref = `#runs/new?config=${run.config_id}${run.config_version == null ? '' : `&version=${run.config_version}`}`
   const live = LIVE_STATUSES.includes(run.status)
   const hasQuestions = run.progress?.total > 0
   // A viewer cannot store an export (the platform refuses file writes for that role). The
@@ -336,11 +357,32 @@ export default function RunPage({ id, me }) {
             <Link href={`#runs/${run.parent_run_id}`}>Cloned from #{run.parent_run_id}</Link>
           </Typography>
         )}
+        {/* The original was deleted: its number is kept on the clone, but there is nothing to open. */}
+        {run.relation === 'clone' && run.parent_deleted && run.cloned_from_id && (
+          <Typography color="text.secondary">Cloned from #{run.cloned_from_id} (deleted)</Typography>
+        )}
         {me.can_edit && CLONABLE_STATUSES.includes(run.status) && (
           <Box sx={{ display: 'flex', gap: 1 }}>
             <Button variant="outlined" size="small" startIcon={<ContentCopyOutlined />} disabled={busy} onClick={() => cloneRun(false)}>Clone run</Button>
             <Button variant="outlined" size="small" startIcon={<ContentCopyOutlined />} disabled={busy} onClick={() => cloneRun(true)}>Clone and review questions</Button>
           </Box>
+        )}
+        {me.can_edit && run.config_id != null && (
+          <Box>
+            <Button variant="outlined" size="small" startIcon={<AddIcon />} component="a" href={newRunHref}>New run from this config</Button>
+          </Box>
+        )}
+        {me.is_admin && (
+          <Box>
+            <Button variant="outlined" size="small" color="error" disabled={busy} onClick={() => setConfirmDelete(true)}>Delete run</Button>
+          </Box>
+        )}
+        {confirmDelete && (
+          <DeleteNotice
+            title="Delete run?"
+            text={`Delete run #${run.id}? Runs cloned from it keep working.`}
+            onConfirm={deleteRun} onCancel={() => setConfirmDelete(false)}
+          />
         )}
         {run.status === 'draft' && (
           <Alert
@@ -382,6 +424,7 @@ export default function RunPage({ id, me }) {
             <Typography component="h2" variant="h2">No questions in this run.</Typography>
           </Paper>
         )}
+        <RunFilesSection run={run} />
         <SkippedRows skipped={run.progress?.extraction?.skipped} total={run.progress?.extraction?.skipped_total} />
       </Box>
     </Box>

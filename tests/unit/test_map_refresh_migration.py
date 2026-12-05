@@ -68,7 +68,10 @@ def test_migration_follows_0009_and_leaves_one_head():
     module = _load()
     assert module.revision == "0010_map_refresh" and module.down_revision == "0009_review_revision"
     script = ScriptDirectory.from_config(migrate.alembic_config("sqlite://"))
-    assert script.get_heads() == [module.revision]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    # A later revision may sit on top, so the check is that this one is on the path to the head.
+    assert module.revision in {rev.revision for rev in script.walk_revisions(base="base", head=heads[0])}
     assert sorted(module.__all__) == ["branch_labels", "depends_on", "down_revision", "revision"]
 
 
