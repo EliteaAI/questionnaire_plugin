@@ -31,6 +31,26 @@ export function formatMoney(cost) {
   }
 }
 
+const tokenFmt = new Intl.NumberFormat('en-US')
+
+// A token count from the server: a whole number from 0 up. Anything else counts as 0.
+const tokenCount = value => {
+  const number = Math.trunc(Number(value))
+  return Number.isFinite(number) && number > 0 ? number : 0
+}
+
+// "$0.50 (estimate) · 1,500 tokens". The money is a price estimate, the tokens are measured, so the text says which is which.
+// A run with no amount shows the tokens alone and a run with no tokens shows the estimate alone; nothing at all gives "–".
+export function formatCost(cost) {
+  if (!cost) return EMPTY
+  const money = formatMoney(cost)
+  const hasTokens = cost.tokens_in != null || cost.tokens_out != null
+  const total = tokenCount(cost.tokens_in) + tokenCount(cost.tokens_out)
+  const tokens = hasTokens ? `${tokenFmt.format(total)} ${total === 1 ? 'token' : 'tokens'}` : null
+  if (money === EMPTY) return tokens || EMPTY
+  return tokens ? `${money} (estimate) · ${tokens}` : `${money} (estimate)`
+}
+
 // Accepts a language name or an ISO code ("hu" -> "Hungarian").
 export function formatLanguage(value) {
   if (!value) return EMPTY

@@ -19,20 +19,31 @@ const FALLBACK_REFERENCES = 3
 const ID = /^[1-9]\d{0,14}$/
 const RUN_ID = /^\d+$/
 
+// The id as text when `value` is a text or a number that reads as a whole number from 1 up, else null. A list, a boolean
+// and a fraction give null, so a wrong type never reaches a URL or a request body.
+export const idText = value => ((typeof value === 'string' || typeof value === 'number') && ID.test(String(value)) ? String(value) : null)
+
 // ---------------------------------------------------------------- routes
 
 // "#runs" -> {name}, "#runs/new?config=5" -> {name, view: 'new', configId: '5'}, "#runs/12" -> {name, view: 'run', id: '12'},
+// "#runs/new?config=5&version=2" -> {name, view: 'new', configId: '5', version: '2'},
 // "#configs/3" -> {name, view: 'config', id: '3'}, "#configs/3/versions/2" -> {name, view: 'version', id: '3', version: '2'},
 // "#evaluations/5" -> {name, view: 'evaluation', id: '5'}, "#evaluations/compare?a=5&b=6" -> {name, view: 'compare', a: '5', b: '6'}.
 // An unknown first part gives the runs list. A part that is not a number from 1 up falls back to the list of its page.
+// On the new-run route `version` has no meaning without a config and is left out when it is not a number from 1 up to
+// 2**31-1, so the page never asks the server for a version that cannot exist.
 export function parseHashRoute(hash, names) {
   const [path, query = ''] = String(hash ?? '').replace(/^#\/?/, '').split('?', 2)
   const [name, arg, third, fourth] = path.split('/')
   if (!names.includes(name)) return { name: 'runs' }
   if (name === 'runs') {
     if (arg === 'new') {
-      const config = new URLSearchParams(query).get('config')
-      return { name, view: 'new', configId: ID.test(config ?? '') ? config : null }
+      const params = new URLSearchParams(query)
+      const configId = idText(params.get('config'))
+      const text = configId ? idText(params.get('version')) : null
+      // The server refuses a config_version over MAX_ID (2**31-1, as idFilter of lib/runs.js), so such a version is dropped here.
+      const version = text && Number(text) <= 2 ** 31 - 1 ? text : null
+      return version ? { name, view: 'new', configId, version } : { name, view: 'new', configId }
     }
     if (RUN_ID.test(arg ?? '')) return { name, view: 'run', id: arg }
     return { name }
@@ -512,12 +523,13 @@ export function compareRows(changes, names) {
 // ---------------------------------------------------------------- runs
 
 // The config line of a run: "No config", the name with the version and a link to the version page, or the name alone.
-// A draft shows the latest version, not a pinned one, so it says "(at start)".
+// A draft with no pinned version shows the latest one and may take a newer one at start, so it says "(at start)".
+// A draft that holds a pinned version (made from a chosen version, or cloned) keeps it, so it says nothing more.
 export function configLabel(run) {
   if (!run || run.config_id == null) return { text: 'No config', href: null }
   const name = run.config_name || `#${run.config_id}`
   if (run.config_version == null) return { text: `Config: ${name}`, href: null }
-  const suffix = run.status === 'draft' ? ' (at start)' : ''
+  const suffix = run.status === 'draft' && run.config_version_id == null ? ' (at start)' : ''
   return { text: `Config: ${name} · v${run.config_version}${suffix}`, href: `#configs/${run.config_id}/versions/${run.config_version}` }
 }
 
@@ -537,10 +549,13 @@ export function createFailure(err, fromConfig) {
   return { reload: true, message: `${text} The config may have changed since you opened this page. Check its sources and press Create again.`.trim() }
 }
 
-export function runBody({ name, config, picked, extra }) {
+// `version` is the config version the page asks for (the switch of the New run page); the server pins it. It goes out only
+// with a config and only as a number from 1 up, and the server refuses an unknown one.
+export function runBody({ name, config, picked, extra, version }) {
   const { ids } = runSources(config, picked)
+  const pinned = config?.id != null ? idText(version) : null
   return {
     name: (name || '').trim(), source_ids: ids, extra_context: (extra || '').trim() || undefined,
-    config_id: config?.id ?? undefined,
+    config_id: config?.id ?? undefined, config_version: pinned ? Number(pinned) : undefined,
   }
 }

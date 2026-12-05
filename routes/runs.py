@@ -33,6 +33,7 @@ from ..core.pipeline.runtime import runs_bucket, settings_map
 from ..core.pipeline.stages import REVIEW_FLAG
 from ..core.platform.errors import NotFound, PlatformError
 from ..core.runs import lifecycle, review
+from ..core.runs.history import MAX_SEARCH_CHARS, file_names_of
 from ..core.runs.leasing import cancel_if_unleased, queue_position
 from ..core.runs.serialize import MAX_NAME_LENGTH, clamp_page, run_to_dict
 from ..core.sources.service import DECISION_LAST_INDEX, DECISION_LEFT_OUT, DECISION_SYNC_FAILED
@@ -48,7 +49,6 @@ RUN_FILE_EXTENSIONS = (".xlsx", ".docx", ".pdf", ".png", ".jpg", ".jpeg")
 # no detected language yet, or the detection may still overwrite the user's choice
 LANGUAGE_LOCKED_STATUSES = frozenset({lifecycle.DRAFT, lifecycle.QUEUED, lifecycle.SYNCING, lifecycle.EXTRACTING})
 ANSWER_STATUSES = frozenset({"answered", "suggested", "not_found", "error"})
-MAX_SEARCH_CHARS = 200
 
 
 def run_or_404(session, actor, run_id):
@@ -187,6 +187,7 @@ class Route:
                 existing.append({"name": name, "size": size, "key": key, "bucket": bucket})
                 _event(session, actor, run, f"file added: {name}", size=size)
             run.files = existing
+            run.file_names = file_names_of(existing) or None
             session.commit()
             body = _body(session, actor, run)
         return body, 201
@@ -196,6 +197,8 @@ class Route:
         """Start a draft run, or confirm the questions of a run in review. Confirm needs the ``revision`` of the
         caller's last read of the review, like a review write, but does not add to it. A draft start ignores it."""
         actor = current_actor()
+        # Before the session opens: the lookup is an RPC that can wait for its timeout and must not hold a transaction.
+        starter_name = self.user_name_of(actor.user_id)
         with self.session_factory() as session:
             run = run_or_404(session, actor, run_id)
             if run.status == lifecycle.REVIEW_PENDING:
@@ -219,8 +222,9 @@ class Route:
                     config = get_live_config(session, actor.project_id, run.config_id)
                     if config is None:
                         return _error(409, "the config of this run was deleted")
-                    if run.relation != lifecycle.CLONE_RELATION:
-                        # A clone keeps the version of its original; version 0 has no row and stays empty.
+                    if run.relation != lifecycle.CLONE_RELATION and run.config_version_id is None:
+                        # A clone keeps the version of its original (also an empty pin: version 0 has no row), and a
+                        # run made from a chosen version keeps that one.
                         pinned = latest_config_version(session, actor.project_id, config)
                         run.config_version_id = pinned.id if pinned else None
                         if pinned is not None and pinned.sources:
@@ -249,6 +253,9 @@ class Route:
             else:
                 run.status = lifecycle.QUEUED
             run.queued_at = utcnow()
+            # A failed lookup (None) keeps the name stored for the same user; another user gets the new value, also None.
+            if starter_name is not None or run.started_by != actor.user_id:
+                run.started_by_name = starter_name
             run.started_by = actor.user_id
             run.pause_reason = None
             run.error = None
@@ -271,6 +278,8 @@ class Route:
         if not isinstance(payload, dict) or set(payload) - {"review_questions"} or not isinstance(
                 payload.get("review_questions", False), bool):
             return _error(400, 'body must be empty or {"review_questions": true|false}')
+        # Before the session opens: the lookup is an RPC that can wait for its timeout and must not hold a transaction.
+        starter_name = self.user_name_of(actor.user_id)
         with self.session_factory() as session:
             original = run_or_404(session, actor, run_id)
             if original.status not in lifecycle.CLONABLE:
@@ -284,8 +293,10 @@ class Route:
             recorded = original.settings_snapshot or {}
             clone = new_scoped(
                 Run, actor.project_id, name=(COPY_PREFIX + original.name)[:MAX_NAME_LENGTH], status=lifecycle.DRAFT,
-                parent_run_id=original.id, relation=lifecycle.CLONE_RELATION, started_by=actor.user_id,
-                files=[dict(item) for item in original.files or []], source_ids=list(original.source_ids or []),
+                parent_run_id=original.id, cloned_from_id=original.id, relation=lifecycle.CLONE_RELATION,
+                started_by=actor.user_id, started_by_name=starter_name,
+                files=[dict(item) for item in original.files or []], file_names=original.file_names,
+                source_ids=list(original.source_ids or []),
                 extra_context=original.extra_context, config_id=original.config_id,
                 config_version_id=original.config_version_id,
                 # The two answer settings too: a version that holds none was answered with the live values of that

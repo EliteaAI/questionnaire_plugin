@@ -4,6 +4,8 @@ import { canMerge, isReadOnly, lockText, summaryText } from '../../static/ui/tem
 import { clampPage, failedSources, isSyncStillRunning, itemsNote } from '../../static/ui/template/src/lib/syncState.js'
 import * as configs from '../../static/ui/template/src/lib/configs.js'
 import * as evaluations from '../../static/ui/template/src/lib/evaluations.js'
+import { formatCost } from '../../static/ui/template/src/lib/format.js'
+import { DATE_PRESETS, STATUS_FILTERS, runFilterQuery, starterLabel } from '../../static/ui/template/src/lib/runs.js'
 
 const NOW = 1_000_000
 const store = value => ({ getItem: () => JSON.stringify(value) })
@@ -484,7 +486,77 @@ function evaluationsAnswers() {
   }
 }
 
+// The history helpers of the Runs page. `now` is a fixed instant, so the day presets do not depend on the clock.
+function historyAnswers() {
+  const now = new Date('2026-12-04T23:30:00Z')
+  const query = (filters, at = now) => runFilterQuery(filters, at)
+  const cost = (amount, tokensIn, tokensOut, currency = 'USD') => formatCost({ amount, currency, tokens_in: tokensIn, tokens_out: tokensOut })
+  return {
+    statusFilters: STATUS_FILTERS.map(item => [item.key, item.label]),
+    datePresets: DATE_PRESETS.map(item => [item.key, item.label]),
+    query: {
+      none: [query({}), query(null), query(undefined), query({ state: 'all', datePreset: 'any', search: '   ' })],
+      full: query({ state: 'running', configId: '4', startedBy: 7, datePreset: 'last7', search: ' Bank ' }),
+      presets: ['today', 'last7', 'last30', 'last90'].map(datePreset => query({ datePreset })),
+      // 00:10 at +02:00 is still the day before in UTC; the year boundary moves the day back into December
+      utcDay: query({ datePreset: 'today' }, new Date('2026-12-04T00:10:00+02:00')),
+      yearBoundary: query({ datePreset: 'last7' }, new Date('2027-01-03T12:00:00Z')),
+      unknownState: query({ state: 'draft' }),
+      wrongTypes: query({ state: ['running'], configId: [3], startedBy: { id: 1 }, datePreset: ['today'], search: ['x'] }),
+      badIds: ['0', '-1', 'abc', '1e3', '3.5', ' 3', '1234567890123456', '', null, true].map(configId => query({ configId })),
+      goodIds: ['1', '999999999999999', 5].map(startedBy => query({ startedBy })),
+      unknownPreset: query({ datePreset: 'last365' }),
+      // the text is cut at 200 characters, a character counted once also when it is outside the Basic Multilingual Plane
+      searchLimit: [200, 201, 2000].map(count => new URLSearchParams(query({ search: 'a'.repeat(count) })).get('q').length),
+      searchWide: new URLSearchParams(query({ search: '😀'.repeat(201) })).get('q').length / 2,
+      searchTexts: ['Zsófia 日本', '50%_off', 'a&b=c', 'tab\there', 'nul\u0000byte'].map(search => query({ search })),
+    },
+    cost: {
+      usual: cost(0.5, 1200, 300),
+      zero: cost(0, 0, 0),
+      oneToken: cost(0.01, 1, 0),
+      large: cost(12.3456, 12_000_000, 345_678),
+      badTokens: cost(1, 'x', null),
+      negativeTokens: cost(1, -5, 10),
+      noAmount: [formatCost({ currency: 'USD', tokens_in: 4, tokens_out: 1 }), formatCost({ amount: null, tokens_in: 4, tokens_out: 1 })],
+      noTokens: [formatCost({ amount: 0.5, currency: 'USD' }), formatCost({ amount: 0.5, currency: 'USD', tokens_in: null, tokens_out: null })],
+      badCurrency: cost(0.5, 1, 1, 'ZZZZ'),
+      empty: [formatCost(null), formatCost(undefined), formatCost({})],
+    },
+    starter: [
+      starterLabel({ started_by: 7, started_by_name: 'Zsófia Őri' }),
+      starterLabel({ started_by: 7, started_by_name: '  Ann  ' }),
+      starterLabel({ started_by: 7, started_by_name: null }),
+      starterLabel({ started_by: 7, started_by_name: '   ' }),
+      starterLabel({ started_by: 0 }),
+      starterLabel({ started_by: null, started_by_name: null }),
+      starterLabel({}),
+      starterLabel(null),
+    ],
+    newRunRoutes: [
+      '#runs/new?config=3&version=2', '#runs/new?version=2&config=3', '#runs/new?config=3&version=0', '#runs/new?config=3&version=x',
+      '#runs/new?config=3&version=2.5', '#runs/new?config=3&version=', '#runs/new?version=2', '#runs/new?config=abc&version=2',
+      '#runs/new?config=3&version=1234567890123456', '#runs/new?config=3',
+      '#runs/new?config=3&version=3000000000', '#runs/new?config=3&version=2147483647', '#runs/new?config=3&version=2147483648',
+    ].map(hash => configs.parseHashRoute(hash, ROUTE_NAMES)),
+    pinnedLabels: [
+      { config_id: 4, config_name: 'Bank', config_version: 3, config_version_id: 11, status: 'draft' },
+      { config_id: 4, config_name: 'Bank', config_version: 3, config_version_id: null, status: 'draft' },
+      { config_id: 4, config_name: 'Bank', config_version: 3, config_version_id: 11, status: 'finished' },
+    ].map(run => configs.configLabel(run)),
+    versionBodies: [
+      configs.runBody({ name: 'Q', config: { id: 4, latest: { sources: [7] } }, picked: [], version: 2 }),
+      configs.runBody({ name: 'Q', config: { id: 4, latest: { sources: [7] } }, picked: [], version: '2' }),
+      configs.runBody({ name: 'Q', config: { id: 4, latest: { sources: [7] } }, picked: [], version: null }),
+      configs.runBody({ name: 'Q', config: { id: 4, latest: { sources: [7] } }, picked: [], version: '0' }),
+      configs.runBody({ name: 'Q', config: { id: 4, latest: { sources: [7] } }, picked: [], version: 'x' }),
+      configs.runBody({ name: 'Q', config: null, picked: [1], version: 2 }),
+    ],
+  }
+}
+
 console.log(JSON.stringify({
+  history: historyAnswers(),
   evaluations: evaluationsAnswers(),
   summaries: {
     many: summaryText(summary(312, 3, 2, 'hu')),
